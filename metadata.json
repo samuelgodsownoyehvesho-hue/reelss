@@ -1,0 +1,6 @@
+{
+  "name": "Reel",
+  "description": "Cinema-grade movie and TV streaming front-end with multi-host embed failover, watchlist tracking, and torrent/cobalt download links.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
