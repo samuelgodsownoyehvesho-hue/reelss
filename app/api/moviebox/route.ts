@@ -1,0 +1,146 @@
+import { NextRequest, NextResponse } from "next/server";
+import { and, eq } from "drizzle-orm";
+import { z } from "zod";
+import { checkRateLimit } from "@/lib/rate-limit";
+import { getDb } from "@/lib/db";
+import { titles } from "@/lib/schema";
+import { getTitleDetail } from "@/lib/tmdb";
+import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
+import {
+  resolveMovieboxLinks,
+  type MovieboxResolvePayload,
+} from "@/lib/moviebox";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 30;
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+};
+
+const movieboxQuerySchema = z.object({
+  type: z.enum(["movie", "tv"]).optional(),
+  id: z.union([
+    z.string().regex(/^\d{1,25}$/),
+    z.string().regex(/^tt\d{5,10}$/),
+  ]),
+  title: z.string().trim().max(200).optional(),
+  year: z.string().trim().max(10).optional(),
+  se: z.coerce.number().int().min(0).max(200).optional(),
+  ep: z.coerce.number().int().min(0).max(2000).optional(),
+  allow4k: z.enum(["0", "1", "true", "false"]).optional(),
+});
+
+export async function GET(req: NextRequest) {
+  const rateCheck = checkRateLimit(req);
+  if (!rateCheck.allowed) {
+    return NextResponse.json(
+      { error: "Too many requests", code: 429 },
+      {
+        status: 429,
+        headers: {
+          ...CORS_HEADERS,
+          "Retry-After": String(rateCheck.retryAfterSeconds),
+        },
+      }
+    );
+  }
+
+  const sp = req.nextUrl.searchParams;
+  const parsed = movieboxQuerySchema.safeParse({
+    type: sp.get("type") ?? undefined,
+    id: sp.get("id") ?? "",
+    title: sp.get("title") ?? undefined,
+    year: sp.get("year") ?? undefined,
+    se: sp.get("se") ?? sp.get("season") ?? undefined,
+    ep: sp.get("ep") ?? sp.get("episode") ?? undefined,
+    allow4k: sp.get("allow4k") ?? undefined,
+  });
+
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Invalid parameters", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+
+  const { id, se, ep } = parsed.data;
+  const type = parsed.data.type;
+  const isDirectSubjectId = /^\d{13,}$/.test(id);
+  const isImdb = /^tt\d{5,10}$/.test(id);
+
+  let title = parsed.data.title || "";
+  let year = parsed.data.year || null;
+
+  const isPlaceholderTitle = (val: string) =>
+    !val || /^(Title #|IMDb |movie |tv )/.test(val);
+
+  if (!isDirectSubjectId && isPlaceholderTitle(title)) {
+    const tmdbId = isImdb
+      ? Number.parseInt(id.replace(/\D/g, ""), 10) || 1
+      : Number(id);
+    const lookupType = type ?? "movie";
+
+    try {
+      const db = getDb();
+      const cached = db
+        .select({ title: titles.title, year: titles.year })
+        .from(titles)
+        .where(and(eq(titles.tmdbId, tmdbId), eq(titles.type, lookupType)))
+        .get();
+      if (cached) {
+        title = cached.title;
+        year = year ?? cached.year;
+      }
+    } catch {
+      // Non-fatal DB lookup miss
+    }
+
+    if (isPlaceholderTitle(title)) {
+      if (isImdb) {
+        const cine = await fetchCinemetaTitleDetail(lookupType, id).catch(
+          () => null
+        );
+        if (cine) {
+          title = cine.title;
+          year = year ?? cine.year;
+        }
+      } else {
+        const detail = await getTitleDetail(lookupType, tmdbId).catch(() => null);
+        if (detail) {
+          title = detail.title;
+          year = year ?? detail.year;
+        }
+      }
+    }
+  }
+
+  const allow4k =
+    parsed.data.allow4k === "1" || parsed.data.allow4k === "true";
+
+  try {
+    const payload = await resolveMovieboxLinks({
+      id,
+      type,
+      title,
+      year,
+      se,
+      ep,
+      allow4k,
+    });
+
+    return NextResponse.json<MovieboxResolvePayload>(payload, {
+      status: 200,
+      headers: {
+        ...CORS_HEADERS,
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch {
+    return NextResponse.json(
+      { error: "MovieBox resolution failed", code: 502 },
+      { status: 502, headers: CORS_HEADERS }
+    );
+  }
+}

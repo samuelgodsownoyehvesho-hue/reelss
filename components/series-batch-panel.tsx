@@ -1,0 +1,667 @@
+"use client";
+
+import React, { useMemo, useRef, useState } from "react";
+import {
+  CheckSquare,
+  Download,
+  FileArchive,
+  Loader2,
+  Play,
+  Square,
+  XCircle,
+} from "lucide-react";
+import type { MovieboxLinkItem } from "@/lib/moviebox";
+import {
+  formatByteSizeLabel,
+  formatSeriesEpisodeCode,
+  selectBatchLinkByPreference,
+  type BatchQualityPreference,
+  type SeriesEpisodeInfo,
+  type SeriesSeasonInfo,
+} from "@/lib/series-utils";
+
+interface SeriesBatchPanelProps {
+  id: number | string;
+  title: string;
+  year?: string;
+  seasons: SeriesSeasonInfo[];
+  loading: boolean;
+  error: string | null;
+  activeSeason: number;
+  activeEpisode: number;
+  onSelectEpisode: (season: number, episode: number) => void;
+}
+
+interface EpisodeDownloadState {
+  status: "idle" | "resolving" | "ready" | "downloading" | "done" | "error";
+  link?: MovieboxLinkItem;
+  error?: string;
+}
+
+function episodeKey(se: number, ep: number): string {
+  return `${se}:${ep}`;
+}
+
+export function SeriesBatchPanel({
+  id,
+  title,
+  year,
+  seasons,
+  loading,
+  error,
+  activeSeason,
+  activeEpisode,
+  onSelectEpisode,
+}: SeriesBatchPanelProps) {
+  const [viewTab, setViewTab] = useState<number | "all">(activeSeason || 1);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [pref, setPref] = useState<BatchQualityPreference>("smallest");
+  const [epStates, setEpStates] = useState<Record<string, EpisodeDownloadState>>(
+    {}
+  );
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchSummary, setBatchSummary] = useState<string | null>(null);
+  const abortBatchRef = useRef<AbortController | null>(null);
+
+  // Sync initial viewTab when seasons first populate if current tab isn't present
+  const effectiveViewTab = useMemo(() => {
+    if (viewTab === "all") return "all";
+    if (seasons.some((s) => s.seasonNumber === viewTab)) return viewTab;
+    return seasons[0]?.seasonNumber ?? 1;
+  }, [viewTab, seasons]);
+
+  const allEpisodes = useMemo(() => {
+    return seasons.flatMap((s) => s.episodes);
+  }, [seasons]);
+
+  const visibleEpisodes: SeriesEpisodeInfo[] = useMemo(() => {
+    if (effectiveViewTab === "all") return allEpisodes;
+    return (
+      seasons.find((s) => s.seasonNumber === effectiveViewTab)?.episodes ?? []
+    );
+  }, [effectiveViewTab, seasons, allEpisodes]);
+
+  const totalEpisodesCount = allEpisodes.length;
+
+  const selectedEpisodesList = useMemo(() => {
+    return allEpisodes.filter((ep) =>
+      selectedKeys.has(episodeKey(ep.season, ep.episode))
+    );
+  }, [allEpisodes, selectedKeys]);
+
+  const allVisibleSelected = useMemo(() => {
+    if (visibleEpisodes.length === 0) return false;
+    return visibleEpisodes.every((ep) =>
+      selectedKeys.has(episodeKey(ep.season, ep.episode))
+    );
+  }, [visibleEpisodes, selectedKeys]);
+
+  const resolvedBatchBytes = useMemo(() => {
+    let total = 0;
+    for (const ep of selectedEpisodesList) {
+      const st = epStates[episodeKey(ep.season, ep.episode)];
+      if (st?.link?.size && st.link.size > 0) {
+        total += st.link.size;
+      }
+    }
+    return total;
+  }, [selectedEpisodesList, epStates]);
+
+  const toggleEpisode = (se: number, ep: number) => {
+    const key = episodeKey(se, ep);
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleVisibleSeasonSelection = () => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const ep of visibleEpisodes) {
+          next.delete(episodeKey(ep.season, ep.episode));
+        }
+      } else {
+        for (const ep of visibleEpisodes) {
+          next.add(episodeKey(ep.season, ep.episode));
+        }
+      }
+      return next;
+    });
+  };
+
+  const selectCompleteSeries = () => {
+    setSelectedKeys(
+      new Set(allEpisodes.map((ep) => episodeKey(ep.season, ep.episode)))
+    );
+  };
+
+  const clearSelection = () => {
+    setSelectedKeys(new Set());
+    setBatchSummary(null);
+  };
+
+  const resolveSingleEpisode = async (
+    se: number,
+    ep: number,
+    signal?: AbortSignal
+  ): Promise<MovieboxLinkItem | null> => {
+    const key = episodeKey(se, ep);
+    setEpStates((prev) => ({ ...prev, [key]: { status: "resolving" } }));
+
+    const params = new URLSearchParams({
+      type: "tv",
+      id: String(id),
+      title,
+      se: String(se),
+      ep: String(ep),
+    });
+    if (year) params.set("year", year);
+
+    try {
+      const res = await fetch(`/api/resolve?${params.toString()}`, { signal });
+      const json = (await res.json().catch(() => null)) as {
+        links?: MovieboxLinkItem[];
+        error?: string;
+      } | null;
+
+      if (!res.ok) {
+        throw new Error(json?.error || `HTTP ${res.status}`);
+      }
+
+      const chosen = selectBatchLinkByPreference(json?.links ?? [], pref);
+      if (!chosen || !chosen.direct) {
+        throw new Error("No direct MP4 available");
+      }
+
+      setEpStates((prev) => ({
+        ...prev,
+        [key]: { status: "ready", link: chosen },
+      }));
+      return chosen;
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === "AbortError") {
+        setEpStates((prev) => ({ ...prev, [key]: { status: "idle" } }));
+        return null;
+      }
+      setEpStates((prev) => ({
+        ...prev,
+        [key]: {
+          status: "error",
+          error: err instanceof Error ? err.message : "Unavailable",
+        },
+      }));
+      return null;
+    }
+  };
+
+  const triggerNativeAnchorDownload = (url: string, filename: string) => {
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.rel = "noopener noreferrer";
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  };
+
+  const handleBatchMp4Download = async () => {
+    if (selectedEpisodesList.length === 0 || batchRunning) return;
+
+    const controller = new AbortController();
+    abortBatchRef.current = controller;
+    setBatchRunning(true);
+    setBatchSummary(`Resolving ${selectedEpisodesList.length} episodes...`);
+
+    let completed = 0;
+    let failed = 0;
+    let totalBytes = 0;
+    const queue = [...selectedEpisodesList];
+    const resolvedItems: Array<{
+      key: string;
+      code: string;
+      link: MovieboxLinkItem;
+    }> = [];
+
+    // Resolve up to 2 episodes concurrently without buffering any video bytes in memory
+    const worker = async () => {
+      while (queue.length > 0 && !controller.signal.aborted) {
+        const nextEp = queue.shift();
+        if (!nextEp) break;
+        const key = episodeKey(nextEp.season, nextEp.episode);
+        const code = formatSeriesEpisodeCode(nextEp.season, nextEp.episode);
+        const link = await resolveSingleEpisode(
+          nextEp.season,
+          nextEp.episode,
+          controller.signal
+        );
+        if (link) {
+          completed += 1;
+          totalBytes += link.size || 0;
+          resolvedItems.push({ key, code, link });
+          setBatchSummary(
+            `Resolved ${completed}/${selectedEpisodesList.length} (${formatByteSizeLabel(totalBytes)})`
+          );
+        } else if (!controller.signal.aborted) {
+          failed += 1;
+        }
+      }
+    };
+
+    await Promise.all([worker(), worker()]);
+
+    // Sort in natural episode order before dispatching native downloads
+    resolvedItems.sort((a, b) => a.code.localeCompare(b.code));
+
+    for (let i = 0; i < resolvedItems.length; i += 1) {
+      if (controller.signal.aborted) break;
+      const item = resolvedItems[i];
+      setEpStates((prev) => ({
+        ...prev,
+        [item.key]: { status: "downloading", link: item.link },
+      }));
+
+      triggerNativeAnchorDownload(
+        item.link.downloadUrl,
+        `${title} ${item.code} ${item.link.quality}.mp4`
+      );
+
+      setEpStates((prev) => ({
+        ...prev,
+        [item.key]: { status: "done", link: item.link },
+      }));
+
+      if (i + 1 < resolvedItems.length) {
+        await new Promise((r) => setTimeout(r, 850));
+      }
+    }
+
+    if (controller.signal.aborted) {
+      setBatchSummary("Batch download cancelled.");
+    } else {
+      const sizeStr =
+        totalBytes > 0 ? ` · ${formatByteSizeLabel(totalBytes)}` : "";
+      setBatchSummary(
+        failed > 0
+          ? `Started ${completed} MP4 downloads${sizeStr} (${failed} unavailable)`
+          : `Started ${completed} MP4 downloads${sizeStr}`
+      );
+    }
+
+    setBatchRunning(false);
+    abortBatchRef.current = null;
+  };
+
+  const cancelBatch = () => {
+    abortBatchRef.current?.abort();
+  };
+
+  const batchZipHref = useMemo(() => {
+    if (selectedEpisodesList.length === 0 || selectedEpisodesList.length > 25) {
+      return null;
+    }
+    const epsParam = selectedEpisodesList
+      .map((ep) => `${ep.season}:${ep.episode}`)
+      .join(",");
+    const archiveLabel =
+      effectiveViewTab !== "all" && allVisibleSelected && selectedEpisodesList.length === visibleEpisodes.length
+        ? `${title} Season ${effectiveViewTab}`
+        : `${title} (${selectedEpisodesList.length} Episodes)`;
+
+    const params = new URLSearchParams({
+      id: String(id),
+      title,
+      eps: epsParam,
+      pref,
+      name: archiveLabel,
+    });
+    if (year) params.set("year", year);
+    return `/api/batch-zip?${params.toString()}`;
+  }, [
+    selectedEpisodesList,
+    effectiveViewTab,
+    allVisibleSelected,
+    visibleEpisodes.length,
+    title,
+    id,
+    pref,
+    year,
+  ]);
+
+  return (
+    <section
+      aria-label="Complete Series Episodes and Batch Downloads"
+      className="rounded-xl bg-[#1f1f1f] ring-1 ring-white/10 overflow-hidden"
+    >
+      {/* Header Row */}
+      <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-5 border-b border-white/10">
+        <div>
+          <h2 className="text-lg font-bold text-white">
+            Complete Series Episodes
+          </h2>
+          <p className="text-xs text-white/60 mt-0.5 tabular-nums">
+            {loading
+              ? "Loading all seasons and episodes..."
+              : `${seasons.length} ${seasons.length === 1 ? "Season" : "Seasons"} · ${totalEpisodesCount} Episodes`}
+          </p>
+        </div>
+
+        {/* Batch Quality Preference */}
+        <div
+          role="group"
+          aria-label="Batch download quality"
+          className="inline-flex rounded-lg bg-[#141414] p-1 ring-1 ring-white/10"
+        >
+          {(
+            [
+              { key: "smallest", label: "Smallest MP4" },
+              { key: "720p", label: "720p MP4" },
+              { key: "1080p", label: "1080p MP4" },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.key}
+              type="button"
+              aria-pressed={pref === opt.key}
+              onClick={() => setPref(opt.key)}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                pref === opt.key
+                  ? "bg-[#E50914] text-white"
+                  : "text-white/70 hover:text-white"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Season Tabs */}
+      {!loading && seasons.length > 0 && (
+        <div
+          role="tablist"
+          aria-label="Series seasons"
+          className="flex items-center gap-2 overflow-x-auto px-6 py-3 bg-[#181818] border-b border-white/10"
+        >
+          {seasons.map((s) => {
+            const active = effectiveViewTab === s.seasonNumber;
+            return (
+              <button
+                key={s.seasonNumber}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  setViewTab(s.seasonNumber);
+                  onSelectEpisode(s.seasonNumber, s.episodes[0]?.episode ?? 1);
+                }}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 tabular-nums transition-colors ${
+                  active
+                    ? "bg-white text-black"
+                    : "bg-[#262626] text-white/75 hover:text-white hover:bg-[#333]"
+                }`}
+              >
+                Season {s.seasonNumber} ({s.episodeCount})
+              </button>
+            );
+          })}
+          {seasons.length > 1 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveViewTab === "all"}
+              onClick={() => setViewTab("all")}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 tabular-nums transition-colors ${
+                effectiveViewTab === "all"
+                  ? "bg-white text-black"
+                  : "bg-[#262626] text-white/75 hover:text-white hover:bg-[#333]"
+              }`}
+            >
+              All Seasons ({totalEpisodesCount})
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Batch Action Bar */}
+      {!loading && totalEpisodesCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-3.5 bg-[#161616] border-b border-white/10">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleVisibleSeasonSelection}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#262626] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#333] whitespace-nowrap shrink-0 transition-colors"
+            >
+              {allVisibleSelected ? (
+                <CheckSquare className="h-3.5 w-3.5 text-[#E50914]" aria-hidden="true" />
+              ) : (
+                <Square className="h-3.5 w-3.5 text-white/60" aria-hidden="true" />
+              )}
+              <span>
+                {allVisibleSelected
+                  ? effectiveViewTab === "all"
+                    ? "Deselect All"
+                    : `Deselect Season ${effectiveViewTab}`
+                  : effectiveViewTab === "all"
+                    ? `Select All (${visibleEpisodes.length})`
+                    : `Select Season ${effectiveViewTab} (${visibleEpisodes.length})`}
+              </span>
+            </button>
+
+            {seasons.length > 1 && (
+              <button
+                type="button"
+                onClick={selectCompleteSeries}
+                className="rounded-lg bg-[#262626] px-3 py-1.5 text-xs font-semibold text-white/85 hover:bg-[#333] hover:text-white whitespace-nowrap shrink-0 tabular-nums transition-colors"
+              >
+                Select Complete Series ({totalEpisodesCount})
+              </button>
+            )}
+
+            {selectedEpisodesList.length > 0 && (
+              <button
+                type="button"
+                onClick={clearSelection}
+                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-white/60 hover:text-white whitespace-nowrap shrink-0"
+              >
+                Clear ({selectedEpisodesList.length})
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {resolvedBatchBytes > 0 && (
+              <span className="text-xs font-mono tabular-nums text-emerald-400">
+                {formatByteSizeLabel(resolvedBatchBytes)}
+              </span>
+            )}
+
+            {batchRunning ? (
+              <button
+                type="button"
+                onClick={cancelBatch}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-4 py-2 text-xs font-bold text-white hover:bg-[#3a3a3a] whitespace-nowrap shrink-0"
+              >
+                <XCircle className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+                <span>Cancel Batch</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={selectedEpisodesList.length === 0}
+                onClick={() => void handleBatchMp4Download()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#E50914] px-4 py-2 text-xs font-bold text-white hover:bg-[#c80812] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  Download Selected MP4s ({selectedEpisodesList.length})
+                </span>
+              </button>
+            )}
+
+            {batchZipHref ? (
+              <a
+                href={batchZipHref}
+                download
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/20 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <FileArchive className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Download .zip ({selectedEpisodesList.length})</span>
+              </a>
+            ) : selectedEpisodesList.length > 25 ? (
+              <span className="text-[11px] text-white/50">
+                .zip supports up to 25 eps at once (use MP4 batch above)
+              </span>
+            ) : null}
+          </div>
+        </div>
+      )}
+
+      {batchSummary && (
+        <div className="px-6 py-2.5 bg-[#1b241d] border-b border-white/10 text-xs font-medium text-emerald-300 tabular-nums">
+          {batchSummary}
+        </div>
+      )}
+
+      {/* Episode List */}
+      {loading ? (
+        <div className="p-6 space-y-2.5" aria-busy="true">
+          {[1, 2, 3, 4].map((idx) => (
+            <div
+              key={idx}
+              className="h-12 w-full animate-pulse rounded-lg bg-[#2a2a2a]"
+            />
+          ))}
+        </div>
+      ) : error ? (
+        <div className="p-6 text-sm text-amber-300">{error}</div>
+      ) : visibleEpisodes.length === 0 ? (
+        <div className="p-6 text-sm text-white/60">
+          No episodes listed for this selection.
+        </div>
+      ) : (
+        <div className="divide-y divide-white/10 max-h-[520px] overflow-y-auto">
+          {visibleEpisodes.map((ep) => {
+            const key = episodeKey(ep.season, ep.episode);
+            const code = formatSeriesEpisodeCode(ep.season, ep.episode);
+            const checked = selectedKeys.has(key);
+            const isInspecting =
+              activeSeason === ep.season && activeEpisode === ep.episode;
+            const st = epStates[key];
+
+            return (
+              <div
+                key={key}
+                className={`flex flex-wrap items-center justify-between gap-3 px-6 py-3 transition-colors ${
+                  isInspecting ? "bg-[#282828]" : "hover:bg-[#232323]"
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleEpisode(ep.season, ep.episode)}
+                    aria-label={`Select ${code} ${ep.name}`}
+                    className="h-4 w-4 rounded border-white/30 bg-[#141414] accent-[#E50914] cursor-pointer shrink-0"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => onSelectEpisode(ep.season, ep.episode)}
+                    className="flex items-center gap-3 min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded"
+                  >
+                    <span className="font-mono text-xs font-bold text-[#E50914] tabular-nums shrink-0 w-14">
+                      {code}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium text-white">
+                        {ep.name}
+                      </p>
+                      <p className="text-[11px] text-white/50 tabular-nums">
+                        {ep.airDate ? ep.airDate : `Season ${ep.season}`}
+                        {st?.link?.sizeLabel
+                          ? ` · ${st.link.quality} (${st.link.sizeLabel})`
+                          : ""}
+                      </p>
+                    </div>
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onSelectEpisode(ep.season, ep.episode)}
+                    aria-label={`Inspect ${code}`}
+                    className={`inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+                      isInspecting
+                        ? "bg-white text-black"
+                        : "bg-[#2a2a2a] text-white/80 hover:text-white hover:bg-[#3a3a3a]"
+                    }`}
+                  >
+                    <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                    <span>{isInspecting ? "Active" : "Select"}</span>
+                  </button>
+
+                  {st?.status === "error" ? (
+                    <button
+                      type="button"
+                      onClick={() => void resolveSingleEpisode(ep.season, ep.episode)}
+                      className="text-xs font-medium text-amber-300 hover:underline whitespace-nowrap"
+                    >
+                      Retry ({st.error})
+                    </button>
+                  ) : st?.link ? (
+                    <a
+                      href={st.link.downloadUrl}
+                      download
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={`Download ${code} ${st.link.quality} MP4 (${st.link.sizeLabel})`}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#E50914] px-3 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap transition-colors"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {st.link.quality} ({st.link.sizeLabel})
+                      </span>
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={st?.status === "resolving"}
+                      onPointerDown={() =>
+                        void resolveSingleEpisode(ep.season, ep.episode)
+                      }
+                      onClick={() =>
+                        void resolveSingleEpisode(ep.season, ep.episode)
+                      }
+                      aria-label={`Download ${code} MP4`}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-white/10 px-3 text-xs font-semibold text-white hover:bg-[#E50914] disabled:opacity-60 whitespace-nowrap transition-colors"
+                    >
+                      {st?.status === "resolving" ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          <span>Resolving...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>1-Click MP4</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

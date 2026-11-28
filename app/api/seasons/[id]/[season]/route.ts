@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getTvSeasonEpisodes } from "@/lib/tmdb";
+import { getTvSeasonEpisodes, hasLiveTmdbKey } from "@/lib/tmdb";
+import { getCompleteSeriesCatalog } from "@/lib/series";
 
 export const runtime = "nodejs";
 
@@ -23,7 +24,33 @@ export async function GET(
     );
   }
 
-  const episodes = await getTvSeasonEpisodes(tmdbId, seasonNumber);
+  let episodes = hasLiveTmdbKey()
+    ? await getTvSeasonEpisodes(tmdbId, seasonNumber)
+    : [];
+
+  if (episodes.length === 0) {
+    const complete = await getCompleteSeriesCatalog({ id: String(tmdbId) }).catch(
+      () => null
+    );
+    const matchedSeason = complete?.seasons.find(
+      (s) => s.seasonNumber === seasonNumber
+    );
+    if (matchedSeason) {
+      episodes = matchedSeason.episodes.map((ep) => ({
+        id: tmdbId * 10000 + seasonNumber * 100 + ep.episode,
+        episodeNumber: ep.episode,
+        seasonNumber: ep.season,
+        name: ep.name,
+        overview: ep.overview || "",
+        runtime: ep.runtime ?? null,
+        stillPath: null,
+        airDate: ep.airDate || "",
+      }));
+    } else {
+      episodes = await getTvSeasonEpisodes(tmdbId, seasonNumber);
+    }
+  }
+
   return NextResponse.json(
     { episodes },
     {

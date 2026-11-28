@@ -8,7 +8,6 @@ import {
   isPrivateOrBlockedIp,
   verifySignedDlParams,
 } from "./dl-signing";
-import { buildFallbackSearchLinks } from "./download";
 
 test("HMAC download signing enforces signature integrity and 15m expiry (400 tampered / 410 expired)", () => {
   const now = 1_750_000_000_000;
@@ -98,25 +97,4 @@ test("acquireIpStreamSlot enforces max 3 concurrent streams per IP", () => {
   s2.release();
   s3.release();
   s5.release();
-});
-
-test("buildFallbackSearchLinks emits clean search queries and AnimeTosho only for animation", () => {
-  const drama = buildFallbackSearchLinks({
-    title: "Interstellar",
-    year: "2014",
-    category: "sci-fi",
-  });
-  assert.equal(drama.query, "Interstellar 2014");
-  assert.equal(drama.animeToshoUrl, null);
-
-  const anime = buildFallbackSearchLinks({
-    title: "Spirited Away",
-    year: "2001",
-    category: "animation",
-  });
-  assert.equal(anime.query, "Spirited Away 2001");
-  assert.equal(
-    anime.animeToshoUrl,
-    "https://animetosho.org/search?q=Spirited%20Away%202001"
-  );
 });

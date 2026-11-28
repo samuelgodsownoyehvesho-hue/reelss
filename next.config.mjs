@@ -28,6 +28,16 @@ const nextConfig = {
         hostname: "ia.media-imdb.com",
         pathname: "/**",
       },
+      {
+        protocol: "https",
+        hostname: "**.aoneroom.com",
+        pathname: "/**",
+      },
+      {
+        protocol: "https",
+        hostname: "**.hakunaymatata.com",
+        pathname: "/**",
+      },
     ],
   },
   serverExternalPackages: ["better-sqlite3"],

@@ -1,28 +1,40 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { searchCinemeta, fetchCinemetaTitleDetail } from "@/lib/cinemeta";
+import { searchMoviebox } from "@/lib/moviebox";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 25;
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+};
 
 export async function GET(req: NextRequest) {
   const rateCheck = checkRateLimit(req);
   if (!rateCheck.allowed) {
     return NextResponse.json(
-      { error: "Too many requests" },
+      { error: "Too many requests", code: 429 },
       {
         status: 429,
-        headers: { "Retry-After": String(rateCheck.retryAfterSeconds) },
+        headers: {
+          ...CORS_HEADERS,
+          "Retry-After": String(rateCheck.retryAfterSeconds),
+        },
       }
     );
   }
 
   const q = req.nextUrl.searchParams.get("q")?.trim() || "";
   if (!q) {
-    return NextResponse.json({ results: [] }, { status: 200 });
+    return NextResponse.json(
+      { code: 0, results: [] },
+      { status: 200, headers: CORS_HEADERS }
+    );
   }
 
-  // Check if q is a raw ID (e.g. tt1375666 or numeric 27205)
+  // Raw ID shortcut (IMDb tt... or TMDB/MovieBox numeric ID)
   if (/^tt\d{5,10}$/.test(q)) {
     const detail =
       (await fetchCinemetaTitleDetail("movie", q).catch(() => null)) ||
@@ -30,6 +42,7 @@ export async function GET(req: NextRequest) {
     if (detail) {
       return NextResponse.json(
         {
+          code: 0,
           results: [
             {
               id: detail.id,
@@ -40,11 +53,12 @@ export async function GET(req: NextRequest) {
             },
           ],
         },
-        { status: 200 }
+        { status: 200, headers: CORS_HEADERS }
       );
     }
     return NextResponse.json(
       {
+        code: 0,
         results: [
           {
             id: q,
@@ -55,29 +69,53 @@ export async function GET(req: NextRequest) {
           },
         ],
       },
-      { status: 200 }
+      { status: 200, headers: CORS_HEADERS }
     );
   } else if (/^\d+$/.test(q)) {
-    const numericId = Number(q);
     return NextResponse.json(
       {
+        code: 0,
         results: [
           {
-            id: numericId,
+            id: q,
+            subjectId: q.length >= 13 ? q : undefined,
             type: "movie",
-            title: `Title #${numericId}`,
+            title: `Title #${q}`,
             year: "",
             poster: null,
           },
         ],
       },
-      { status: 200 }
+      { status: 200, headers: CORS_HEADERS }
     );
+  }
+
+  // Primary: MovieBox live search (POST /wefeed-mobile-bff/subject-api/search)
+  try {
+    const mbItems = await searchMoviebox(q, 1, 24);
+    if (mbItems.length > 0) {
+      return NextResponse.json(
+        {
+          code: 0,
+          results: mbItems.map((item) => ({
+            id: item.subjectId,
+            subjectId: item.subjectId,
+            type: item.type,
+            title: item.title,
+            year: item.year,
+            poster: item.poster,
+            detailPath: item.detailPath,
+          })),
+        },
+        { status: 200, headers: CORS_HEADERS }
+      );
+    }
+  } catch {
+    // Fall back to Cinemeta/TMDB if MovieBox search fails transiently
   }
 
   const tmdbKey = process.env.TMDB_API_KEY?.trim();
   if (!tmdbKey) {
-    // Fallback to Cinemeta search when TMDB_KEY is unset and resolve real TMDB IDs via /meta/
     const cinemetaResults = await searchCinemeta(q);
     const resolved = await Promise.all(
       cinemetaResults.slice(0, 12).map(async (item) => {
@@ -91,9 +129,10 @@ export async function GET(req: NextRequest) {
             poster: item.poster || null,
           };
         }
-        const metaDetail = await fetchCinemetaTitleDetail(mappedType, item.id).catch(
-          () => null
-        );
+        const metaDetail = await fetchCinemetaTitleDetail(
+          mappedType,
+          item.id
+        ).catch(() => null);
         return {
           id: metaDetail?.id || item.id,
           type: mappedType,
@@ -104,11 +143,10 @@ export async function GET(req: NextRequest) {
       })
     );
 
-    if (resolved.length === 0) {
-      return NextResponse.json({ error: "No results found" }, { status: 404 });
-    }
-
-    return NextResponse.json({ results: resolved }, { status: 200 });
+    return NextResponse.json(
+      { code: 0, results: resolved },
+      { status: 200, headers: CORS_HEADERS }
+    );
   }
 
   try {
@@ -122,7 +160,10 @@ export async function GET(req: NextRequest) {
     });
 
     if (!res.ok) {
-      return NextResponse.json({ error: "Search failed" }, { status: res.status });
+      return NextResponse.json(
+        { error: "Search failed", code: res.status },
+        { status: res.status, headers: CORS_HEADERS }
+      );
     }
 
     const data = (await res.json()) as {
@@ -149,8 +190,14 @@ export async function GET(req: NextRequest) {
           : null,
       }));
 
-    return NextResponse.json({ results }, { status: 200 });
+    return NextResponse.json(
+      { code: 0, results },
+      { status: 200, headers: CORS_HEADERS }
+    );
   } catch {
-    return NextResponse.json({ error: "Search error" }, { status: 500 });
+    return NextResponse.json(
+      { error: "Search error", code: 500 },
+      { status: 500, headers: CORS_HEADERS }
+    );
   }
 }

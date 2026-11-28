@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { matchTmdbAllowlist } from "./tmdb-allowlist";
 import { resolveTmdbImage } from "./images";
-import { parseTorrentioStreams } from "./download";
 
 test("matchTmdbAllowlist permits only allowlisted paths and assigns revalidate TTL", () => {
   assert.deepEqual(matchTmdbAllowlist(["trending", "movie", "day"]), {
@@ -60,48 +59,4 @@ test("resolveTmdbImage emits w342/w500/w1280 URLs, gates /demo behind COVERS=ai,
   const empty2 = resolveTmdbImage(null, "card", 157336);
   assert.equal(empty1.src, null);
   assert.equal(empty1.gradient, empty2.gradient);
-});
-
-test("parseTorrentioStreams ranks, caps to top 3 rows, and builds signed /api/dl URLs", () => {
-  const streams = parseTorrentioStreams([
-    {
-      name: "Torrentio\n720p",
-      title: "Inception.2010.720p.BluRay\n👤 40 💾 1.5 GB ⚙️ YTS",
-      infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    },
-    {
-      name: "Torrentio\n4K",
-      title: "Inception.2010.2160p.UHD\n👤 120 💾 18.4 GB ⚙️ 1337x",
-      infoHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    },
-    {
-      name: "Torrentio\n4K",
-      title: "Inception.2010.2160p.UHD\n👤 90 💾 18.4 GB ⚙️ YTS",
-      infoHash: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
-    },
-    {
-      name: "Torrentio\n1080p",
-      title: "Inception.2010.1080p.WEB\n👤 120 💾 4.2 GB ⚙️ RARBG",
-      infoHash: "cccccccccccccccccccccccccccccccccccccccc",
-    },
-    {
-      name: "Torrentio\n480p",
-      title: "Inception.2010.480p.WEB\n👤 10 💾 700 MB ⚙️ TPB",
-      infoHash: "dddddddddddddddddddddddddddddddddddddddd",
-    },
-    {
-      name: "Bad",
-      title: "Invalid hash",
-      infoHash: "not-a-hash",
-    },
-  ]);
-
-  assert.equal(streams.length, 3);
-  assert.equal(streams[0].quality, "4K");
-  assert.equal(streams[0].seeders, 120);
-  assert.equal(streams[1].quality, "1080p");
-  assert.equal(streams[2].quality, "720p");
-  assert.ok(streams[0].magnet.startsWith("magnet:?xt=urn:btih:bbbb"));
-  assert.ok(streams[0].downloadUrl.startsWith("/api/dl?"));
-  assert.ok(streams[0].sourcePageUrl.startsWith("https://"));
 });

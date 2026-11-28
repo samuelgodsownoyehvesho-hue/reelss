@@ -1,0 +1,122 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildEpisodeMp4Filename,
+  formatSeriesEpisodeCode,
+  groupEpisodesIntoSeasons,
+  normalizeCinemetaVideos,
+  parseEpisodeListParam,
+  sanitizeZipFilename,
+  selectBatchLinkByPreference,
+  synthesizeMovieboxSeasons,
+} from "./series";
+import type { MovieboxLinkItem } from "./moviebox";
+
+test("normalizeCinemetaVideos filters specials/zeros, deduplicates, and sorts episodes across seasons", () => {
+  const episodes = normalizeCinemetaVideos([
+    { season: 0, episode: 1, name: "Special" },
+    { season: 2, episode: 2, name: "Two" },
+    { season: 1, episode: 2, title: "Second", released: "2008-01-27T00:00:00.000Z" },
+    { season: 1, episode: 1, name: "Pilot", released: "2008-01-20T00:00:00.000Z" },
+    { season: 1, episode: 1, name: "Duplicate Pilot" },
+    { season: 2, episode: 1, name: "One" },
+  ]);
+
+  assert.equal(episodes.length, 4);
+  assert.deepEqual(
+    episodes.map((e) => `${e.season}:${e.episode}:${e.name}`),
+    ["1:1:Pilot", "1:2:Second", "2:1:One", "2:2:Two"]
+  );
+  assert.equal(episodes[0].airDate, "2008-01-20");
+
+  const seasons = groupEpisodesIntoSeasons(episodes);
+  assert.equal(seasons.length, 2);
+  assert.equal(seasons[0].seasonNumber, 1);
+  assert.equal(seasons[0].episodeCount, 2);
+  assert.equal(seasons[1].seasonNumber, 2);
+  assert.equal(seasons[1].episodeCount, 2);
+});
+
+test("synthesizeMovieboxSeasons creates complete seasons distributing totalEpisode cleanly", () => {
+  const seasons = synthesizeMovieboxSeasons(5, 42);
+  assert.equal(seasons.length, 5);
+  const total = seasons.reduce((acc, s) => acc + s.episodes.length, 0);
+  assert.equal(total, 42);
+  assert.equal(seasons[0].episodes[0].episode, 1);
+});
+
+test("parseEpisodeListParam validates bounds, deduplicates, and caps batch length", () => {
+  const parsed = parseEpisodeListParam(
+    "1:1, 1:2, 1:1, 0:1, 999:1, invalid, 2x3, 3-4",
+    5
+  );
+  assert.deepEqual(parsed, [
+    { se: 1, ep: 1 },
+    { se: 1, ep: 2 },
+    { se: 2, ep: 3 },
+    { se: 3, ep: 4 },
+  ]);
+
+  const capped = parseEpisodeListParam("1:1,1:2,1:3,1:4", 2);
+  assert.equal(capped.length, 2);
+});
+
+test("selectBatchLinkByPreference selects smallest, 720p, or 1080p direct MP4 accurately", () => {
+  const sampleLinks: MovieboxLinkItem[] = [
+    {
+      id: "360",
+      quality: "360p",
+      resolution: 360,
+      codec: "H264",
+      url: "https://bcdnxw.hakunaymatata.com/a.mp4",
+      size: 150_000_000,
+      sizeLabel: "143.1 MB",
+      direct: true,
+      signCookie: "",
+      streamUrl: "/api/stream?u=a",
+      downloadUrl: "/api/download?u=a",
+    },
+    {
+      id: "720",
+      quality: "720p",
+      resolution: 720,
+      codec: "H264",
+      url: "https://bcdnxw.hakunaymatata.com/b.mp4",
+      size: 420_000_000,
+      sizeLabel: "400.5 MB",
+      direct: true,
+      signCookie: "",
+      streamUrl: "/api/stream?u=b",
+      downloadUrl: "/api/download?u=b",
+    },
+    {
+      id: "1080",
+      quality: "1080p",
+      resolution: 1080,
+      codec: "H264",
+      url: "https://bcdnxw.hakunaymatata.com/c.mp4",
+      size: 900_000_000,
+      sizeLabel: "858.3 MB",
+      direct: true,
+      signCookie: "",
+      streamUrl: "/api/stream?u=c",
+      downloadUrl: "/api/download?u=c",
+    },
+  ];
+
+  assert.equal(selectBatchLinkByPreference(sampleLinks, "smallest")?.id, "360");
+  assert.equal(selectBatchLinkByPreference(sampleLinks, "720p")?.id, "720");
+  assert.equal(selectBatchLinkByPreference(sampleLinks, "1080p")?.id, "1080");
+});
+
+test("formatSeriesEpisodeCode, buildEpisodeMp4Filename, and sanitizeZipFilename produce safe names", () => {
+  assert.equal(formatSeriesEpisodeCode(1, 5), "S01E05");
+  assert.equal(
+    buildEpisodeMp4Filename("Breaking Bad: Remastered", 5, 16, "480p"),
+    "Breaking Bad Remastered S05E16 480p.mp4"
+  );
+  assert.equal(
+    sanitizeZipFilename("../Stranger/Things? Season 1"),
+    "Stranger Things Season 1.zip"
+  );
+});

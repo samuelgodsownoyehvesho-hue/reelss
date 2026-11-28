@@ -173,6 +173,14 @@ const BUILTIN_ALLOWED_HOST_PATTERNS: ReadonlyArray<string> = [
   "*.download.real-debrid.com",
   "*.rdeb.io",
   "api.real-debrid.com",
+  "*.torbox.app",
+  "torbox.app",
+  "*.torbox.host",
+  "*.torbox.cloud",
+  "*.tbcdn.net",
+  "*.hakunaymatata.com",
+  "*.aoneroom.com",
+  "*.inmoviebox.com",
   "torrentio.strem.fun",
   "itorrents.org",
   "torcache.net",
@@ -186,6 +194,14 @@ function getAllowedHostPatterns(): string[] {
       patterns.push(new URL(cobalt).hostname.toLowerCase());
     } catch {
       // ignore invalid COBALT_URL
+    }
+  }
+  const moviebox = process.env.MOVIEBOX_API_URL?.trim();
+  if (moviebox) {
+    try {
+      patterns.push(new URL(moviebox).hostname.toLowerCase());
+    } catch {
+      // ignore invalid MOVIEBOX_API_URL
     }
   }
   const extra = process.env.DL_ALLOWED_HOSTS?.trim();

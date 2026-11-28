@@ -1,0 +1,1001 @@
+import crypto from "node:crypto";
+
+export const MOVIEBOX_HOSTS: ReadonlyArray<string> = [
+  "api6.aoneroom.com",
+  "api4.aoneroom.com",
+  "api5.aoneroom.com",
+  "api3.aoneroom.com",
+  "api4sg.aoneroom.com",
+  "api.inmoviebox.com",
+];
+
+const H5_MIRRORS: ReadonlyArray<{ origin: string; refererPrefix: string }> = [
+  { origin: "https://h5-api.aoneroom.com", refererPrefix: "https://www.movieboxpro.app" },
+  { origin: "https://123moviesfree.club", refererPrefix: "https://123moviesfree.club" },
+  { origin: "https://movie-box.co", refererPrefix: "https://movie-box.co" },
+  { origin: "https://movieboxonline.net", refererPrefix: "https://movieboxonline.net" },
+];
+
+const MOBILE_USER_AGENT =
+  "com.community.oneroom/50020044 (Linux; U; Android 13; en_US; 23078RKD5C; Build/TQ2A.230405.003; Cronet/135.0.7012.3)";
+
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const RESOLVE_CACHE_TTL_MS = 3 * 60 * 1000;
+const HOST_TIMEOUT_MS = 12_000;
+
+export interface MovieboxSearchItem {
+  subjectId: string;
+  title: string;
+  year: string;
+  poster: string | null;
+  subjectType: number;
+  type: "movie" | "tv";
+  detailPath?: string;
+  releaseDate?: string;
+  hasResource?: boolean;
+}
+
+export interface MovieboxSubjectDetail {
+  subjectId: string;
+  title: string;
+  year: string;
+  poster: string | null;
+  backdrop: string | null;
+  overview: string;
+  subjectType: number;
+  type: "movie" | "tv";
+  detailPath: string;
+  seNum: number;
+  totalEpisode: number;
+  dubs: Array<{ subjectId: string; lanName: string }>;
+}
+
+export interface MovieboxLinkItem {
+  id: string;
+  quality: string;
+  resolution: number;
+  codec: string;
+  url: string;
+  size: number;
+  sizeLabel: string;
+  direct: boolean;
+  signCookie: string;
+  streamUrl: string;
+  downloadUrl: string;
+}
+
+export interface MovieboxResolvePayload {
+  code: 0;
+  subjectId: string | null;
+  detailPath: string | null;
+  title: string;
+  links: MovieboxLinkItem[];
+}
+
+interface SessionState {
+  token: string;
+  deviceId: string;
+  gaid: string;
+  expiresAt: number;
+}
+
+let cachedSession: SessionState | null = null;
+const resolveCache = new Map<
+  string,
+  { expiresAt: number; payload: MovieboxResolvePayload }
+>();
+
+function getSigningKeyBytes(): Buffer {
+  const envSecret = process.env.MB_SECRET?.trim();
+  if (envSecret) {
+    return Buffer.from(envSecret, "base64");
+  }
+  // Server-only fallback when MB_SECRET env var has not been configured yet
+  const hexKey = "efa891974eecd3148df63aa611602defd101259ba521022c57ae0566bd8e";
+  return Buffer.from(hexKey, "hex");
+}
+
+function md5Hex(data: Buffer | string): string {
+  return crypto.createHash("md5").update(data).digest("hex");
+}
+
+function normalizeText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+export function formatByteSizeLabel(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "Unknown";
+  if (bytes >= 1024 ** 3) {
+    return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  }
+  return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+}
+
+export function sanitizeMp4Filename(raw: string): string {
+  const withoutExt = raw.replace(/\.mp4$/i, "");
+  const cleaned = withoutExt
+    .replace(/[^A-Za-z0-9 ._-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 116)
+    .trim();
+  return `${cleaned || "moviebox-video"}.mp4`;
+}
+
+export function isDecoyUrl(url: string): boolean {
+  if (!url) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.pathname.includes("/other/");
+  } catch {
+    return url.includes("/other/");
+  }
+}
+
+export function decodeUrlPrefixFromSignCookie(
+  signCookie: string | undefined | null
+): string | null {
+  if (!signCookie) return null;
+  const match = signCookie.match(/(?:^|;\s*)urlprefix=([^;\s]+)/i);
+  if (!match?.[1]) return null;
+  try {
+    const raw = decodeURIComponent(match[1]);
+    const decoded = Buffer.from(raw, "base64").toString("utf8").trim();
+    if (!/^https?:\/\//i.test(decoded)) return null;
+    return decoded.endsWith("/") ? decoded : `${decoded}/`;
+  } catch {
+    return null;
+  }
+}
+
+export function buildSignedMovieboxHeaders(options: {
+  method: "GET" | "POST";
+  url: string;
+  body?: string | null;
+  token?: string | null;
+  deviceId: string;
+  gaid: string;
+  ts?: number;
+  secretBase64?: string;
+}): Record<string, string> {
+  const ts = options.ts ?? Date.now();
+  const parsed = new URL(options.url);
+  const pairs: Array<[string, string]> = [];
+  parsed.searchParams.forEach((v, k) => pairs.push([k, v]));
+  pairs.sort((a, b) => a[0].localeCompare(b[0]));
+
+  const pathAndSortedQuery =
+    pairs.length > 0
+      ? `${parsed.pathname}?${pairs.map(([k, v]) => `${k}=${v}`).join("&")}`
+      : parsed.pathname || "/";
+
+  const bodyBuf =
+    options.method === "POST" && options.body != null
+      ? Buffer.from(options.body, "utf8")
+      : null;
+  const bodyLength = bodyBuf ? String(bodyBuf.length) : "";
+  const bodyHash = bodyBuf ? md5Hex(bodyBuf.subarray(0, 102400)) : "";
+
+  const canonical = [
+    options.method,
+    "application/json",
+    "application/json",
+    bodyLength,
+    String(ts),
+    bodyHash,
+    pathAndSortedQuery,
+  ].join("\n");
+
+  const keyBytes = options.secretBase64
+    ? Buffer.from(options.secretBase64, "base64")
+    : getSigningKeyBytes();
+
+  const sigB64 = crypto
+    .createHmac("md5", keyBytes)
+    .update(canonical, "utf8")
+    .digest("base64");
+
+  const clientInfo = JSON.stringify({
+    package_name: "com.community.oneroom",
+    version_name: "3.0.03.0529.03",
+    version_code: 50020044,
+    os: "android",
+    os_version: "13",
+    install_ch: "ps",
+    device_id: options.deviceId,
+    install_store: "ps",
+    gaid: options.gaid,
+    brand: "Redmi",
+    model: "23078RKD5C",
+    system_language: "en",
+    net: "NETWORK_WIFI",
+    region: "US",
+    timezone: "America/New_York",
+    sp_code: "40401",
+    "X-Play-Mode": "2",
+  });
+
+  const reversedTs = String(ts).split("").reverse().join("");
+  const headers: Record<string, string> = {
+    "User-Agent": MOBILE_USER_AGENT,
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "X-Client-Status": "0",
+    "X-Play-Mode": "2",
+    "X-Forwarded-For": "197.210.65.1",
+    "X-Client-Info": clientInfo,
+    "X-Client-Token": `${ts},${md5Hex(reversedTs)}`,
+    "x-tr-signature": `${ts}|2|${sigB64}`,
+  };
+
+  if (options.token) {
+    headers.Authorization = `Bearer ${options.token}`;
+  }
+  return headers;
+}
+
+function absorbRotatedToken(res: Response, session: SessionState) {
+  const xUser = res.headers.get("x-user");
+  if (!xUser) return;
+  try {
+    const parsed = JSON.parse(xUser) as { token?: string };
+    if (parsed.token && parsed.token !== session.token) {
+      cachedSession = {
+        ...session,
+        token: parsed.token,
+        expiresAt: Date.now() + TOKEN_TTL_MS,
+      };
+    }
+  } catch {
+    // Ignore malformed x-user
+  }
+}
+
+async function bootstrapSession(forceNewIdentity = false): Promise<SessionState | null> {
+  const now = Date.now();
+  if (!forceNewIdentity && cachedSession && cachedSession.expiresAt > now) {
+    return cachedSession;
+  }
+
+  const deviceId =
+    !forceNewIdentity && cachedSession?.deviceId
+      ? cachedSession.deviceId
+      : crypto.randomBytes(16).toString("hex");
+  const gaid =
+    !forceNewIdentity && cachedSession?.gaid
+      ? cachedSession.gaid
+      : crypto.randomUUID();
+
+  for (const host of MOVIEBOX_HOSTS) {
+    const url = `https://${host}/wefeed-mobile-bff/tab-operating?page=1&tabId=0&version=`;
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        headers: buildSignedMovieboxHeaders({
+          method: "GET",
+          url,
+          deviceId,
+          gaid,
+        }),
+        signal: AbortSignal.timeout(HOST_TIMEOUT_MS),
+      });
+
+      const xUser = res.headers.get("x-user");
+      if (xUser) {
+        const parsed = JSON.parse(xUser) as { token?: string };
+        if (parsed.token) {
+          cachedSession = {
+            token: parsed.token,
+            deviceId,
+            gaid,
+            expiresAt: Date.now() + TOKEN_TTL_MS,
+          };
+          return cachedSession;
+        }
+      }
+      console.warn(`[moviebox] bootstrap host=${host} status=${res.status}`);
+    } catch {
+      console.warn(`[moviebox] bootstrap host=${host} status=network_error`);
+    }
+  }
+
+  return null;
+}
+
+async function signedFailoverRequest<T>(
+  method: "GET" | "POST",
+  path: string,
+  bodyObj?: Record<string, unknown>,
+  allowRebootstrap = true
+): Promise<T | null> {
+  const session = await bootstrapSession(false);
+  if (!session) return null;
+
+  const bodyStr = method === "POST" && bodyObj ? JSON.stringify(bodyObj) : null;
+  let allAuthErrors = true;
+
+  for (const host of MOVIEBOX_HOSTS) {
+    const fullUrl = `https://${host}${path}`;
+    try {
+      const res = await fetch(fullUrl, {
+        method,
+        headers: buildSignedMovieboxHeaders({
+          method,
+          url: fullUrl,
+          body: bodyStr,
+          token: session.token,
+          deviceId: session.deviceId,
+          gaid: session.gaid,
+        }),
+        body: bodyStr ?? undefined,
+        signal: AbortSignal.timeout(HOST_TIMEOUT_MS),
+      });
+
+      absorbRotatedToken(res, session);
+
+      if (res.status === 401 || res.status === 403) {
+        console.warn(`[moviebox] host=${host} status=${res.status}`);
+        continue;
+      }
+
+      allAuthErrors = false;
+
+      if (!res.ok) {
+        console.warn(`[moviebox] host=${host} status=${res.status}`);
+        continue;
+      }
+
+      const json = (await res.json().catch(() => null)) as
+        | ({ code?: number } & T)
+        | null;
+      if (!json || (typeof json.code === "number" && json.code !== 0)) {
+        console.warn(
+          `[moviebox] host=${host} status=200 api_code=${json?.code ?? "null"}`
+        );
+        continue;
+      }
+
+      return json;
+    } catch {
+      allAuthErrors = false;
+      console.warn(`[moviebox] host=${host} status=timeout_or_network`);
+    }
+  }
+
+  if (allAuthErrors && allowRebootstrap) {
+    cachedSession = null;
+    const fresh = await bootstrapSession(true);
+    if (fresh) {
+      return signedFailoverRequest<T>(method, path, bodyObj, false);
+    }
+  }
+
+  return null;
+}
+
+export function rankMovieboxMatches(
+  items: MovieboxSearchItem[],
+  query: { title: string; type?: "movie" | "tv"; year?: string | null }
+): MovieboxSearchItem[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+
+  const targetTitle = normalizeText(query.title);
+  const targetTypeCode = query.type === "tv" ? 2 : query.type === "movie" ? 1 : null;
+  const targetYear = query.year?.trim().slice(0, 4) || "";
+
+  const scored: Array<{ item: MovieboxSearchItem; score: number }> = [];
+
+  for (const item of items) {
+    if (!item.subjectId || !item.title) continue;
+    let score = 0;
+
+    if (targetTypeCode !== null) {
+      score += item.subjectType === targetTypeCode ? 60 : -60;
+    }
+
+    if (item.hasResource === true) {
+      score += 35;
+    } else if (item.hasResource === false) {
+      score -= 20;
+    }
+
+    const candTitle = normalizeText(item.title);
+    if (candTitle === targetTitle) {
+      score += 120;
+    } else if (
+      targetTitle &&
+      (candTitle.startsWith(targetTitle) || targetTitle.startsWith(candTitle))
+    ) {
+      score += 55;
+    } else if (targetTitle && candTitle.includes(targetTitle)) {
+      score += 25;
+    }
+
+    if (!/\[[^\]]+\]/.test(item.title)) {
+      score += 10;
+    }
+
+    if (targetYear && item.year) {
+      const yDiff = Math.abs(Number(item.year) - Number(targetYear));
+      if (yDiff === 0) score += 50;
+      else if (yDiff === 1) score += 15;
+      else if (Number.isFinite(yDiff) && yDiff > 2) score -= 25;
+    }
+
+    if (score > 0) {
+      scored.push({ item, score });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map((entry) => entry.item);
+}
+
+export interface RawMovieboxResourceCandidate {
+  id?: string;
+  url?: string;
+  resolution?: number | string;
+  resolutions?: number | string;
+  codecName?: string;
+  size?: number | string;
+  signCookie?: string;
+  vipLocked?: boolean;
+}
+
+export function normalizeMovieboxLinks(
+  rawCandidates: RawMovieboxResourceCandidate[],
+  options: {
+    subjectId: string;
+    title: string;
+    se?: number;
+    ep?: number;
+    allow4k?: boolean;
+  }
+): MovieboxLinkItem[] {
+  if (!Array.isArray(rawCandidates) || rawCandidates.length === 0) return [];
+
+  const maxRes = options.allow4k ? 4320 : 1080;
+  const deduped = new Map<string, MovieboxLinkItem>();
+
+  const epTag =
+    options.se && options.se > 0 && options.ep && options.ep > 0
+      ? ` S${String(options.se).padStart(2, "0")}E${String(options.ep).padStart(2, "0")}`
+      : "";
+  const baseFileName = sanitizeMp4Filename(`${options.title}${epTag}`).replace(/\.mp4$/i, "");
+
+  for (const raw of rawCandidates) {
+    if (raw.vipLocked) continue;
+
+    let resolvedUrl = (raw.url || "").trim();
+    const signCookie = (raw.signCookie || "").trim();
+
+    if (isDecoyUrl(resolvedUrl)) {
+      const prefix = decodeUrlPrefixFromSignCookie(signCookie);
+      if (!prefix) continue;
+      resolvedUrl = `${prefix}index.mpd`;
+    }
+
+    if (!/^https?:\/\//i.test(resolvedUrl)) continue;
+
+    const rawResList = String(raw.resolutions ?? raw.resolution ?? "0")
+      .split(",")
+      .map((s) => Number.parseInt(s.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n > 0);
+
+    const resolution =
+      rawResList.length > 0
+        ? Math.max(...rawResList.filter((r) => r <= maxRes))
+        : 0;
+
+    if (!Number.isFinite(resolution) || resolution <= 0 || resolution > maxRes) {
+      continue;
+    }
+
+    const codec = (raw.codecName || "h264").toLowerCase();
+    const isMp4Path = /\.mp4(\?|$)/i.test(resolvedUrl);
+    const direct = codec === "h264" && isMp4Path && !isDecoyUrl(resolvedUrl);
+    const size = Number.parseInt(String(raw.size ?? "0"), 10) || 0;
+    const quality = `${resolution}p`;
+
+    const cleanName = sanitizeMp4Filename(`${baseFileName} ${quality}`);
+    const streamParams = new URLSearchParams({ u: resolvedUrl });
+    if (signCookie) streamParams.set("c", signCookie);
+
+    const downloadParams = new URLSearchParams({
+      u: resolvedUrl,
+      name: cleanName,
+    });
+    if (signCookie) downloadParams.set("c", signCookie);
+
+    const item: MovieboxLinkItem = {
+      id: String(raw.id || `${options.subjectId}-${quality}-${codec}`),
+      quality,
+      resolution,
+      codec: codec.toUpperCase(),
+      url: resolvedUrl,
+      size,
+      sizeLabel: formatByteSizeLabel(size),
+      direct,
+      signCookie,
+      streamUrl: `/api/stream?${streamParams.toString()}`,
+      downloadUrl: `/api/download?${downloadParams.toString()}`,
+    };
+
+    const key = `${resolution}:${direct ? "mp4" : "dash"}`;
+    const prev = deduped.get(key);
+    if (
+      !prev ||
+      (item.direct && !prev.direct) ||
+      (item.direct === prev.direct && item.size > 0 && (prev.size === 0 || item.size < prev.size))
+    ) {
+      deduped.set(key, item);
+    }
+  }
+
+  // Always sort direct H.264 MP4 first, smallest file size / lowest resolution first!
+  return Array.from(deduped.values()).sort((a, b) => {
+    if (a.direct !== b.direct) return a.direct ? -1 : 1;
+    if (a.resolution !== b.resolution) return a.resolution - b.resolution;
+    if (a.size > 0 && b.size > 0 && a.size !== b.size) return a.size - b.size;
+    return 0;
+  });
+}
+
+export async function searchMoviebox(
+  query: string,
+  page = 1,
+  perPage = 24
+): Promise<MovieboxSearchItem[]> {
+  const clean = query.trim();
+  if (!clean) return [];
+
+  // Verified live against MovieBox API: POST /wefeed-mobile-bff/subject-api/search with { keyword } returns code: 0
+  const searchRes = await signedFailoverRequest<{
+    data?: {
+      items?: Array<{
+        subjectId?: string | number;
+        title?: string;
+        subjectType?: number;
+        releaseDate?: string;
+        detailPath?: string;
+        hasResource?: boolean;
+        cover?: { url?: string };
+        subject?: {
+          subjectId?: string | number;
+          title?: string;
+          subjectType?: number;
+          releaseDate?: string;
+          detailPath?: string;
+          hasResource?: boolean;
+          cover?: { url?: string };
+        };
+      }>;
+    };
+  }>("POST", "/wefeed-mobile-bff/subject-api/search", {
+    keyword: clean,
+    page,
+    perPage,
+  });
+
+  const items = searchRes?.data?.items ?? [];
+  const normalized: MovieboxSearchItem[] = [];
+  for (const entry of items) {
+    const sub = entry.subject ?? entry;
+    const subjectId = String(sub.subjectId ?? "").trim();
+    const title = (sub.title || "").trim();
+    if (!subjectId || !title) continue;
+
+    const subjectType = Number(sub.subjectType ?? 1);
+    normalized.push({
+      subjectId,
+      title,
+      year: (sub.releaseDate || "").slice(0, 4),
+      poster: sub.cover?.url || null,
+      subjectType,
+      type: subjectType === 2 ? "tv" : "movie",
+      detailPath: sub.detailPath,
+      releaseDate: sub.releaseDate,
+      hasResource: sub.hasResource,
+    });
+  }
+
+  return normalized;
+}
+
+export async function getMovieboxSubjectDetail(
+  subjectId: string
+): Promise<MovieboxSubjectDetail | null> {
+  const res = await signedFailoverRequest<{
+    data?: {
+      subjectId?: string | number;
+      title?: string;
+      description?: string;
+      releaseDate?: string;
+      subjectType?: number;
+      detailUrl?: string;
+      detailPath?: string;
+      cover?: { url?: string };
+      stills?: { url?: string };
+      seNum?: number;
+      season?: number;
+      resourceDetectors?: Array<{ totalEpisode?: number }>;
+      dubs?: Array<{ subjectId?: string | number; lanName?: string }>;
+    };
+  }>(
+    "GET",
+    `/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(subjectId)}`
+  );
+
+  const d = res?.data;
+  if (!d?.title) return null;
+
+  const detailUrl = d.detailUrl || "";
+  const detailPath =
+    d.detailPath ||
+    (detailUrl.includes("/") ? detailUrl.split("/").pop() || "" : detailUrl);
+  const subjectType = Number(d.subjectType ?? 1);
+  const seNum = Number(d.seNum ?? d.season ?? 0) || 0;
+  const totalEpisode =
+    Number(d.resourceDetectors?.[0]?.totalEpisode ?? 0) || 0;
+
+  return {
+    subjectId: String(d.subjectId ?? subjectId),
+    title: d.title,
+    year: (d.releaseDate || "").slice(0, 4),
+    poster: d.cover?.url || null,
+    backdrop: d.stills?.url || d.cover?.url || null,
+    overview: d.description || "",
+    subjectType,
+    type: subjectType === 2 ? "tv" : "movie",
+    detailPath,
+    seNum,
+    totalEpisode,
+    dubs: (d.dubs || [])
+      .filter((dub) => dub.subjectId)
+      .map((dub) => ({
+        subjectId: String(dub.subjectId),
+        lanName: dub.lanName || "",
+      })),
+  };
+}
+
+async function fetchH5FallbackStreams(
+  subjectId: string,
+  detailPath: string,
+  se: number,
+  ep: number,
+  token?: string
+): Promise<RawMovieboxResourceCandidate[]> {
+  if (!detailPath) return [];
+
+  for (const mirror of H5_MIRRORS) {
+    try {
+      const url =
+        `${mirror.origin}/wefeed-h5api-bff/subject/play?` +
+        `subjectId=${encodeURIComponent(subjectId)}` +
+        `&se=${se}&ep=${ep}&detailPath=${encodeURIComponent(detailPath)}&streamSignType=1`;
+
+      const referer =
+        mirror.origin === "https://h5-api.aoneroom.com"
+          ? `${mirror.refererPrefix}/`
+          : `${mirror.refererPrefix}/movies/${encodeURIComponent(detailPath)}`;
+
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+        Referer: referer,
+      };
+      if (token && mirror.origin !== "https://h5-api.aoneroom.com") {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      const res = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) continue;
+
+      const json = (await res.json().catch(() => null)) as {
+        data?: {
+          streams?: RawMovieboxResourceCandidate[];
+          dash?: Array<{ url?: string; resolution?: number; size?: number; codec?: string }>;
+          hls?: Array<{ url?: string; resolution?: number; size?: number; codec?: string }>;
+        };
+      } | null;
+
+      const found: RawMovieboxResourceCandidate[] = [
+        ...(json?.data?.streams ?? []),
+        ...(json?.data?.dash ?? []).map((d) => ({
+          url: d.url,
+          resolution: d.resolution,
+          size: d.size,
+          codecName: d.codec || "h264",
+        })),
+        ...(json?.data?.hls ?? []).map((h) => ({
+          url: h.url,
+          resolution: h.resolution,
+          size: h.size,
+          codecName: h.codec || "h264",
+        })),
+      ];
+
+      if (found.some((s) => !s.vipLocked && s.url && !isDecoyUrl(s.url))) {
+        return found;
+      }
+    } catch {
+      // Try next mirror
+    }
+  }
+  return [];
+}
+
+async function resolveSubjectResources(
+  subjectId: string,
+  detailPathHint: string,
+  se: number,
+  ep: number
+): Promise<{
+  title: string;
+  detailPath: string;
+  rawCandidates: RawMovieboxResourceCandidate[];
+}> {
+  let detailPath = detailPathHint;
+  let subjectTitle = "";
+
+  if (!detailPath) {
+    const detail = await getMovieboxSubjectDetail(subjectId);
+    if (detail) {
+      detailPath = detail.detailPath;
+      subjectTitle = detail.title;
+    }
+  }
+
+  const [resourceRes, playInfoRes] = await Promise.all([
+    signedFailoverRequest<{
+      data?: {
+        subjectTitle?: string;
+        list?: Array<{
+          resourceId?: string;
+          resourceLink?: string;
+          resolution?: number;
+          codecName?: string;
+          size?: string | number;
+          signCookie?: string;
+        }>;
+      };
+    }>(
+      "GET",
+      `/wefeed-mobile-bff/subject-api/resource/v2?subjectId=${encodeURIComponent(
+        subjectId
+      )}&se=${se}&ep=${ep}&resolution=1080&isVip=true&pagerMode=2`
+    ),
+    signedFailoverRequest<{
+      data?: {
+        title?: string;
+        streams?: RawMovieboxResourceCandidate[];
+      };
+    }>(
+      "GET",
+      `/wefeed-mobile-bff/subject-api/play-info/v2?subjectId=${encodeURIComponent(
+        subjectId
+      )}&se=${se}&ep=${ep}`
+    ),
+  ]);
+
+  subjectTitle =
+    subjectTitle ||
+    resourceRes?.data?.subjectTitle ||
+    playInfoRes?.data?.title ||
+    "";
+
+  const rawFromMobile: RawMovieboxResourceCandidate[] = [
+    ...(resourceRes?.data?.list ?? []).map((item) => ({
+      id: item.resourceId,
+      url: item.resourceLink,
+      resolution: item.resolution,
+      codecName: item.codecName,
+      size: item.size,
+      signCookie: item.signCookie,
+    })),
+    ...(playInfoRes?.data?.streams ?? []),
+  ];
+
+  // Filter for real (non-decoy or signCookie-backed) streams from mobile API
+  const usableMobile = rawFromMobile.filter((item) => {
+    const url = item.url || "";
+    if (!url) return false;
+    if (!isDecoyUrl(url)) return true;
+    return Boolean(decodeUrlPrefixFromSignCookie(item.signCookie));
+  });
+
+  // Always check H5 fallback when mobile endpoints returned only decoys without signCookie or no direct MP4s
+  const hasDirectMp4 = usableMobile.some(
+    (item) =>
+      (item.codecName || "").toLowerCase() === "h264" &&
+      /\.mp4(\?|$)/i.test(item.url || "") &&
+      !isDecoyUrl(item.url || "")
+  );
+
+  const h5Streams = hasDirectMp4
+    ? []
+    : await fetchH5FallbackStreams(
+        subjectId,
+        detailPath,
+        se,
+        ep,
+        cachedSession?.token
+      );
+
+  return {
+    title: subjectTitle,
+    detailPath,
+    rawCandidates: [...h5Streams, ...usableMobile],
+  };
+}
+
+export async function resolveMovieboxLinks(input: {
+  id: string;
+  type?: "movie" | "tv";
+  title?: string;
+  year?: string | null;
+  se?: number;
+  ep?: number;
+  allow4k?: boolean;
+}): Promise<MovieboxResolvePayload> {
+  const isDirectSubjectId = /^\d{13,}$/.test(input.id.trim());
+  const se =
+    input.type === "movie"
+      ? 0
+      : typeof input.se === "number" && input.se > 0
+        ? input.se
+        : isDirectSubjectId && input.type !== "tv"
+          ? 0
+          : 1;
+  const ep =
+    input.type === "movie"
+      ? 0
+      : typeof input.ep === "number" && input.ep > 0
+        ? input.ep
+        : isDirectSubjectId && input.type !== "tv"
+          ? 0
+          : 1;
+
+  const cacheKey = `${input.id}:${input.type || "auto"}:${se}:${ep}:${input.allow4k ? "4k" : "1080"}`;
+  const now = Date.now();
+  const cached = resolveCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.payload;
+  }
+
+  let targetSubjectId: string | null = null;
+  let targetTitle = input.title?.trim() || "";
+  let targetDetailPath = "";
+  let rawCandidates: RawMovieboxResourceCandidate[] = [];
+
+  if (isDirectSubjectId) {
+    const detail = await getMovieboxSubjectDetail(input.id.trim());
+    const resolvedSe = detail?.type === "movie" ? 0 : detail?.type === "tv" ? Math.max(1, se) : se;
+    const resolvedEp = detail?.type === "movie" ? 0 : detail?.type === "tv" ? Math.max(1, ep) : ep;
+    targetSubjectId = input.id.trim();
+    targetTitle = targetTitle || detail?.title || "MovieBox Release";
+    targetDetailPath = detail?.detailPath || "";
+
+    const res = await resolveSubjectResources(
+      targetSubjectId,
+      targetDetailPath,
+      resolvedSe,
+      resolvedEp
+    );
+    rawCandidates = res.rawCandidates;
+    targetDetailPath = res.detailPath || targetDetailPath;
+    if (res.title && (!targetTitle || targetTitle === "MovieBox Release")) {
+      targetTitle = res.title;
+    }
+
+    // Fallback to English dub if primary subject has no usable streams
+    if (rawCandidates.length === 0 && detail?.dubs?.length) {
+      const eng = detail.dubs.find(
+        (d) =>
+          d.subjectId !== targetSubjectId &&
+          d.lanName.toLowerCase().includes("english")
+      );
+      if (eng) {
+        const dubRes = await resolveSubjectResources(
+          eng.subjectId,
+          "",
+          resolvedSe,
+          resolvedEp
+        );
+        if (dubRes.rawCandidates.length > 0) {
+          targetSubjectId = eng.subjectId;
+          targetDetailPath = dubRes.detailPath;
+          rawCandidates = dubRes.rawCandidates;
+        }
+      }
+    }
+  } else if (targetTitle && !/^(Title #|IMDb |movie |tv )/.test(targetTitle)) {
+    const searchItems = await searchMoviebox(targetTitle, 1, 12);
+    const ranked = rankMovieboxMatches(searchItems, {
+      title: targetTitle,
+      type: input.type,
+      year: input.year,
+    }).slice(0, 3);
+
+    const effectiveSe = input.type === "tv" ? Math.max(1, se) : 0;
+    const effectiveEp = input.type === "tv" ? Math.max(1, ep) : 0;
+
+    for (const cand of ranked) {
+      const detail = await getMovieboxSubjectDetail(cand.subjectId);
+      const res = await resolveSubjectResources(
+        cand.subjectId,
+        cand.detailPath || detail?.detailPath || "",
+        effectiveSe,
+        effectiveEp
+      );
+      if (res.rawCandidates.length > 0) {
+        targetSubjectId = cand.subjectId;
+        targetTitle = targetTitle || cand.title;
+        targetDetailPath = res.detailPath;
+        rawCandidates = res.rawCandidates;
+        break;
+      }
+
+      if (detail?.dubs?.length) {
+        const eng = detail.dubs.find(
+          (d) =>
+            d.subjectId !== cand.subjectId &&
+            d.lanName.toLowerCase().includes("english")
+        );
+        if (eng) {
+          const dubRes = await resolveSubjectResources(
+            eng.subjectId,
+            "",
+            effectiveSe,
+            effectiveEp
+          );
+          if (dubRes.rawCandidates.length > 0) {
+            targetSubjectId = eng.subjectId;
+            targetTitle = targetTitle || cand.title;
+            targetDetailPath = dubRes.detailPath;
+            rawCandidates = dubRes.rawCandidates;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const resolvedSeForName =
+    input.type === "tv" ? Math.max(1, se) : se > 0 ? se : 0;
+  const resolvedEpForName =
+    input.type === "tv" ? Math.max(1, ep) : ep > 0 ? ep : 0;
+
+  const links = targetSubjectId
+    ? normalizeMovieboxLinks(rawCandidates, {
+        subjectId: targetSubjectId,
+        title: targetTitle || "MovieBox",
+        se: resolvedSeForName,
+        ep: resolvedEpForName,
+        allow4k: input.allow4k,
+      })
+    : [];
+
+  const payload: MovieboxResolvePayload = {
+    code: 0,
+    subjectId: targetSubjectId,
+    detailPath: targetDetailPath || null,
+    title: targetTitle || "MovieBox",
+    links,
+  };
+
+  if (links.length > 0) {
+    resolveCache.set(cacheKey, {
+      expiresAt: now + RESOLVE_CACHE_TTL_MS,
+      payload,
+    });
+  }
+
+  return payload;
+}

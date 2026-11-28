@@ -9,8 +9,15 @@ import {
   type HostRecord,
 } from "@/lib/hosts";
 import { getTitleDetail } from "@/lib/tmdb";
+import { resolveMovieboxLinks } from "@/lib/moviebox";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 30;
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+};
 
 function getFallbackHostRecords(): HostRecord[] {
   return SeedHostDefinitions.map((h, idx) => ({
@@ -30,12 +37,12 @@ function getFallbackHostRecords(): HostRecord[] {
   }));
 }
 
-async function handleResolve(rawInput: unknown) {
+async function handleWatchHostResolve(rawInput: unknown) {
   const parsed = resolveRequestSchema.safeParse(rawInput);
   if (!parsed.success) {
     return NextResponse.json(
-      { error: "Invalid playback resolution parameters" },
-      { status: 400 }
+      { error: "Invalid playback resolution parameters", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
     );
   }
 
@@ -85,16 +92,48 @@ async function handleResolve(rawInput: unknown) {
     url,
   }));
 
-  return NextResponse.json({ sources }, { status: 200 });
+  return NextResponse.json({ sources }, { status: 200, headers: CORS_HEADERS });
 }
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  return handleResolve({
-    type: sp.get("type"),
-    id: sp.get("id"),
-    season: sp.get("season") ?? undefined,
-    episode: sp.get("episode") ?? undefined,
+  const id = sp.get("id")?.trim() || "";
+  const typeParam = sp.get("type");
+  const seRaw = sp.get("se") ?? sp.get("season");
+  const epRaw = sp.get("ep") ?? sp.get("episode");
+  const allow4k = sp.get("allow4k") === "1" || sp.get("allow4k") === "true";
+
+  // Spec MovieBox resolve mode: /api/resolve?id=<subjectId>&se=&ep=
+  if (id && (!typeParam || /^\d{13,}$/.test(id))) {
+    try {
+      const se = seRaw ? Number.parseInt(seRaw, 10) : undefined;
+      const ep = epRaw ? Number.parseInt(epRaw, 10) : undefined;
+      const payload = await resolveMovieboxLinks({
+        id,
+        type: typeParam === "tv" || typeParam === "movie" ? typeParam : undefined,
+        title: sp.get("title") ?? undefined,
+        year: sp.get("year") ?? undefined,
+        se: Number.isFinite(se) ? se : undefined,
+        ep: Number.isFinite(ep) ? ep : undefined,
+        allow4k,
+      });
+      return NextResponse.json(payload, {
+        status: 200,
+        headers: { ...CORS_HEADERS, "Cache-Control": "no-store" },
+      });
+    } catch {
+      return NextResponse.json(
+        { error: "MovieBox resolution failed", code: 502 },
+        { status: 502, headers: CORS_HEADERS }
+      );
+    }
+  }
+
+  return handleWatchHostResolve({
+    type: typeParam,
+    id,
+    season: seRaw ?? undefined,
+    episode: epRaw ?? undefined,
     imdbId: sp.get("imdbId") ?? undefined,
   });
 }
@@ -102,11 +141,11 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    return handleResolve(body);
+    return handleWatchHostResolve(body);
   } catch {
     return NextResponse.json(
-      { error: "Malformed JSON request" },
-      { status: 400 }
+      { error: "Malformed JSON request", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
     );
   }
 }

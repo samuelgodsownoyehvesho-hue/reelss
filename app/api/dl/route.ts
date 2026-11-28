@@ -8,6 +8,13 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+const MOVIEBOX_REFERERS: ReadonlyArray<{ referer: string; origin: string }> = [
+  { referer: "https://123moviesfree.club/", origin: "https://123moviesfree.club" },
+  { referer: "https://movie-box.co/", origin: "https://movie-box.co" },
+  { referer: "https://movieboxonline.net/", origin: "https://movieboxonline.net" },
+];
 
 function extractClientIp(req: NextRequest): string {
   const forwarded = req.headers.get("x-forwarded-for");
@@ -16,6 +23,225 @@ function extractClientIp(req: NextRequest): string {
     if (first) return first;
   }
   return req.headers.get("x-real-ip")?.trim() || "127.0.0.1";
+}
+
+function isMovieboxCdnHost(hostname: string): boolean {
+  const hostLower = hostname.toLowerCase();
+  return (
+    hostLower.endsWith(".hakunaymatata.com") ||
+    hostLower.endsWith(".aoneroom.com") ||
+    hostLower.endsWith(".inmoviebox.com")
+  );
+}
+
+function buildUpstreamHeaders(
+  url: URL,
+  range: string | null,
+  movieboxProfileIndex = 0
+): Headers {
+  const isMoviebox = isMovieboxCdnHost(url.hostname);
+  const headers = new Headers({
+    "User-Agent": isMoviebox
+      ? "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
+      : "ReelDownloadProxy/1.0",
+  });
+  if (isMoviebox) {
+    const profile =
+      MOVIEBOX_REFERERS[movieboxProfileIndex % MOVIEBOX_REFERERS.length];
+    headers.set("Referer", profile.referer);
+    headers.set("Origin", profile.origin);
+    headers.set("Accept", "*/*");
+  }
+  if (range) {
+    headers.set("Range", range);
+  }
+  return headers;
+}
+
+async function fetchUpstreamWithRedirects(options: {
+  initialUrl: URL;
+  method: "GET" | "HEAD";
+  range: string | null;
+  signal: AbortSignal;
+}): Promise<
+  | { ok: true; res: Response }
+  | { ok: false; status: number; error: string }
+> {
+  const isMoviebox = isMovieboxCdnHost(options.initialUrl.hostname);
+  const maxProfiles = isMoviebox ? MOVIEBOX_REFERERS.length : 1;
+  let lastRes: Response | null = null;
+
+  for (let i = 0; i < maxProfiles; i += 1) {
+    const headers = buildUpstreamHeaders(options.initialUrl, options.range, i);
+    const res = await fetch(options.initialUrl.toString(), {
+      method: options.method,
+      headers,
+      redirect: "manual",
+      signal: options.signal,
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      void res.body?.cancel().catch(() => {});
+      if (!location) {
+        return { ok: false, status: 502, error: "Upstream redirect missing target" };
+      }
+      const nextUrl = new URL(location, options.initialUrl).toString();
+      const redirectCheck = await assertSafeUpstreamUrl(nextUrl);
+      if (redirectCheck.kind !== "http") {
+        return {
+          ok: false,
+          status: 400,
+          error: "Upstream redirect blocked by security policy",
+        };
+      }
+      const followedHeaders = buildUpstreamHeaders(
+        redirectCheck.url,
+        options.range,
+        i
+      );
+      const followedRes = await fetch(redirectCheck.url.toString(), {
+        method: options.method,
+        headers: followedHeaders,
+        redirect: "manual",
+        signal: options.signal,
+      });
+      if (
+        isMoviebox &&
+        i + 1 < maxProfiles &&
+        (followedRes.status === 403 || followedRes.status === 429)
+      ) {
+        void followedRes.body?.cancel().catch(() => {});
+        lastRes = followedRes;
+        continue;
+      }
+      return { ok: true, res: followedRes };
+    }
+
+    if (
+      isMoviebox &&
+      i + 1 < maxProfiles &&
+      (res.status === 403 || res.status === 429)
+    ) {
+      void res.body?.cancel().catch(() => {});
+      lastRes = res;
+      continue;
+    }
+
+    return { ok: true, res };
+  }
+
+  return lastRes
+    ? { ok: true, res: lastRes }
+    : { ok: false, status: 502, error: "Upstream request failed" };
+}
+
+export async function HEAD(req: NextRequest) {
+  const verified = verifySignedDlParams(req.nextUrl.searchParams);
+  if (!verified.ok) {
+    return new NextResponse(null, { status: verified.status });
+  }
+
+  const { payload } = verified;
+  const targetCheck = await assertSafeUpstreamUrl(payload.u);
+  if (targetCheck.kind === "blocked") {
+    return new NextResponse(null, { status: 400 });
+  }
+
+  if (targetCheck.kind === "magnet") {
+    if (req.nextUrl.searchParams.get("raw") === "magnet") {
+      return new NextResponse(null, {
+        status: 302,
+        headers: {
+          Location: targetCheck.url,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    const torrentFn = payload.fn.endsWith(".torrent")
+      ? payload.fn
+      : `${payload.fn.replace(/\.[a-z0-9]+$/i, "")}.torrent`;
+    return new NextResponse(null, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/x-bittorrent",
+        "Content-Disposition": formatContentDisposition(torrentFn),
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 7000);
+  try {
+    let probe = await fetchUpstreamWithRedirects({
+      initialUrl: targetCheck.url,
+      method: "HEAD",
+      range: null,
+      signal: abort.signal,
+    });
+
+    const headHasLength = Boolean(
+      probe.ok && probe.res.ok && probe.res.headers.get("content-length")
+    );
+    if (!probe.ok || !probe.res.ok || !headHasLength) {
+      if (probe.ok) {
+        void probe.res.body?.cancel().catch(() => {});
+      }
+      probe = await fetchUpstreamWithRedirects({
+        initialUrl: targetCheck.url,
+        method: "GET",
+        range: "bytes=0-0",
+        signal: abort.signal,
+      });
+    }
+
+    if (!probe.ok) {
+      return new NextResponse(null, { status: probe.status });
+    }
+
+    const res = probe.res;
+    void res.body?.cancel().catch(() => {});
+
+    const contentType = (
+      res.headers.get("content-type") || "application/octet-stream"
+    ).toLowerCase();
+    if (
+      contentType.includes("text/html") ||
+      contentType.includes("application/xhtml+xml")
+    ) {
+      return new NextResponse(null, { status: 422 });
+    }
+    if (!res.ok) {
+      return new NextResponse(null, { status: 502 });
+    }
+
+    const outHeaders = new Headers();
+    outHeaders.set("Content-Type", contentType);
+    outHeaders.set("Content-Disposition", formatContentDisposition(payload.fn));
+    outHeaders.set("Cache-Control", "no-store");
+    outHeaders.set("X-Content-Type-Options", "nosniff");
+    outHeaders.set(
+      "Accept-Ranges",
+      res.headers.get("accept-ranges") || "bytes"
+    );
+
+    const contentRange = res.headers.get("content-range");
+    const totalMatch = contentRange?.match(/\/(\d+)$/);
+    if (totalMatch) {
+      outHeaders.set("Content-Length", totalMatch[1]);
+    } else {
+      const len = res.headers.get("content-length");
+      if (len) outHeaders.set("Content-Length", len);
+    }
+
+    return new NextResponse(null, { status: 200, headers: outHeaders });
+  } catch {
+    return new NextResponse(null, { status: 502 });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function GET(req: NextRequest) {
@@ -35,87 +261,10 @@ export async function GET(req: NextRequest) {
   }
 
   if (targetCheck.kind === "magnet") {
-    // If client explicitly requested raw protocol redirect (e.g. without download attribute)
-    if (req.nextUrl.searchParams.get("raw") === "magnet") {
-      return new NextResponse(null, {
-        status: 302,
-        headers: {
-          Location: targetCheck.url,
-          "Cache-Control": "no-store",
-        },
-      });
-    }
-
-    // Extract 40-char infoHash from magnet link
-    const hashMatch = targetCheck.url.match(/xt=urn:btih:([a-fA-F0-9]{40})/i);
-    const infoHash = hashMatch ? hashMatch[1].toUpperCase() : null;
-
-    if (infoHash) {
-      // Step 1: Try fetching the full indexed .torrent file from public cache with fast 2.5s timeout
-      try {
-        const itorrentsUrl = `https://itorrents.org/torrent/${infoHash}.torrent`;
-        const itorrentsRes = await fetch(itorrentsUrl, {
-          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
-          signal: AbortSignal.timeout(2500),
-        });
-        if (itorrentsRes.ok && itorrentsRes.body) {
-          const ab = await itorrentsRes.arrayBuffer();
-          if (ab.byteLength > 100) {
-            const torrentFn = payload.fn.endsWith(".torrent")
-              ? payload.fn
-              : `${payload.fn.replace(/\.[a-z0-9]+$/i, "")}.torrent`;
-            return new NextResponse(new Uint8Array(ab), {
-              status: 200,
-              headers: {
-                "Content-Type": "application/x-bittorrent",
-                "Content-Disposition": formatContentDisposition(torrentFn),
-                "Content-Length": String(ab.byteLength),
-                "Cache-Control": "public, max-age=86400",
-                "X-Content-Type-Options": "nosniff",
-              },
-            });
-          }
-        }
-      } catch {
-        // Fall back to clean synthesized .torrent file
-      }
-
-      // Step 2: Fallback to fast generated valid BEncoded .torrent metainfo
-      try {
-        const { generateTorrentBuffer } = await import("@/lib/bencode-torrent");
-        const dnMatch = targetCheck.url.match(/dn=([^&]+)/);
-        const displayName = dnMatch
-          ? decodeURIComponent(dnMatch[1].replace(/\+/g, "%20"))
-          : payload.fn.replace(/\.[a-z0-9]+$/i, "");
-        const torrentBuf = generateTorrentBuffer({
-          title: displayName,
-          infoHashHex: infoHash,
-        });
-        const torrentFn = payload.fn.endsWith(".torrent")
-          ? payload.fn
-          : `${payload.fn.replace(/\.[a-z0-9]+$/i, "")}.torrent`;
-        return new NextResponse(new Uint8Array(torrentBuf), {
-          status: 200,
-          headers: {
-            "Content-Type": "application/x-bittorrent",
-            "Content-Disposition": formatContentDisposition(torrentFn),
-            "Content-Length": String(torrentBuf.byteLength),
-            "Cache-Control": "public, max-age=86400",
-            "X-Content-Type-Options": "nosniff",
-          },
-        });
-      } catch {
-        // Fall through to 302
-      }
-    }
-
-    return new NextResponse(null, {
-      status: 302,
-      headers: {
-        Location: targetCheck.url,
-        "Cache-Control": "no-store",
-      },
-    });
+    return NextResponse.json(
+      { error: "Torrent/magnet downloads are disabled" },
+      { status: 410 }
+    );
   }
 
   const clientIp = extractClientIp(req);
@@ -132,51 +281,29 @@ export async function GET(req: NextRequest) {
   req.signal.addEventListener("abort", onClientAbort, { once: true });
 
   try {
-    const upstreamHeaders = new Headers({
-      "User-Agent": "ReelDownloadProxy/1.0",
-    });
-    const range = req.headers.get("range");
-    if (range) {
-      upstreamHeaders.set("Range", range);
-    }
-
-    const upstreamRes = await fetch(targetCheck.url.toString(), {
+    const fetched = await fetchUpstreamWithRedirects({
+      initialUrl: targetCheck.url,
       method: "GET",
-      headers: upstreamHeaders,
-      redirect: "manual",
+      range: req.headers.get("range"),
       signal: upstreamAbort.signal,
     });
 
-    // Reject redirects to non-allowlisted or internal hosts
-    if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
-      const location = upstreamRes.headers.get("location");
+    if (!fetched.ok) {
       upstreamAbort.abort();
-      if (!location) {
-        slot.release();
-        return NextResponse.json(
-          { error: "Upstream redirect missing target" },
-          { status: 502 }
-        );
-      }
-      const nextUrl = new URL(location, targetCheck.url).toString();
-      const redirectCheck = await assertSafeUpstreamUrl(nextUrl);
-      if (redirectCheck.kind !== "http") {
-        slot.release();
-        return NextResponse.json(
-          { error: "Upstream redirect blocked by security policy" },
-          { status: 400 }
-        );
-      }
-      const followedRes = await fetch(redirectCheck.url.toString(), {
-        method: "GET",
-        headers: upstreamHeaders,
-        redirect: "manual",
-        signal: upstreamAbort.signal,
-      });
-      return forwardUpstreamStream(followedRes, payload.fn, upstreamAbort, slot.release, req);
+      slot.release();
+      return NextResponse.json(
+        { error: fetched.error },
+        { status: fetched.status }
+      );
     }
 
-    return forwardUpstreamStream(upstreamRes, payload.fn, upstreamAbort, slot.release, req);
+    return forwardUpstreamStream(
+      fetched.res,
+      payload.fn,
+      upstreamAbort,
+      slot.release,
+      req
+    );
   } catch {
     slot.release();
     req.signal.removeEventListener("abort", onClientAbort);

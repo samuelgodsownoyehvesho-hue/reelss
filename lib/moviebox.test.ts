@@ -1,0 +1,157 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildSignedMovieboxHeaders,
+  decodeUrlPrefixFromSignCookie,
+  formatByteSizeLabel,
+  isDecoyUrl,
+  normalizeMovieboxLinks,
+  rankMovieboxMatches,
+  sanitizeMp4Filename,
+} from "./moviebox";
+import { isMovieboxRelayHostAllowed } from "./moviebox-relay";
+
+test("buildSignedMovieboxHeaders generates exact X-Client-Token and x-tr-signature using node:crypto MD5", () => {
+  const ts = 1700000000123;
+  const headers = buildSignedMovieboxHeaders({
+    method: "POST",
+    url: "https://api6.aoneroom.com/wefeed-mobile-bff/subject-api/search?b=2&a=1",
+    body: JSON.stringify({ keyword: "Fight Club", page: 1 }),
+    token: "jwt-token-xyz",
+    deviceId: "0123456789abcdef0123456789abcdef",
+    gaid: "11111111-2222-4333-8444-555555555555",
+    ts,
+    secretBase64: "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw==",
+  });
+
+  assert.match(headers["X-Client-Token"], /^1700000000123,[a-f0-9]{32}$/);
+  assert.match(headers["x-tr-signature"], /^1700000000123\|2\|[A-Za-z0-9+/=]+$/);
+  assert.equal(headers.Authorization, "Bearer jwt-token-xyz");
+  assert.equal(headers["X-Play-Mode"], "2");
+});
+
+test("isDecoyUrl and decodeUrlPrefixFromSignCookie detect /other/ decoys and extract real CDN prefix", () => {
+  assert.equal(
+    isDecoyUrl("https://macdn.aoneroom.com/other/2026/10/10/80da5272.mp4"),
+    true
+  );
+  assert.equal(
+    isDecoyUrl("https://bcdnxw.hakunaymatata.com/convert-h264/abc.mp4"),
+    false
+  );
+
+  const realPrefix = "https://valcdn.aoneroom.com/media/12345/";
+  const b64 = Buffer.from(realPrefix, "utf8").toString("base64");
+  const cookie = `CloudFront-Policy=abc; urlprefix=${b64}; CloudFront-Signature=xyz`;
+
+  assert.equal(decodeUrlPrefixFromSignCookie(cookie), realPrefix);
+  assert.equal(decodeUrlPrefixFromSignCookie("CloudFront-Policy=abc"), null);
+});
+
+test("sanitizeMp4Filename strips invalid characters, collapses whitespace, caps length, and ensures .mp4", () => {
+  assert.equal(
+    sanitizeMp4Filename("Fight Club: (1999) / [1080p]?*"),
+    "Fight Club 1999 1080p.mp4"
+  );
+  assert.equal(sanitizeMp4Filename("   "), "moviebox-video.mp4");
+  const long = sanitizeMp4Filename("a".repeat(200));
+  assert.ok(long.length <= 120);
+  assert.ok(long.endsWith(".mp4"));
+});
+
+test("isMovieboxRelayHostAllowed permits MovieBox CDNs and rejects arbitrary or spoofed hosts", () => {
+  assert.equal(isMovieboxRelayHostAllowed("bcdnxw.hakunaymatata.com"), true);
+  assert.equal(isMovieboxRelayHostAllowed("api6.aoneroom.com"), true);
+  assert.equal(isMovieboxRelayHostAllowed("inmoviebox.com"), true);
+  assert.equal(isMovieboxRelayHostAllowed("evil.com"), false);
+  assert.equal(isMovieboxRelayHostAllowed("notaoneroom.com"), false);
+  assert.equal(isMovieboxRelayHostAllowed("localhost"), false);
+});
+
+test("normalizeMovieboxLinks sorts smallest direct H264 MP4 first, filters 4K by default, and flags decoys for mux", () => {
+  const realPrefix = "https://valcdn.aoneroom.com/stream/999/";
+  const signCookie = `urlprefix=${Buffer.from(realPrefix).toString("base64")}`;
+
+  const links = normalizeMovieboxLinks(
+    [
+      {
+        id: "720-h264",
+        url: "https://bcdnxw.hakunaymatata.com/convert-h264/720.mp4",
+        resolution: 720,
+        codecName: "h264",
+        size: 872092884,
+      },
+      {
+        id: "360-h264",
+        url: "https://bcdnxw.hakunaymatata.com/convert-h264/360.mp4",
+        resolution: 360,
+        codecName: "h264",
+        size: 363984526,
+      },
+      {
+        id: "4k-h264",
+        url: "https://bcdnxw.hakunaymatata.com/convert-h264/2160.mp4",
+        resolution: 2160,
+        codecName: "h264",
+        size: 4200000000,
+      },
+      {
+        id: "decoy-no-cookie",
+        url: "https://macdn.aoneroom.com/other/2026/10/10/decoy.mp4",
+        resolution: 480,
+        codecName: "hevc",
+        size: 824720,
+      },
+      {
+        id: "decoy-with-cookie",
+        url: "https://macdn.aoneroom.com/other/2026/10/10/decoy.mp4",
+        resolution: 1080,
+        codecName: "hevc",
+        size: 1400000000,
+        signCookie,
+      },
+    ],
+    { subjectId: "7148079028095045304", title: "Fight Club", allow4k: false }
+  );
+
+  // Smallest direct H.264 MP4 is first (360p), then 720p, then DASH index.mpd (non-direct), 4K omitted
+  assert.equal(links.length, 3);
+  assert.equal(links[0].quality, "360p");
+  assert.equal(links[0].direct, true);
+  assert.ok(links[0].downloadUrl.startsWith("/api/download?"));
+  assert.ok(links[0].streamUrl.startsWith("/api/stream?"));
+  assert.equal(links[1].quality, "720p");
+  assert.equal(links[1].direct, true);
+  assert.equal(links[2].quality, "1080p");
+  assert.equal(links[2].direct, false);
+  assert.equal(links[2].url, `${realPrefix}index.mpd`);
+});
+
+test("rankMovieboxMatches prioritizes hasResource:true and unbracketed titles", () => {
+  const ranked = rankMovieboxMatches(
+    [
+      {
+        subjectId: "dub-1",
+        title: "House of the Dragon [Hindi]",
+        year: "2022",
+        poster: null,
+        subjectType: 2,
+        type: "tv",
+        hasResource: false,
+      },
+      {
+        subjectId: "orig-2",
+        title: "House of the Dragon",
+        year: "2022",
+        poster: null,
+        subjectType: 2,
+        type: "tv",
+        hasResource: true,
+      },
+    ],
+    { title: "House of the Dragon", type: "tv", year: "2022" }
+  );
+
+  assert.equal(ranked[0].subjectId, "orig-2");
+  assert.equal(formatByteSizeLabel(363_984_526), "347.1 MB");
+});

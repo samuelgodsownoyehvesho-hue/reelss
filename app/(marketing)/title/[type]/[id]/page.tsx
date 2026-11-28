@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { getTitleDetail } from "@/lib/tmdb";
 import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
 import { resolveTmdbImage } from "@/lib/images";
+import { getMovieboxSubjectDetail } from "@/lib/moviebox";
 import { PRIMARY_DOWNLOAD_HOST, SECONDARY_DOWNLOAD_HOST } from "@/lib/file-resolver";
 import { OneClickDownloader } from "@/components/one-click-downloader";
 
@@ -14,6 +15,7 @@ interface TitlePageProps {
 
 interface ResolvedPageDetail {
   id: number | string;
+  imdbId: string | null;
   type: "movie" | "tv";
   title: string;
   year: string;
@@ -75,6 +77,33 @@ async function resolveTitlePageDetail(
     return null;
   }
 
+  // Direct MovieBox subjectId (typically 15-19 digits)
+  if (isNumeric && trimmed.length >= 13) {
+    const mb = await getMovieboxSubjectDetail(trimmed).catch(() => null);
+    if (mb) {
+      return {
+        id: mb.subjectId,
+        imdbId: null,
+        type: mb.type,
+        title: mb.title,
+        year: mb.year,
+        poster: mb.poster,
+        backdrop: mb.backdrop,
+        overview: mb.overview,
+      };
+    }
+    return {
+      id: trimmed,
+      imdbId: null,
+      type,
+      title: `Title #${trimmed}`,
+      year: "",
+      poster: null,
+      backdrop: null,
+      overview: "",
+    };
+  }
+
   if (isImdb) {
     const cineDetail =
       (await fetchCinemetaTitleDetail(type, trimmed).catch(() => null)) ||
@@ -91,6 +120,7 @@ async function resolveTitlePageDetail(
     if (cineDetail) {
       return {
         id: braflix.media?.tmdbId || cineDetail.id || trimmed,
+        imdbId: braflix.media?.imdbId || cineDetail.imdbId || trimmed,
         type: cineDetail.type,
         title: cineDetail.title,
         year: cineDetail.year,
@@ -103,6 +133,7 @@ async function resolveTitlePageDetail(
     if (braflix.media) {
       return {
         id: braflix.media.tmdbId || trimmed,
+        imdbId: braflix.media.imdbId || trimmed,
         type: braflix.media.type === "tv" ? "tv" : type,
         title: braflix.media.title || `Title ${trimmed}`,
         year: braflix.media.year || "",
@@ -118,6 +149,7 @@ async function resolveTitlePageDetail(
 
     return {
       id: trimmed,
+      imdbId: trimmed,
       type,
       title: `IMDb ${trimmed}`,
       year: "",
@@ -136,6 +168,7 @@ async function resolveTitlePageDetail(
   if (detail) {
     return {
       id: detail.id,
+      imdbId: detail.imdbId ?? null,
       type: detail.type,
       title: detail.title,
       year: detail.year,
@@ -145,11 +178,12 @@ async function resolveTitlePageDetail(
     };
   }
 
-  // Fallback to dl.braflix.dev metadata when TMDB_API_KEY is unset and title isn't cached locally
+  // Fallback metadata when TMDB_API_KEY is unset and title isn't cached locally
   const braflix = await fetchBraflixMeta(type, String(tmdbId));
   if (braflix.media) {
     return {
       id: braflix.media.tmdbId || tmdbId,
+      imdbId: braflix.media.imdbId || null,
       type: braflix.media.type === "tv" ? "tv" : type,
       title: braflix.media.title || `Title #${tmdbId}`,
       year: braflix.media.year || "",
@@ -165,6 +199,7 @@ async function resolveTitlePageDetail(
 
   return {
     id: tmdbId,
+    imdbId: null,
     type,
     title: `Title #${tmdbId}`,
     year: "",
@@ -211,6 +246,7 @@ export default async function TitleDetailPage({ params }: TitlePageProps) {
     <OneClickDownloader
       type={detail.type}
       id={detail.id}
+      imdbId={detail.imdbId}
       title={detail.title}
       year={detail.year}
       poster={posterImage.src}

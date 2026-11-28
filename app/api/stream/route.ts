@@ -1,0 +1,14 @@
+import { NextRequest } from "next/server";
+import { handleMovieboxRelay } from "@/lib/moviebox-relay";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+export async function GET(req: NextRequest) {
+  return handleMovieboxRelay(req, "stream");
+}
+
+export async function HEAD(req: NextRequest) {
+  return handleMovieboxRelay(req, "stream");
+}
