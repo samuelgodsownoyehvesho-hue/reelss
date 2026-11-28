@@ -43,21 +43,31 @@ export default async function WatchPage({
   const episode = Math.max(1, Number.parseInt(e ?? "1", 10) || 1);
   const initialSeconds = Math.max(0, Number.parseInt(t ?? "0", 10) || 0);
 
-  const detail = await getTitleDetail(type, tmdbId);
-  if (!detail) {
-    notFound();
-  }
+  const detail = await getTitleDetail(type, tmdbId).catch(() => null);
+  const resolvedTitle = detail ?? {
+    id: tmdbId,
+    imdbId: null,
+    type,
+    title: `Title #${tmdbId}`,
+    year: "",
+    rating: 0,
+    category: type,
+    overview: "",
+    backdrop: null,
+    poster: null,
+    genres: [],
+  };
 
   const episodes =
     type === "tv"
-      ? season === detail.seasons[0]?.seasonNumber
+      ? detail && season === detail.seasons[0]?.seasonNumber
         ? detail.initialEpisodes
         : await getTvSeasonEpisodes(tmdbId, season)
       : [];
 
   return (
     <Player
-      title={detail}
+      title={resolvedTitle}
       season={season}
       episode={episode}
       episodes={episodes}

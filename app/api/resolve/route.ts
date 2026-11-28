@@ -2,10 +2,33 @@ import { NextRequest, NextResponse } from "next/server";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import { hosts, titles } from "@/lib/schema";
-import { rankHosts, resolveRequestSchema } from "@/lib/hosts";
+import {
+  SeedHostDefinitions,
+  rankHosts,
+  resolveRequestSchema,
+  type HostRecord,
+} from "@/lib/hosts";
 import { getTitleDetail } from "@/lib/tmdb";
 
 export const runtime = "nodejs";
+
+function getFallbackHostRecords(): HostRecord[] {
+  return SeedHostDefinitions.map((h, idx) => ({
+    id: idx + 1,
+    name: h.name,
+    baseUrl: h.baseUrl,
+    movieTemplate: h.movieTemplate,
+    tvTemplate: h.tvTemplate,
+    adFree: h.adFree,
+    weight: h.weight,
+    upCount: 0,
+    downCount: 0,
+    consecutiveFails: 0,
+    disabled: false,
+    lastCheckedAt: null,
+    lastOkAt: null,
+  }));
+}
 
 async function handleResolve(rawInput: unknown) {
   const parsed = resolveRequestSchema.safeParse(rawInput);
@@ -19,24 +42,36 @@ async function handleResolve(rawInput: unknown) {
   const { type, id, season, episode } = parsed.data;
   let imdbId = parsed.data.imdbId ?? null;
 
-  const db = getDb();
+  let hostRows: HostRecord[] = [];
+  try {
+    const db = getDb();
 
-  if (!imdbId) {
-    const cached = db
-      .select({ imdbId: titles.imdbId })
-      .from(titles)
-      .where(and(eq(titles.tmdbId, id), eq(titles.type, type)))
-      .get();
+    if (!imdbId) {
+      const cached = db
+        .select({ imdbId: titles.imdbId })
+        .from(titles)
+        .where(and(eq(titles.tmdbId, id), eq(titles.type, type)))
+        .get();
 
-    if (cached?.imdbId) {
-      imdbId = cached.imdbId;
-    } else {
-      const detail = await getTitleDetail(type, id).catch(() => null);
-      imdbId = detail?.imdbId ?? null;
+      if (cached?.imdbId) {
+        imdbId = cached.imdbId;
+      }
     }
+
+    hostRows = db.select().from(hosts).all();
+  } catch {
+    // Fall back to in-memory host definitions if SQLite is unavailable
   }
 
-  const hostRows = db.select().from(hosts).all();
+  if (!imdbId) {
+    const detail = await getTitleDetail(type, id).catch(() => null);
+    imdbId = detail?.imdbId ?? null;
+  }
+
+  if (hostRows.length === 0) {
+    hostRows = getFallbackHostRecords();
+  }
+
   const sources = rankHosts(hostRows, {
     type,
     tmdbId: id,

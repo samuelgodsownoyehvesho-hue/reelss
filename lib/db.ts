@@ -8,21 +8,38 @@ import * as schema from "./schema";
 import { SeedHostDefinitions } from "./hosts";
 import { SEED_CATALOG } from "./seed-catalog";
 
+function isServerlessReadOnlyEnv(): boolean {
+  return Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+}
+
 function resolveDbFilePath(): string {
+  const defaultPath = isServerlessReadOnlyEnv()
+    ? "/tmp/reel.db"
+    : path.resolve(process.cwd(), "reel.db");
+
   const raw = process.env.DATABASE_URL?.trim();
   if (!raw) {
-    return path.resolve(process.cwd(), "reel.db");
+    return defaultPath;
   }
+
+  let resolved: string;
   if (raw.startsWith("file:")) {
     const stripped = raw.slice(5);
-    return path.isAbsolute(stripped)
+    resolved = path.isAbsolute(stripped)
       ? stripped
       : path.resolve(process.cwd(), stripped);
+  } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    return defaultPath;
+  } else {
+    resolved = path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
   }
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
-    return path.resolve(process.cwd(), "reel.db");
+
+  // Vercel /var/task is read-only; redirect relative paths under cwd to /tmp
+  if (isServerlessReadOnlyEnv() && !resolved.startsWith("/tmp/")) {
+    return "/tmp/reel.db";
   }
-  return path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
+
+  return resolved;
 }
 
 type DbInstance = ReturnType<typeof drizzle<typeof schema>>;
@@ -48,18 +65,40 @@ export function buildSearchVector(
   return raw;
 }
 
-function createSqliteClient(): Database.Database {
-  const dbPath = resolveDbFilePath();
-  const dir = path.dirname(dbPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+function openSqliteAt(targetPath: string): Database.Database {
+  if (targetPath !== ":memory:") {
+    const dir = path.dirname(targetPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
   }
-  const sqlite = new Database(dbPath);
-  sqlite.pragma("journal_mode = WAL");
+  const sqlite = new Database(targetPath);
+  try {
+    sqlite.pragma("journal_mode = WAL");
+  } catch {
+    // Read-only or tmpfs environments may disallow WAL
+  }
   sqlite.pragma("synchronous = NORMAL");
   sqlite.pragma("foreign_keys = ON");
   sqlite.pragma("temp_store = MEMORY");
   return sqlite;
+}
+
+function createSqliteClient(): Database.Database {
+  const candidates = Array.from(
+    new Set([resolveDbFilePath(), "/tmp/reel.db", ":memory:"])
+  );
+  let lastError: unknown = null;
+  for (const candidate of candidates) {
+    try {
+      return openSqliteAt(candidate);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Failed to open SQLite database");
 }
 
 function columnExists(

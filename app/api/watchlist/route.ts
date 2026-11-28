@@ -37,63 +37,67 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ items: [] }, { status: 200 });
   }
 
-  const db = getDb();
-  const rows = db
-    .select()
-    .from(watchlist)
-    .where(eq(watchlist.deviceId, deviceId))
-    .orderBy(desc(watchlist.addedAt))
-    .all();
+  try {
+    const db = getDb();
+    const rows = db
+      .select()
+      .from(watchlist)
+      .where(eq(watchlist.deviceId, deviceId))
+      .orderBy(desc(watchlist.addedAt))
+      .all();
 
-  const items = await Promise.all(
-    rows.map(async (row) => {
-      const cached = db
-        .select()
-        .from(titles)
-        .where(
-          and(eq(titles.tmdbId, row.tmdbId), eq(titles.type, row.type))
-        )
-        .get();
+    const items = await Promise.all(
+      rows.map(async (row) => {
+        const cached = db
+          .select()
+          .from(titles)
+          .where(
+            and(eq(titles.tmdbId, row.tmdbId), eq(titles.type, row.type))
+          )
+          .get();
 
-      if (cached) {
+        if (cached) {
+          return {
+            id: cached.tmdbId,
+            imdbId: cached.imdbId,
+            type: cached.type,
+            title: cached.title,
+            year: cached.year ?? "",
+            rating: cached.rating ?? 0,
+            overview: cached.overview,
+            backdrop: cached.backdropPath,
+            poster: cached.posterPath,
+            genres: [],
+            runtime: cached.runtime,
+            addedAt: row.addedAt,
+          };
+        }
+
+        const detail = await getTitleDetail(row.type, row.tmdbId).catch(() => null);
+        if (detail) {
+          return { ...detail, addedAt: row.addedAt };
+        }
+
         return {
-          id: cached.tmdbId,
-          imdbId: cached.imdbId,
-          type: cached.type,
-          title: cached.title,
-          year: cached.year ?? "",
-          rating: cached.rating ?? 0,
-          overview: cached.overview,
-          backdrop: cached.backdropPath,
-          poster: cached.posterPath,
+          id: row.tmdbId,
+          imdbId: null,
+          type: row.type,
+          title: `Title #${row.tmdbId}`,
+          year: "",
+          rating: 0,
+          overview: "",
+          backdrop: null,
+          poster: null,
           genres: [],
-          runtime: cached.runtime,
           addedAt: row.addedAt,
         };
-      }
+      })
+    );
 
-      const detail = await getTitleDetail(row.type, row.tmdbId).catch(() => null);
-      if (detail) {
-        return { ...detail, addedAt: row.addedAt };
-      }
-
-      return {
-        id: row.tmdbId,
-        imdbId: null,
-        type: row.type,
-        title: `Title #${row.tmdbId}`,
-        year: "",
-        rating: 0,
-        overview: "",
-        backdrop: null,
-        poster: null,
-        genres: [],
-        addedAt: row.addedAt,
-      };
-    })
-  );
-
-  return NextResponse.json({ items }, { status: 200 });
+    return NextResponse.json({ items }, { status: 200 });
+  } catch {
+    return NextResponse.json({ items: [] }, { status: 200 });
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -129,18 +133,22 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  const db = getDb();
-  db.insert(watchlist)
-    .values({
-      deviceId,
-      tmdbId,
-      type,
-      addedAt: Date.now(),
-    })
-    .onConflictDoNothing()
-    .run();
+  try {
+    const db = getDb();
+    db.insert(watchlist)
+      .values({
+        deviceId,
+        tmdbId,
+        type,
+        addedAt: Date.now(),
+      })
+      .onConflictDoNothing()
+      .run();
 
-  return NextResponse.json({ saved: true }, { status: 201 });
+    return NextResponse.json({ saved: true }, { status: 201 });
+  } catch {
+    return NextResponse.json({ saved: false }, { status: 200 });
+  }
 }
 
 export async function DELETE(req: NextRequest) {
@@ -161,16 +169,20 @@ export async function DELETE(req: NextRequest) {
     );
   }
 
-  const db = getDb();
-  db.delete(watchlist)
-    .where(
-      and(
-        eq(watchlist.deviceId, deviceId),
-        eq(watchlist.tmdbId, tmdbId),
-        eq(watchlist.type, type)
+  try {
+    const db = getDb();
+    db.delete(watchlist)
+      .where(
+        and(
+          eq(watchlist.deviceId, deviceId),
+          eq(watchlist.tmdbId, tmdbId),
+          eq(watchlist.type, type)
+        )
       )
-    )
-    .run();
+      .run();
 
-  return NextResponse.json({ removed: true }, { status: 200 });
+    return NextResponse.json({ removed: true }, { status: 200 });
+  } catch {
+    return NextResponse.json({ removed: false }, { status: 200 });
+  }
 }

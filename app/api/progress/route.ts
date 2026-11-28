@@ -45,63 +45,67 @@ export async function GET(req: NextRequest) {
   const filterTmdbId = Number(sp.get("tmdbId") || 0);
   const filterType = sp.get("type");
 
-  const db = getDb();
-  const rows =
-    filterTmdbId > 0 && (filterType === "movie" || filterType === "tv")
-      ? db
-          .select()
-          .from(progress)
-          .where(
-            and(
-              eq(progress.deviceId, deviceId),
-              eq(progress.tmdbId, filterTmdbId),
-              eq(progress.type, filterType)
+  try {
+    const db = getDb();
+    const rows =
+      filterTmdbId > 0 && (filterType === "movie" || filterType === "tv")
+        ? db
+            .select()
+            .from(progress)
+            .where(
+              and(
+                eq(progress.deviceId, deviceId),
+                eq(progress.tmdbId, filterTmdbId),
+                eq(progress.type, filterType)
+              )
             )
-          )
-          .orderBy(desc(progress.updatedAt))
-          .all()
-      : db
+            .orderBy(desc(progress.updatedAt))
+            .all()
+        : db
+            .select()
+            .from(progress)
+            .where(eq(progress.deviceId, deviceId))
+            .orderBy(desc(progress.updatedAt))
+            .limit(30)
+            .all();
+
+    const items = await Promise.all(
+      rows.map(async (row) => {
+        const cached = db
           .select()
-          .from(progress)
-          .where(eq(progress.deviceId, deviceId))
-          .orderBy(desc(progress.updatedAt))
-          .limit(30)
-          .all();
+          .from(titles)
+          .where(
+            and(eq(titles.tmdbId, row.tmdbId), eq(titles.type, row.type))
+          )
+          .get();
 
-  const items = await Promise.all(
-    rows.map(async (row) => {
-      const cached = db
-        .select()
-        .from(titles)
-        .where(
-          and(eq(titles.tmdbId, row.tmdbId), eq(titles.type, row.type))
-        )
-        .get();
+        const detail = cached
+          ? null
+          : await getTitleDetail(row.type, row.tmdbId).catch(() => null);
 
-      const detail = cached
-        ? null
-        : await getTitleDetail(row.type, row.tmdbId).catch(() => null);
+        return {
+          tmdbId: row.tmdbId,
+          type: row.type,
+          season: row.season,
+          episode: row.episode,
+          seconds: row.seconds,
+          duration: row.duration,
+          updatedAt: row.updatedAt,
+          title: cached?.title ?? detail?.title ?? `Title #${row.tmdbId}`,
+          year: cached?.year ?? detail?.year ?? "",
+          rating: cached?.rating ?? detail?.rating ?? 0,
+          overview: cached?.overview ?? detail?.overview ?? "",
+          backdrop: cached?.backdropPath ?? detail?.backdrop ?? null,
+          poster: cached?.posterPath ?? detail?.poster ?? null,
+          runtime: cached?.runtime ?? detail?.runtime ?? null,
+        };
+      })
+    );
 
-      return {
-        tmdbId: row.tmdbId,
-        type: row.type,
-        season: row.season,
-        episode: row.episode,
-        seconds: row.seconds,
-        duration: row.duration,
-        updatedAt: row.updatedAt,
-        title: cached?.title ?? detail?.title ?? `Title #${row.tmdbId}`,
-        year: cached?.year ?? detail?.year ?? "",
-        rating: cached?.rating ?? detail?.rating ?? 0,
-        overview: cached?.overview ?? detail?.overview ?? "",
-        backdrop: cached?.backdropPath ?? detail?.backdrop ?? null,
-        poster: cached?.posterPath ?? detail?.poster ?? null,
-        runtime: cached?.runtime ?? detail?.runtime ?? null,
-      };
-    })
-  );
-
-  return NextResponse.json({ items }, { status: 200 });
+    return NextResponse.json({ items }, { status: 200 });
+  } catch {
+    return NextResponse.json({ items: [] }, { status: 200 });
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -151,33 +155,37 @@ export async function POST(req: NextRequest) {
   const normalizedEpisode = type === "tv" ? Math.max(1, episode) : 0;
   const now = Date.now();
 
-  const db = getDb();
-  db.insert(progress)
-    .values({
-      deviceId,
-      tmdbId,
-      type,
-      season: normalizedSeason,
-      episode: normalizedEpisode,
-      seconds,
-      duration,
-      updatedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: [
-        progress.deviceId,
-        progress.tmdbId,
-        progress.type,
-        progress.season,
-        progress.episode,
-      ],
-      set: {
+  try {
+    const db = getDb();
+    db.insert(progress)
+      .values({
+        deviceId,
+        tmdbId,
+        type,
+        season: normalizedSeason,
+        episode: normalizedEpisode,
         seconds,
         duration,
         updatedAt: now,
-      },
-    })
-    .run();
+      })
+      .onConflictDoUpdate({
+        target: [
+          progress.deviceId,
+          progress.tmdbId,
+          progress.type,
+          progress.season,
+          progress.episode,
+        ],
+        set: {
+          seconds,
+          duration,
+          updatedAt: now,
+        },
+      })
+      .run();
 
-  return NextResponse.json({ saved: true, updatedAt: now }, { status: 200 });
+    return NextResponse.json({ saved: true, updatedAt: now }, { status: 200 });
+  } catch {
+    return NextResponse.json({ saved: false, updatedAt: now }, { status: 200 });
+  }
 }
