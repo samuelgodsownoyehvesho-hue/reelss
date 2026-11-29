@@ -25,46 +25,7 @@ interface ResolvedPageDetail {
   overview: string;
 }
 
-interface BraflixMediaMeta {
-  tmdbId?: number;
-  imdbId?: string;
-  type?: "movie" | "tv";
-  title?: string;
-  year?: string;
-  poster?: string | null;
-  backdrop?: string | null;
-}
-
-async function fetchBraflixMeta(
-  type: "movie" | "tv",
-  id: string
-): Promise<{ status: number; media: BraflixMediaMeta | null }> {
-  const apiKey = process.env.DOWNLOAD_API_KEY?.trim() || "";
-  const path =
-    type === "tv"
-      ? `/api/download/tv/${encodeURIComponent(id)}/1?json=1`
-      : `/api/download/movie/${encodeURIComponent(id)}`;
-
-  for (const host of [PRIMARY_DOWNLOAD_HOST, SECONDARY_DOWNLOAD_HOST]) {
-    try {
-      const res = await fetch(`${host}${path}`, {
-        headers: apiKey ? { "x-api-key": apiKey } : undefined,
-        signal: AbortSignal.timeout(5000),
-        next: { revalidate: 3600 },
-      });
-      if (res.status === 404) {
-        return { status: 404, media: null };
-      }
-      if (res.ok) {
-        const json = (await res.json()) as { media?: BraflixMediaMeta };
-        return { status: 200, media: json.media ?? null };
-      }
-    } catch {
-      // try next host
-    }
-  }
-  return { status: 503, media: null };
-}
+import { fetchBraflixMeta } from "@/lib/file-resolver";
 
 const resolveTitlePageDetail = cache(
   async (

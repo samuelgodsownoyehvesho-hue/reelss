@@ -6,6 +6,7 @@ import { getDb } from "@/lib/db";
 import { titles } from "@/lib/schema";
 import { getTitleDetail } from "@/lib/tmdb";
 import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
+import { fetchBraflixMeta } from "@/lib/file-resolver";
 import {
   resolveMovieboxLinks,
   type MovieboxResolvePayload,
@@ -113,6 +114,14 @@ export async function GET(req: NextRequest) {
         if (detail) {
           title = detail.title;
           year = year ?? detail.year;
+        } else {
+          const braflix = await fetchBraflixMeta(lookupType, String(tmdbId)).catch(
+            () => ({ status: 500, media: null })
+          );
+          if (braflix.media?.title) {
+            title = braflix.media.title;
+            year = year ?? braflix.media.year ?? null;
+          }
         }
       }
     }
