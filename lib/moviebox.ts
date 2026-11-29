@@ -23,7 +23,7 @@ const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const RESOLVE_CACHE_TTL_MS = 3 * 60 * 1000;
 const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 const DETAIL_CACHE_TTL_MS = 15 * 60 * 1000;
-const HOST_TIMEOUT_MS = 2_800;
+const HOST_TIMEOUT_MS = 10_000;
 
 export interface MovieboxSearchItem {
   subjectId: string;
@@ -307,7 +307,7 @@ async function bootstrapSession(forceNewIdentity = false): Promise<SessionState 
           deviceId,
           gaid,
         }),
-        signal: AbortSignal.timeout(2400),
+        signal: AbortSignal.timeout(10000),
       });
 
       const xUser = res.headers.get("x-user");

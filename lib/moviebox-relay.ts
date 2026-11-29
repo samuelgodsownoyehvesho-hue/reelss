@@ -127,14 +127,8 @@ async function fetchSingleProfileWithRedirects(options: {
       headers.set("Range", options.range);
     }
 
-    const headerAbort = new AbortController();
-    const onParentAbort = () => headerAbort.abort();
-    if (options.signal.aborted) {
-      headerAbort.abort();
-    } else {
-      options.signal.addEventListener("abort", onParentAbort, { once: true });
-    }
-    const headerTimer = setTimeout(() => headerAbort.abort(), 8000);
+    const connectAbort = new AbortController();
+    const connectTimer = setTimeout(() => connectAbort.abort(), 15000);
 
     let res: Response;
     try {
@@ -142,19 +136,17 @@ async function fetchSingleProfileWithRedirects(options: {
         method: options.method,
         headers,
         redirect: "manual",
-        signal: headerAbort.signal,
+        signal: AbortSignal.any([connectAbort.signal, options.signal]),
       });
     } catch {
-      clearTimeout(headerTimer);
-      options.signal.removeEventListener("abort", onParentAbort);
+      clearTimeout(connectTimer);
       if (options.signal.aborted) {
         throw new Error("Client aborted");
       }
       return new Response(null, { status: 504 });
     }
 
-    clearTimeout(headerTimer);
-    options.signal.removeEventListener("abort", onParentAbort);
+    clearTimeout(connectTimer);
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
