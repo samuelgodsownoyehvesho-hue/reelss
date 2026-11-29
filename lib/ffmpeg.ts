@@ -1,7 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
-import ffmpegStatic from "ffmpeg-static";
+
+const require = createRequire(import.meta.url);
 
 export const STRICT_DATA_SAVER_MAX_BYTES = 200 * 1024 * 1024; // 200 MiB = 209,715,200 bytes
 export const SAFE_DATA_SAVER_TARGET_BYTES = 185 * 1024 * 1024; // ~185 MiB target budget with container headroom
@@ -37,10 +39,19 @@ function formatMbLabel(bytes: number): string {
   return `~${Math.min(200, Math.max(1, Math.round(bytes / (1024 * 1024))))} MB`;
 }
 
+function resolveStaticFfmpegViaRequire(): string | null {
+  try {
+    const resolved: unknown = require("ffmpeg-static");
+    return typeof resolved === "string" && resolved.trim() ? resolved.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveCandidatePaths(): string[] {
   const candidates: Array<string | null | undefined> = [
     process.env.FFMPEG_PATH?.trim(),
-    typeof ffmpegStatic === "string" ? ffmpegStatic : null,
+    resolveStaticFfmpegViaRequire(),
     path.join(process.cwd(), "node_modules", "ffmpeg-static", "ffmpeg"),
     "/usr/bin/ffmpeg",
     "/usr/local/bin/ffmpeg",
@@ -241,7 +252,7 @@ export function buildFfmpegDataSaverArgs(options: {
   args.push("-i", options.inputUrl);
 
   if (options.plan.strategy === "remux") {
-    args.push("-c", "copy");
+    args.push("-threads", "0", "-c", "copy");
   } else {
     args.push(
       "-map",
@@ -254,6 +265,14 @@ export function buildFfmpegDataSaverArgs(options: {
       "libx264",
       "-preset",
       "veryfast",
+      "-tune",
+      "zerolatency",
+      "-g",
+      "48",
+      "-keyint_min",
+      "24",
+      "-sc_threshold",
+      "0",
       "-pix_fmt",
       "yuv420p",
       "-b:v",
@@ -283,6 +302,8 @@ export function buildFfmpegDataSaverArgs(options: {
       "mp4",
       "-movflags",
       "frag_keyframe+empty_moov+default_base_moof",
+      "-frag_duration",
+      "1000000",
       "pipe:1"
     );
   }

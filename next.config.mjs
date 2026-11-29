@@ -44,6 +44,7 @@ const nextConfig = {
   outputFileTracingIncludes: {
     "/api/datasaver": ["./node_modules/ffmpeg-static/**"],
     "/api/mux": ["./node_modules/ffmpeg-static/**"],
+    "/api/health": ["./node_modules/ffmpeg-static/**"],
   },
 };
 

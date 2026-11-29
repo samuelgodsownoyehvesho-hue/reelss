@@ -8,6 +8,7 @@ import {
   rewriteUrlHost,
   type UpstreamManifestPayload,
 } from "@/lib/file-resolver";
+import { formatAttachmentContentDisposition } from "@/lib/stream-headers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -201,7 +202,9 @@ export async function GET(req: NextRequest) {
           "Content-Type":
             streamRes.headers.get("content-type") ||
             (format === "mkv" ? "video/x-matroska" : "video/mp4"),
-          "Content-Disposition": `attachment; filename="${type}-${id}-${matched.quality}.${format}"`,
+          "Content-Disposition": formatAttachmentContentDisposition(
+            `${type}-${id}-${matched.quality}.${format}`
+          ),
           "Cache-Control": "no-store, no-transform",
           "X-Accel-Buffering": "no",
           "X-Content-Type-Options": "nosniff",

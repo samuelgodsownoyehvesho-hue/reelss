@@ -21,6 +21,18 @@ export interface MuxJobRecord {
 const JOB_TTL_MS = 30 * 60 * 1000;
 const muxJobs = new Map<string, MuxJobRecord>();
 
+function getMetaPath(jobId: string): string {
+  return path.join(os.tmpdir(), `mb-mux-${jobId}.json`);
+}
+
+function saveJobMeta(job: MuxJobRecord) {
+  try {
+    fs.writeFileSync(getMetaPath(job.jobId), JSON.stringify(job), "utf8");
+  } catch {
+    // Non-fatal
+  }
+}
+
 function pruneExpiredJobs() {
   const now = Date.now();
   for (const [id, job] of muxJobs.entries()) {
@@ -29,6 +41,7 @@ function pruneExpiredJobs() {
       if (job.filePath) {
         void fs.promises.unlink(job.filePath).catch(() => {});
       }
+      void fs.promises.unlink(getMetaPath(id)).catch(() => {});
     }
   }
 }
@@ -39,7 +52,19 @@ export function isFfmpegAvailable(): boolean {
 
 export function getMuxJob(jobId: string): MuxJobRecord | null {
   pruneExpiredJobs();
-  const job = muxJobs.get(jobId);
+  let job = muxJobs.get(jobId) ?? null;
+  if (!job) {
+    try {
+      const metaRaw = fs.readFileSync(getMetaPath(jobId), "utf8");
+      const parsed = JSON.parse(metaRaw) as MuxJobRecord;
+      if (parsed && parsed.jobId === jobId) {
+        muxJobs.set(jobId, parsed);
+        job = parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
   if (!job || job.expiresAt <= Date.now()) return null;
   return job;
 }
@@ -79,9 +104,12 @@ export async function startMuxJob(options: {
     expiresAt: Date.now() + JOB_TTL_MS,
   };
   muxJobs.set(jobId, record);
+  saveJobMeta(record);
 
   const args = [
     "-y",
+    "-threads",
+    "0",
     "-headers",
     buildMovieboxFfmpegHeaders(options.signCookie),
     "-i",
@@ -100,6 +128,7 @@ export async function startMuxJob(options: {
     stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1000);
     if (record.state === "muxing" && record.progress < 90) {
       record.progress = Math.min(90, record.progress + 5);
+      saveJobMeta(record);
     }
   });
 
@@ -115,12 +144,14 @@ export async function startMuxJob(options: {
       void fs.promises.unlink(outPath).catch(() => {});
       record.filePath = null;
     }
+    saveJobMeta(record);
   });
 
   child.on("error", () => {
     record.state = "error";
     record.progress = 0;
     record.error = "Failed to launch ffmpeg";
+    saveJobMeta(record);
   });
 
   return { ok: true, jobId };

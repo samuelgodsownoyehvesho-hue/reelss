@@ -21,6 +21,7 @@ import {
 } from "@/lib/ffmpeg";
 import {
   applyChunkedStreamingHeaders,
+  applySafeContentLengthHeader,
   sanitizeMediaFilename,
 } from "@/lib/stream-headers";
 
@@ -123,7 +124,7 @@ export async function HEAD(req: NextRequest) {
     acceptRanges: false,
   });
   if (plan.estimatedBytes > 0) {
-    outHeaders.set("Content-Length", String(plan.estimatedBytes));
+    applySafeContentLengthHeader(outHeaders, String(plan.estimatedBytes));
   }
 
   return new NextResponse(null, { status: 200, headers: outHeaders });

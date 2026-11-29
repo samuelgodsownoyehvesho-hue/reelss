@@ -7,6 +7,7 @@ import {
 } from "@/lib/dl-signing";
 import {
   applyChunkedStreamingHeaders,
+  applySafeContentLengthHeader,
   shouldIncludeContentLength,
 } from "@/lib/stream-headers";
 
@@ -77,12 +78,34 @@ async function fetchUpstreamWithRedirects(options: {
 
   for (let i = 0; i < maxProfiles; i += 1) {
     const headers = buildUpstreamHeaders(options.initialUrl, options.range, i);
-    const res = await fetch(options.initialUrl.toString(), {
-      method: options.method,
-      headers,
-      redirect: "manual",
-      signal: options.signal,
-    });
+    const hopAbort = new AbortController();
+    const onAbort = () => hopAbort.abort();
+    if (options.signal.aborted) {
+      hopAbort.abort();
+    } else {
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const hopTimer = setTimeout(() => hopAbort.abort(), 8000);
+
+    let res: Response;
+    try {
+      res = await fetch(options.initialUrl.toString(), {
+        method: options.method,
+        headers,
+        redirect: "manual",
+        signal: hopAbort.signal,
+      });
+    } catch {
+      clearTimeout(hopTimer);
+      options.signal.removeEventListener("abort", onAbort);
+      if (options.signal.aborted) {
+        return { ok: false, status: 499, error: "Client aborted download" };
+      }
+      if (i + 1 < maxProfiles) continue;
+      return { ok: false, status: 504, error: "Upstream header timeout" };
+    }
+    clearTimeout(hopTimer);
+    options.signal.removeEventListener("abort", onAbort);
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
@@ -104,12 +127,31 @@ async function fetchUpstreamWithRedirects(options: {
         options.range,
         i
       );
-      const followedRes = await fetch(redirectCheck.url.toString(), {
-        method: options.method,
-        headers: followedHeaders,
-        redirect: "manual",
-        signal: options.signal,
-      });
+      const followAbort = new AbortController();
+      const onFollowAbort = () => followAbort.abort();
+      if (options.signal.aborted) followAbort.abort();
+      else options.signal.addEventListener("abort", onFollowAbort, { once: true });
+      const followTimer = setTimeout(() => followAbort.abort(), 8000);
+
+      let followedRes: Response;
+      try {
+        followedRes = await fetch(redirectCheck.url.toString(), {
+          method: options.method,
+          headers: followedHeaders,
+          redirect: "manual",
+          signal: followAbort.signal,
+        });
+      } catch {
+        clearTimeout(followTimer);
+        options.signal.removeEventListener("abort", onFollowAbort);
+        if (options.signal.aborted) {
+          return { ok: false, status: 499, error: "Client aborted download" };
+        }
+        if (i + 1 < maxProfiles) continue;
+        return { ok: false, status: 504, error: "Upstream redirect timeout" };
+      }
+      clearTimeout(followTimer);
+      options.signal.removeEventListener("abort", onFollowAbort);
       if (
         isMoviebox &&
         i + 1 < maxProfiles &&
@@ -234,10 +276,10 @@ export async function HEAD(req: NextRequest) {
     const contentRange = res.headers.get("content-range");
     const totalMatch = contentRange?.match(/\/(\d+)$/);
     if (totalMatch) {
-      outHeaders.set("Content-Length", totalMatch[1]);
+      applySafeContentLengthHeader(outHeaders, totalMatch[1]);
     } else {
       const len = res.headers.get("content-length");
-      if (len) outHeaders.set("Content-Length", len);
+      if (len) applySafeContentLengthHeader(outHeaders, len);
     }
 
     return new NextResponse(null, { status: 200, headers: outHeaders });
@@ -324,7 +366,7 @@ function forwardUpstreamStream(
   upstreamAbort: AbortController,
   releaseSlot: () => void,
   req: NextRequest
-): NextResponse {
+): NextResponse | Promise<NextResponse> {
   const contentType = (
     upstreamRes.headers.get("content-type") || "application/octet-stream"
   ).toLowerCase();
@@ -370,8 +412,18 @@ function forwardUpstreamStream(
     rawContentLength: upstreamRes.headers.get("content-length"),
     contentRange,
   });
-  if (safeLen) {
-    outHeaders.set("Content-Length", safeLen);
+  applySafeContentLengthHeader(outHeaders, safeLen);
+
+  if (status === 206 && safeLen) {
+    return upstreamRes.arrayBuffer().then((arr) => {
+      const smallBuf = new Uint8Array(arr);
+      applySafeContentLengthHeader(outHeaders, String(smallBuf.byteLength));
+      releaseSlot();
+      return new NextResponse(smallBuf, {
+        status: 206,
+        headers: outHeaders,
+      });
+    });
   }
 
   const reader = upstreamRes.body.getReader();

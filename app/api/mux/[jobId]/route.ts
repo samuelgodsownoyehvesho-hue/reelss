@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getMuxJob } from "@/lib/moviebox-mux";
 import {
   applyChunkedStreamingHeaders,
+  applySafeContentLengthHeader,
   shouldIncludeContentLength,
 } from "@/lib/stream-headers";
 
@@ -38,7 +39,7 @@ function handleDownloadResponse(req: NextRequest, job: NonNullable<ReturnType<ty
       status: 200,
       rawContentLength: stat.size,
     });
-    if (safeLen) outHeaders.set("Content-Length", safeLen);
+    applySafeContentLengthHeader(outHeaders, safeLen);
     return new NextResponse(null, { status: 200, headers: outHeaders });
   }
 
@@ -64,9 +65,7 @@ function handleDownloadResponse(req: NextRequest, job: NonNullable<ReturnType<ty
     rawContentLength: end - start + 1,
     contentRange: outHeaders.get("content-range"),
   });
-  if (safeLen) {
-    outHeaders.set("Content-Length", safeLen);
-  }
+  applySafeContentLengthHeader(outHeaders, safeLen);
 
   if (status === 206 && safeLen) {
     const chunkLen = end - start + 1;
@@ -77,7 +76,7 @@ function handleDownloadResponse(req: NextRequest, job: NonNullable<ReturnType<ty
     } finally {
       fs.closeSync(fd);
     }
-    outHeaders.set("Content-Length", String(chunkLen));
+    applySafeContentLengthHeader(outHeaders, String(chunkLen));
     return new NextResponse(new Uint8Array(buf), {
       status: 206,
       headers: outHeaders,

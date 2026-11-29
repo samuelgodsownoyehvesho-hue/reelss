@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "sh -c 'port=3000; host=0.0.0.0; while [ \"$#\" -gt 0 ]; do case \"$1\" in --port=*) port=\"${1#*=}\";; -p|--port) shift; port=\"${1:-3000}\";; --host=*) host=\"${1#*=}\";; -H|--host) shift; host=\"${1:-0.0.0.0}\";; esac; shift; done; exec next dev -p \"$port\" -H \"$host\"' _",
     "build": "NODE_ENV=production next build",
-    "start": "sh -c '[ -d .next ] || NODE_ENV=production next build; exec next start -p \"${PORT:-3000}\" -H 0.0.0.0'",
-    "preview": "sh -c '[ -d .next ] || NODE_ENV=production next build; exec next start -p \"${PORT:-3000}\" -H 0.0.0.0'",
+    "start": "sh -c '[ -d .next ] || NODE_ENV=production next build; exec node server.ts'",
+    "preview": "sh -c '[ -d .next ] || NODE_ENV=production next build; exec node server.ts'",
     "clean": "rm -rf .next dist",
     "lint": "tsc --noEmit && next lint",
     "db:generate": "drizzle-kit generate",

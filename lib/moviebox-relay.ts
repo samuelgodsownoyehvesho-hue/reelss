@@ -4,6 +4,7 @@ import { isPrivateOrBlockedIp } from "./dl-signing";
 import { sanitizeMp4Filename } from "./moviebox";
 import {
   applyChunkedStreamingHeaders,
+  applySafeContentLengthHeader,
   sanitizeMediaFilename,
   shouldIncludeContentLength,
 } from "./stream-headers";
@@ -126,12 +127,34 @@ async function fetchSingleProfileWithRedirects(options: {
       headers.set("Range", options.range);
     }
 
-    const res = await fetch(currentUrl.toString(), {
-      method: options.method,
-      headers,
-      redirect: "manual",
-      signal: options.signal,
-    });
+    const headerAbort = new AbortController();
+    const onParentAbort = () => headerAbort.abort();
+    if (options.signal.aborted) {
+      headerAbort.abort();
+    } else {
+      options.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const headerTimer = setTimeout(() => headerAbort.abort(), 8000);
+
+    let res: Response;
+    try {
+      res = await fetch(currentUrl.toString(), {
+        method: options.method,
+        headers,
+        redirect: "manual",
+        signal: headerAbort.signal,
+      });
+    } catch {
+      clearTimeout(headerTimer);
+      options.signal.removeEventListener("abort", onParentAbort);
+      if (options.signal.aborted) {
+        throw new Error("Client aborted");
+      }
+      return new Response(null, { status: 504 });
+    }
+
+    clearTimeout(headerTimer);
+    options.signal.removeEventListener("abort", onParentAbort);
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
@@ -411,9 +434,7 @@ export async function handleMovieboxRelay(
       rawContentLength: upstreamRes.headers.get("content-length"),
       contentRange,
     });
-    if (safeLength) {
-      outHeaders.set("Content-Length", safeLength);
-    }
+    applySafeContentLengthHeader(outHeaders, safeLength);
 
     if (isHead) {
       void upstreamRes.body?.cancel().catch(() => {});
@@ -423,7 +444,7 @@ export async function handleMovieboxRelay(
     // For small bounded 206 byte ranges <= 4 MiB, return Uint8Array so NextResponse preserves Content-Length
     if (status === 206 && safeLength) {
       const smallBuf = new Uint8Array(await upstreamRes.arrayBuffer());
-      outHeaders.set("Content-Length", String(smallBuf.byteLength));
+      applySafeContentLengthHeader(outHeaders, String(smallBuf.byteLength));
       return new NextResponse(smallBuf, {
         status: 206,
         headers: outHeaders,

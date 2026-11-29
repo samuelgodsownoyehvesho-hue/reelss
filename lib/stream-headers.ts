@@ -29,6 +29,24 @@ export function parseContentRangeHeader(
   };
 }
 
+export function resolveSafeStreamContentLength(
+  rawLength: string | number | null | undefined,
+  maxFixedBytes: number = MAX_BUFFERED_CONTENT_LENGTH_BYTES
+): string | null {
+  if (rawLength === null || rawLength === undefined) return null;
+  const parsed =
+    typeof rawLength === "number"
+      ? rawLength
+      : typeof rawLength === "string" && /^\d+$/.test(rawLength.trim())
+        ? Number.parseInt(rawLength.trim(), 10)
+        : Number.NaN;
+
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > maxFixedBytes) {
+    return null;
+  }
+  return String(Math.floor(parsed));
+}
+
 /**
  * Prevents Cloud Run 32 MiB response buffer HTTP 500 failures:
  * - Returns a safe Content-Length ONLY for HEAD requests (no body)
@@ -65,19 +83,15 @@ export function shouldIncludeContentLength(options: {
 
   if (options.status === 206) {
     if (parsedRange) {
-      return parsedRange.span <= MAX_BUFFERED_CONTENT_LENGTH_BYTES
-        ? String(parsedRange.span)
-        : null;
+      return resolveSafeStreamContentLength(
+        parsedRange.span,
+        MAX_BUFFERED_CONTENT_LENGTH_BYTES
+      );
     }
-    if (
-      numericRawLength &&
-      Number.isFinite(numericRawLength) &&
-      numericRawLength > 0 &&
-      numericRawLength <= MAX_BUFFERED_CONTENT_LENGTH_BYTES
-    ) {
-      return String(numericRawLength);
-    }
-    return null;
+    return resolveSafeStreamContentLength(
+      numericRawLength,
+      MAX_BUFFERED_CONTENT_LENGTH_BYTES
+    );
   }
 
   return null;
@@ -99,6 +113,32 @@ export function sanitizeMediaFilename(
   return `${cleaned || "moviebox-video"}.${ext}`;
 }
 
+export function formatAttachmentContentDisposition(filename: string): string {
+  const clean = filename.replace(/[\r\n\0/\\<>:"|?*]+/g, " ").trim() || "moviebox-video.mp4";
+  const asciiFallback =
+    clean
+      .normalize("NFKD")
+      .replace(/[^\x20-\x7e]/g, "")
+      .replace(/["\\;]/g, "_")
+      .trim() || "moviebox-video.mp4";
+  const encodedUtf8 = encodeURIComponent(clean).replace(
+    /['()*!]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
+export const SAFE_CONTENT_LENGTH_HEADER = "X-Safe-Content-Length";
+
+export function applySafeContentLengthHeader(
+  headers: Headers,
+  safeLength: string | null
+): void {
+  if (!safeLength) return;
+  headers.set("Content-Length", safeLength);
+  headers.set(SAFE_CONTENT_LENGTH_HEADER, safeLength);
+}
+
 export function applyChunkedStreamingHeaders(
   headers: Headers,
   options: {
@@ -117,7 +157,7 @@ export function applyChunkedStreamingHeaders(
   if (options.attachmentFilename) {
     headers.set(
       "Content-Disposition",
-      `attachment; filename="${options.attachmentFilename}"`
+      formatAttachmentContentDisposition(options.attachmentFilename)
     );
   }
 }

@@ -4,8 +4,10 @@ import { z } from "zod";
 import { getDb } from "@/lib/db";
 import { hosts, type HostRow } from "@/lib/schema";
 import { buildEmbedUrl } from "@/lib/hosts";
+import { verifyFfmpegStartup } from "@/lib/ffmpeg";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 const manualProbeSchema = z.object({
   hostId: z.coerce.number().int().positive().optional(),
@@ -103,12 +105,27 @@ async function probeHost(
 }
 
 export async function GET(req: NextRequest) {
+  const ffmpegStatus = verifyFfmpegStartup();
+  const sp = req.nextUrl.searchParams;
+  const wantsProbe =
+    sp.get("probe") === "1" || req.headers.get("x-vercel-cron") === "1";
+
   const cronSecret = process.env.CRON_SECRET?.trim();
-  if (cronSecret) {
-    const auth = req.headers.get("authorization");
-    if (auth !== `Bearer ${cronSecret}`) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+  const authHeader = req.headers.get("authorization");
+  const isAuthorizedCron = Boolean(cronSecret && authHeader === `Bearer ${cronSecret}`);
+
+  if (wantsProbe && cronSecret && !isAuthorizedCron && req.headers.get("x-vercel-cron") !== "1") {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  if (!wantsProbe && !isAuthorizedCron) {
+    return NextResponse.json({
+      ok: true,
+      ffmpeg: ffmpegStatus.available,
+      ffmpegVersion: ffmpegStatus.version,
+      error: ffmpegStatus.error,
+      checkedAt: Date.now(),
+    });
   }
 
   const db = getDb();
@@ -118,12 +135,16 @@ export async function GET(req: NextRequest) {
   );
 
   return NextResponse.json({
+    ok: true,
+    ffmpeg: ffmpegStatus.available,
+    ffmpegVersion: ffmpegStatus.version,
     checkedAt: Date.now(),
     results,
   });
 }
 
 export async function POST(req: NextRequest) {
+  const ffmpegStatus = verifyFfmpegStartup();
   let body: unknown = {};
   try {
     body = await req.json();
@@ -149,6 +170,9 @@ export async function POST(req: NextRequest) {
   );
 
   return NextResponse.json({
+    ok: true,
+    ffmpeg: ffmpegStatus.available,
+    ffmpegVersion: ffmpegStatus.version,
     checkedAt: Date.now(),
     results,
   });

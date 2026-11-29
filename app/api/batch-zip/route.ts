@@ -14,6 +14,7 @@ import {
   createStreamingZipStream,
   type StreamingZipEntryInput,
 } from "@/lib/streaming-zip";
+import { formatAttachmentContentDisposition } from "@/lib/stream-headers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -135,7 +136,7 @@ export async function GET(req: NextRequest) {
     headers: {
       ...CORS_HEADERS,
       "Content-Type": "application/zip",
-      "Content-Disposition": `attachment; filename="${zipFilename}"`,
+      "Content-Disposition": formatAttachmentContentDisposition(zipFilename),
       "Cache-Control": "no-store, no-transform",
       "X-Accel-Buffering": "no",
       "X-Content-Type-Options": "nosniff",

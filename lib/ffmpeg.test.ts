@@ -8,7 +8,11 @@ import {
   verifyFfmpegStartup,
 } from "./ffmpeg";
 import {
+  applySafeContentLengthHeader,
+  formatAttachmentContentDisposition,
   parseContentRangeHeader,
+  resolveSafeStreamContentLength,
+  SAFE_CONTENT_LENGTH_HEADER,
   sanitizeMediaFilename,
   shouldIncludeContentLength,
 } from "./stream-headers";
@@ -82,6 +86,8 @@ test("buildFfmpegDataSaverArgs configures 360p scaling, libx264 veryfast, AAC, a
   assert.ok(mp4Args.includes("scale=-2:360:flags=fast_bilinear"));
   assert.ok(mp4Args.includes("frag_keyframe+empty_moov+default_base_moof"));
   assert.ok(mp4Args.includes("veryfast"));
+  assert.ok(mp4Args.includes("zerolatency"));
+  assert.ok(mp4Args.includes("-threads"));
   assert.equal(mp4Args[mp4Args.length - 1], "pipe:1");
 
   const mkvPlan = computeDataSaver360Plan({
@@ -167,4 +173,26 @@ test("shouldIncludeContentLength enforces Cloud Run <= 4 MiB safety limit", () =
     total: 1000,
   });
   assert.equal(sanitizeMediaFilename("Fight Club: 1999", "mkv"), "Fight Club 1999.mkv");
+
+  // resolveSafeStreamContentLength returns null for unknown, invalid, or > 4 MiB
+  assert.equal(resolveSafeStreamContentLength(null), null);
+  assert.equal(resolveSafeStreamContentLength(undefined), null);
+  assert.equal(resolveSafeStreamContentLength("abc"), null);
+  assert.equal(resolveSafeStreamContentLength(0), null);
+  assert.equal(resolveSafeStreamContentLength(1024), "1024");
+  assert.equal(resolveSafeStreamContentLength(4 * 1024 * 1024), String(4 * 1024 * 1024));
+  assert.equal(resolveSafeStreamContentLength(4 * 1024 * 1024 + 1), null);
+  assert.equal(resolveSafeStreamContentLength("363984526"), null);
+
+  const cd = formatAttachmentContentDisposition("Fight Club (1999).mp4");
+  assert.ok(cd.startsWith('attachment; filename="Fight Club (1999).mp4"; filename*=UTF-8\'\''));
+
+  const h = new Headers();
+  applySafeContentLengthHeader(h, "1024");
+  assert.equal(h.get("Content-Length"), "1024");
+  assert.equal(h.get(SAFE_CONTENT_LENGTH_HEADER), "1024");
+  const hNull = new Headers();
+  applySafeContentLengthHeader(hNull, null);
+  assert.equal(hNull.get("Content-Length"), null);
+  assert.equal(hNull.get(SAFE_CONTENT_LENGTH_HEADER), null);
 });
