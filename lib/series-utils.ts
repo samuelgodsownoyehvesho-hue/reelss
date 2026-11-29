@@ -69,3 +69,106 @@ export function selectBatchLinkByPreference(
 
   return [...pool].sort((a, b) => a.resolution - b.resolution)[0];
 }
+
+export const STRICT_DATA_SAVER_MAX_BYTES = 200 * 1024 * 1024;
+
+export function computeEpisodeAbsoluteNumber(
+  seasons: SeriesSeasonInfo[],
+  targetSeason: number,
+  targetEpisode: number
+): number | undefined {
+  if (!Array.isArray(seasons) || seasons.length === 0) return undefined;
+  let totalBefore = 0;
+  for (const s of seasons) {
+    if (s.seasonNumber < targetSeason) {
+      totalBefore += s.episodes.length || s.episodeCount || 0;
+    } else if (s.seasonNumber === targetSeason) {
+      const idx = s.episodes.findIndex((e) => e.episode === targetEpisode);
+      if (idx >= 0) {
+        return totalBefore + idx + 1;
+      }
+      return totalBefore + Math.max(1, targetEpisode);
+    }
+  }
+  return undefined;
+}
+
+export function estimateDataSaver360Bytes(
+  durationSeconds?: number | null,
+  direct360Size?: number | null
+): number {
+  if (
+    direct360Size &&
+    Number.isFinite(direct360Size) &&
+    direct360Size > 0 &&
+    direct360Size <= STRICT_DATA_SAVER_MAX_BYTES
+  ) {
+    return direct360Size;
+  }
+  const dur =
+    durationSeconds && Number.isFinite(durationSeconds) && durationSeconds >= 30
+      ? Math.min(36000, Math.round(durationSeconds))
+      : 5400;
+
+  const safeTargetBytes = 185 * 1024 * 1024;
+  const totalBudgetKbps = Math.floor(
+    (safeTargetBytes * 8 * 0.96) / (dur * 1000)
+  );
+  let audioKbps = dur > 10800 ? 48 : dur > 5400 ? 64 : 96;
+  if (totalBudgetKbps <= audioKbps + 64) {
+    audioKbps = Math.max(32, Math.floor(totalBudgetKbps * 0.3));
+  }
+  const videoKbps = Math.min(700, Math.max(48, totalBudgetKbps - audioKbps));
+  return Math.min(
+    STRICT_DATA_SAVER_MAX_BYTES,
+    Math.round(((videoKbps + audioKbps) * 1000 * dur) / 8 * 1.03)
+  );
+}
+
+export function estimateDataSaver360Label(
+  durationSeconds?: number | null,
+  direct360Size?: number | null
+): string {
+  const bytes = estimateDataSaver360Bytes(durationSeconds, direct360Size);
+  const mb = Math.min(200, Math.max(1, Math.round(bytes / (1024 * 1024))));
+  if (
+    direct360Size &&
+    Number.isFinite(direct360Size) &&
+    direct360Size > 0 &&
+    direct360Size <= STRICT_DATA_SAVER_MAX_BYTES
+  ) {
+    return `${formatByteSizeLabel(direct360Size)} · Data Saver <= 200 MB`;
+  }
+  return `Est. ~${mb} MB · Data Saver <= 200 MB`;
+}
+
+export function buildDataSaver360Href(options: {
+  format: "mp4" | "mkv";
+  type: "movie" | "tv";
+  id: number | string;
+  title: string;
+  year?: string;
+  se?: number;
+  ep?: number;
+  absEp?: number;
+  durationSeconds?: number | null;
+}): string {
+  const params = new URLSearchParams({
+    format: options.format,
+    type: options.type,
+    id: String(options.id),
+    title: options.title,
+  });
+  if (options.year) params.set("year", options.year);
+  if (options.type === "tv") {
+    params.set("se", String(Math.max(1, options.se ?? 1)));
+    params.set("ep", String(Math.max(1, options.ep ?? 1)));
+    if (options.absEp && options.absEp > 0) {
+      params.set("absEp", String(options.absEp));
+    }
+  }
+  if (options.durationSeconds && options.durationSeconds > 0) {
+    params.set("duration", String(Math.round(options.durationSeconds)));
+  }
+  return `/api/datasaver?${params.toString()}`;
+}

@@ -5,6 +5,10 @@ import {
   formatContentDisposition,
   verifySignedDlParams,
 } from "@/lib/dl-signing";
+import {
+  applyChunkedStreamingHeaders,
+  shouldIncludeContentLength,
+} from "@/lib/stream-headers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -346,20 +350,28 @@ function forwardUpstreamStream(
     );
   }
 
+  const status = upstreamRes.status === 206 ? 206 : 200;
   const outHeaders = new Headers();
-  outHeaders.set("Content-Type", contentType);
+  applyChunkedStreamingHeaders(outHeaders, {
+    contentType,
+    attachmentFilename: null,
+    acceptRanges: true,
+  });
   outHeaders.set("Content-Disposition", formatContentDisposition(filename));
-  outHeaders.set("Cache-Control", "no-store");
-  outHeaders.set("X-Content-Type-Options", "nosniff");
 
-  const passthroughHeaders = [
-    "content-length",
-    "content-range",
-    "accept-ranges",
-  ];
-  for (const h of passthroughHeaders) {
-    const val = upstreamRes.headers.get(h);
-    if (val) outHeaders.set(h, val);
+  const contentRange = upstreamRes.headers.get("content-range");
+  if (contentRange) outHeaders.set("Content-Range", contentRange);
+  const acceptRanges = upstreamRes.headers.get("accept-ranges");
+  if (acceptRanges) outHeaders.set("Accept-Ranges", acceptRanges);
+
+  const safeLen = shouldIncludeContentLength({
+    method: req.method,
+    status,
+    rawContentLength: upstreamRes.headers.get("content-length"),
+    contentRange,
+  });
+  if (safeLen) {
+    outHeaders.set("Content-Length", safeLen);
   }
 
   const reader = upstreamRes.body.getReader();
@@ -376,6 +388,7 @@ function forwardUpstreamStream(
           controller.enqueue(value);
         }
       } catch (err) {
+        upstreamAbort.abort();
         releaseSlot();
         controller.error(err);
       }
@@ -391,13 +404,14 @@ function forwardUpstreamStream(
     "abort",
     () => {
       upstreamAbort.abort();
+      void reader.cancel().catch(() => {});
       releaseSlot();
     },
     { once: true }
   );
 
   return new NextResponse(stream, {
-    status: upstreamRes.status === 206 ? 206 : 200,
+    status,
     headers: outHeaders,
   });
 }

@@ -136,7 +136,8 @@ export async function GET(req: NextRequest) {
       ...CORS_HEADERS,
       "Content-Type": "application/zip",
       "Content-Disposition": `attachment; filename="${zipFilename}"`,
-      "Cache-Control": "no-store",
+      "Cache-Control": "no-store, no-transform",
+      "X-Accel-Buffering": "no",
       "X-Content-Type-Options": "nosniff",
     },
   });

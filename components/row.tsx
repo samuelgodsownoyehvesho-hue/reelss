@@ -27,27 +27,39 @@ export function Row({
   progressByKey,
 }: RowProps) {
   const trackRef = useRef<HTMLDivElement>(null);
+  const rafRef = useRef<number | null>(null);
   const [canLeft, setCanLeft] = useState(false);
   const [canRight, setCanRight] = useState(false);
 
   const updateScrollBounds = useCallback(() => {
     const el = trackRef.current;
     if (!el) return;
-    setCanLeft(el.scrollLeft > 8);
-    setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 8);
+    const nextLeft = el.scrollLeft > 8;
+    const nextRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 8;
+    setCanLeft((prev) => (prev === nextLeft ? prev : nextLeft));
+    setCanRight((prev) => (prev === nextRight ? prev : nextRight));
   }, []);
+
+  const scheduleUpdate = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      updateScrollBounds();
+    });
+  }, [updateScrollBounds]);
 
   useEffect(() => {
     updateScrollBounds();
     const el = trackRef.current;
     if (!el) return;
-    el.addEventListener("scroll", updateScrollBounds, { passive: true });
-    window.addEventListener("resize", updateScrollBounds);
+    el.addEventListener("scroll", scheduleUpdate, { passive: true });
+    window.addEventListener("resize", scheduleUpdate, { passive: true });
     return () => {
-      el.removeEventListener("scroll", updateScrollBounds);
-      window.removeEventListener("resize", updateScrollBounds);
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      el.removeEventListener("scroll", scheduleUpdate);
+      window.removeEventListener("resize", scheduleUpdate);
     };
-  }, [items.length, updateScrollBounds]);
+  }, [items.length, updateScrollBounds, scheduleUpdate]);
 
   if (items.length === 0) return null;
 

@@ -1,3 +1,4 @@
+import { cache } from "react";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getTitleDetail } from "@/lib/tmdb";
@@ -65,11 +66,12 @@ async function fetchBraflixMeta(
   return { status: 503, media: null };
 }
 
-async function resolveTitlePageDetail(
-  type: "movie" | "tv",
-  rawId: string
-): Promise<ResolvedPageDetail | null> {
-  const trimmed = rawId.trim();
+const resolveTitlePageDetail = cache(
+  async (
+    type: "movie" | "tv",
+    rawId: string
+  ): Promise<ResolvedPageDetail | null> => {
+    const trimmed = rawId.trim();
   const isImdb = /^tt\d{5,10}$/.test(trimmed);
   const isNumeric = /^\d+$/.test(trimmed);
 
@@ -207,7 +209,7 @@ async function resolveTitlePageDetail(
     backdrop: null,
     overview: "",
   };
-}
+});
 
 export async function generateMetadata({
   params,

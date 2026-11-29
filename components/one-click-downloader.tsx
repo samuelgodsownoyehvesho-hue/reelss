@@ -6,7 +6,11 @@ import Link from "next/link";
 import { Download, Play } from "lucide-react";
 import type { MovieboxLinkItem } from "@/lib/moviebox";
 import {
+  buildDataSaver360Href,
+  computeEpisodeAbsoluteNumber,
+  estimateDataSaver360Label,
   formatSeriesEpisodeCode,
+  STRICT_DATA_SAVER_MAX_BYTES,
   type CompleteSeriesPayload,
   type SeriesSeasonInfo,
 } from "@/lib/series-utils";
@@ -42,6 +46,7 @@ export function OneClickDownloader({
 
   const [links, setLinks] = useState<MovieboxLinkItem[]>([]);
   const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
+  const [durationSeconds, setDurationSeconds] = useState<number | null>(null);
 
   // Load complete seasons & episodes for any TV series (MovieBox, TMDB, or IMDb)
   useEffect(() => {
@@ -129,6 +134,54 @@ export function OneClickDownloader({
     );
     return epObj ? `${code} · ${epObj.name}` : code;
   }, [type, selectedSeason, selectedEpisode, currentSeasonEpisodes]);
+
+  const activeAbsEp = useMemo(() => {
+    if (type !== "tv") return undefined;
+    return computeEpisodeAbsoluteNumber(seasons, selectedSeason, selectedEpisode);
+  }, [type, seasons, selectedSeason, selectedEpisode]);
+
+  const sidebarDataSaverLabel = useMemo(() => {
+    const s360 = links.find(
+      (l) =>
+        l.resolution > 0 &&
+        l.resolution <= 360 &&
+        l.size > 0 &&
+        l.size <= STRICT_DATA_SAVER_MAX_BYTES
+    );
+    return estimateDataSaver360Label(durationSeconds, s360?.size ?? null);
+  }, [links, durationSeconds]);
+
+  const sidebarDataSaverMp4 = useMemo(
+    () =>
+      buildDataSaver360Href({
+        format: "mp4",
+        type,
+        id,
+        title,
+        year,
+        se: selectedSeason,
+        ep: selectedEpisode,
+        absEp: activeAbsEp,
+        durationSeconds,
+      }),
+    [type, id, title, year, selectedSeason, selectedEpisode, activeAbsEp, durationSeconds]
+  );
+
+  const sidebarDataSaverMkv = useMemo(
+    () =>
+      buildDataSaver360Href({
+        format: "mkv",
+        type,
+        id,
+        title,
+        year,
+        se: selectedSeason,
+        ep: selectedEpisode,
+        absEp: activeAbsEp,
+        durationSeconds,
+      }),
+    [type, id, title, year, selectedSeason, selectedEpisode, activeAbsEp, durationSeconds]
+  );
 
   return (
     <div className="min-h-dvh bg-[#141414] text-white pb-24">
@@ -296,9 +349,11 @@ export function OneClickDownloader({
               year={year}
               season={selectedSeason}
               episode={selectedEpisode}
+              absEp={activeAbsEp}
               selectedLinkId={activeLink?.id ?? null}
               onSelectLink={handleSelectLink}
               onLinksChange={handleLinksChange}
+              onDurationChange={setDurationSeconds}
             />
           </div>
 
@@ -340,7 +395,7 @@ export function OneClickDownloader({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-white/60">File Size</span>
-                  <span className="font-mono text-emerald-400">
+                  <span className="font-mono text-emerald-400 tabular-nums">
                     {activeLink?.sizeLabel || "Resolving..."}
                   </span>
                 </div>
@@ -367,6 +422,35 @@ export function OneClickDownloader({
                       : "Use Prepare on stream row"}
                   </span>
                 )}
+
+                <div className="border-t border-white/10 pt-3 space-y-2">
+                  <p className="text-[11px] font-mono text-emerald-300 text-center tabular-nums">
+                    360p {sidebarDataSaverLabel}
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <a
+                      href={sidebarDataSaverMp4}
+                      download
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 rounded-lg bg-[#262626] py-2 px-3 text-xs font-bold text-white hover:bg-[#333] ring-1 ring-white/10 transition-colors"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>360p .MP4</span>
+                    </a>
+                    <a
+                      href={sidebarDataSaverMkv}
+                      download
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 rounded-lg bg-[#262626] py-2 px-3 text-xs font-bold text-white hover:bg-[#333] ring-1 ring-white/10 transition-colors"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>360p .MKV</span>
+                    </a>
+                  </div>
+                </div>
+
                 <p className="text-[11px] text-center text-white/45">
                   Smallest H.264 MP4 is selected automatically for fast one-click download.
                 </p>

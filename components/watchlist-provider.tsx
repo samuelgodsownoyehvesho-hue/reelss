@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { getOrCreateDeviceId } from "@/lib/device";
@@ -72,6 +73,11 @@ export function WatchlistProvider({
     [items]
   );
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const savedKeysRef = useRef(savedKeys);
+  savedKeysRef.current = savedKeys;
+
   const isSaved = useCallback(
     (type: "movie" | "tv", tmdbId: number) =>
       savedKeys.has(keyOf(type, tmdbId)),
@@ -83,8 +89,8 @@ export function WatchlistProvider({
       const activeDeviceId = deviceId || getOrCreateDeviceId();
       if (!activeDeviceId) return;
 
-      const currentlySaved = savedKeys.has(keyOf(item.type, item.id));
-      const previousItems = items;
+      const currentlySaved = savedKeysRef.current.has(keyOf(item.type, item.id));
+      const previousItems = itemsRef.current;
 
       // Optimistic write
       if (currentlySaved) {
@@ -131,7 +137,7 @@ export function WatchlistProvider({
         setItems(previousItems);
       }
     },
-    [deviceId, items, savedKeys]
+    [deviceId]
   );
 
   const refresh = useCallback(async () => {

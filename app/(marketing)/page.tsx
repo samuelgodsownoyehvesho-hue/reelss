@@ -22,11 +22,35 @@ export default async function HomePage({ searchParams }: HomePageProps) {
     Promise.resolve(getCachedPlayableTitleKeys()),
   ]);
 
-  const filterByPlayable = <T extends { type: "movie" | "tv"; id: number }>(
+  const compactRowItem = <
+    T extends {
+      type: "movie" | "tv";
+      id: number;
+      overview?: string;
+      genres?: Array<{ id: number; name: string }>;
+    },
+  >(
+    item: T
+  ): T => ({
+    ...item,
+    overview: "",
+    genres: [],
+  });
+
+  const filterByPlayable = <
+    T extends {
+      type: "movie" | "tv";
+      id: number;
+      overview?: string;
+      genres?: Array<{ id: number; name: string }>;
+    },
+  >(
     list: T[]
   ): T[] => {
-    if (!playableOnly) return list;
-    return list.filter((item) => playableKeys.has(`${item.type}:${item.id}`));
+    const filtered = playableOnly
+      ? list.filter((item) => playableKeys.has(`${item.type}:${item.id}`))
+      : list;
+    return filtered.map(compactRowItem);
   };
 
   const trending = filterByPlayable(catalog.trending);

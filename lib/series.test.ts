@@ -11,6 +11,12 @@ import {
   synthesizeMovieboxSeasons,
 } from "./series";
 import type { MovieboxLinkItem } from "./moviebox";
+import {
+  buildDataSaver360Href,
+  computeEpisodeAbsoluteNumber,
+  estimateDataSaver360Bytes,
+  STRICT_DATA_SAVER_MAX_BYTES,
+} from "./series-utils";
 
 test("normalizeCinemetaVideos filters specials/zeros, deduplicates, and sorts episodes across seasons", () => {
   const episodes = normalizeCinemetaVideos([
@@ -119,4 +125,33 @@ test("formatSeriesEpisodeCode, buildEpisodeMp4Filename, and sanitizeZipFilename 
     sanitizeZipFilename("../Stranger/Things? Season 1"),
     "Stranger Things Season 1.zip"
   );
+});
+
+test("computeEpisodeAbsoluteNumber, estimateDataSaver360Bytes, and buildDataSaver360Href work across seasons and cap <= 200 MB", () => {
+  const seasons = synthesizeMovieboxSeasons(3, 60); // 20 per season
+  assert.equal(computeEpisodeAbsoluteNumber(seasons, 1, 5), 5);
+  assert.equal(computeEpisodeAbsoluteNumber(seasons, 3, 4), 44);
+  const cumulativeSeasons = [
+    { seasonNumber: 1, name: "S1", episodeCount: 61, episodes: Array.from({ length: 61 }, (_, i) => ({ season: 1, episode: i + 1, name: `E${i + 1}` })) },
+    { seasonNumber: 2, name: "S2", episodeCount: 16, episodes: Array.from({ length: 16 }, (_, i) => ({ season: 2, episode: 62 + i, name: `E${62 + i}` })) },
+    { seasonNumber: 3, name: "S3", episodeCount: 14, episodes: Array.from({ length: 14 }, (_, i) => ({ season: 3, episode: 78 + i, name: `E${78 + i}` })) },
+  ];
+  assert.equal(computeEpisodeAbsoluteNumber(cumulativeSeasons, 3, 78), 78);
+  assert.equal(computeEpisodeAbsoluteNumber(cumulativeSeasons, 3, 81), 81);
+  assert.ok(estimateDataSaver360Bytes(7200, null) <= STRICT_DATA_SAVER_MAX_BYTES);
+
+  const href = buildDataSaver360Href({
+    format: "mkv",
+    type: "tv",
+    id: 37854,
+    title: "One Piece",
+    year: "1999",
+    se: 3,
+    ep: 4,
+    absEp: 65,
+    durationSeconds: 1440,
+  });
+  assert.ok(href.startsWith("/api/datasaver?"));
+  assert.ok(href.includes("format=mkv"));
+  assert.ok(href.includes("absEp=65"));
 });

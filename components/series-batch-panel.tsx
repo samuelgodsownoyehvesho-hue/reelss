@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 import {
   CheckSquare,
   Download,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { MovieboxLinkItem } from "@/lib/moviebox";
 import {
+  buildDataSaver360Href,
   formatByteSizeLabel,
   formatSeriesEpisodeCode,
   selectBatchLinkByPreference,
@@ -19,6 +20,8 @@ import {
   type SeriesEpisodeInfo,
   type SeriesSeasonInfo,
 } from "@/lib/series-utils";
+
+const EPISODE_PAGE_SIZE = 50;
 
 interface SeriesBatchPanelProps {
   id: number | string;
@@ -54,6 +57,7 @@ export function SeriesBatchPanel({
   onSelectEpisode,
 }: SeriesBatchPanelProps) {
   const [viewTab, setViewTab] = useState<number | "all">(activeSeason || 1);
+  const [visibleLimit, setVisibleLimit] = useState<number>(EPISODE_PAGE_SIZE);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const [pref, setPref] = useState<BatchQualityPreference>("smallest");
   const [epStates, setEpStates] = useState<Record<string, EpisodeDownloadState>>(
@@ -70,6 +74,16 @@ export function SeriesBatchPanel({
     return seasons[0]?.seasonNumber ?? 1;
   }, [viewTab, seasons]);
 
+  const seasonOffsetMap = useMemo(() => {
+    const map: Record<number, number> = {};
+    let prior = 0;
+    for (const s of seasons) {
+      map[s.seasonNumber] = prior;
+      prior += s.episodes.length || s.episodeCount || 0;
+    }
+    return map;
+  }, [seasons]);
+
   const allEpisodes = useMemo(() => {
     return seasons.flatMap((s) => s.episodes);
   }, [seasons]);
@@ -80,6 +94,10 @@ export function SeriesBatchPanel({
       seasons.find((s) => s.seasonNumber === effectiveViewTab)?.episodes ?? []
     );
   }, [effectiveViewTab, seasons, allEpisodes]);
+
+  const displayedEpisodes = useMemo(() => {
+    return visibleEpisodes.slice(0, visibleLimit);
+  }, [visibleEpisodes, visibleLimit]);
 
   const totalEpisodesCount = allEpisodes.length;
 
@@ -107,7 +125,7 @@ export function SeriesBatchPanel({
     return total;
   }, [selectedEpisodesList, epStates]);
 
-  const toggleEpisode = (se: number, ep: number) => {
+  const toggleEpisode = useCallback((se: number, ep: number) => {
     const key = episodeKey(se, ep);
     setSelectedKeys((prev) => {
       const next = new Set(prev);
@@ -115,7 +133,7 @@ export function SeriesBatchPanel({
       else next.add(key);
       return next;
     });
-  };
+  }, []);
 
   const toggleVisibleSeasonSelection = () => {
     setSelectedKeys((prev) => {
@@ -144,7 +162,7 @@ export function SeriesBatchPanel({
     setBatchSummary(null);
   };
 
-  const resolveSingleEpisode = async (
+  const resolveSingleEpisode = useCallback(async (
     se: number,
     ep: number,
     signal?: AbortSignal
@@ -152,6 +170,7 @@ export function SeriesBatchPanel({
     const key = episodeKey(se, ep);
     setEpStates((prev) => ({ ...prev, [key]: { status: "resolving" } }));
 
+    const absEp = (seasonOffsetMap[se] ?? 0) + ep;
     const params = new URLSearchParams({
       type: "tv",
       id: String(id),
@@ -159,12 +178,14 @@ export function SeriesBatchPanel({
       se: String(se),
       ep: String(ep),
     });
+    if (absEp > 0) params.set("absEp", String(absEp));
     if (year) params.set("year", year);
 
     try {
-      const res = await fetch(`/api/resolve?${params.toString()}`, { signal });
+      const res = await fetch(`/api/moviebox?${params.toString()}`, { signal });
       const json = (await res.json().catch(() => null)) as {
         links?: MovieboxLinkItem[];
+        durationSeconds?: number | null;
         error?: string;
       } | null;
 
@@ -173,15 +194,43 @@ export function SeriesBatchPanel({
       }
 
       const chosen = selectBatchLinkByPreference(json?.links ?? [], pref);
-      if (!chosen || !chosen.direct) {
-        throw new Error("No direct MP4 available");
+      if (chosen && chosen.direct) {
+        setEpStates((prev) => ({
+          ...prev,
+          [key]: { status: "ready", link: chosen },
+        }));
+        return chosen;
       }
 
-      setEpStates((prev) => ({
-        ...prev,
-        [key]: { status: "ready", link: chosen },
-      }));
-      return chosen;
+      // If MovieBox only returned DASH/HLS streams (no direct MP4), synthesize a 360p Data Saver MP4 fallback
+      if (json?.links && json.links.length > 0) {
+        const dsHref = buildDataSaver360Href({
+          format: "mp4",
+          type: "tv",
+          id,
+          title,
+          year,
+          se,
+          ep,
+          absEp,
+          durationSeconds: json.durationSeconds ?? null,
+        });
+        const dsLink: MovieboxLinkItem = {
+          ...json.links[0],
+          quality: "360p",
+          size: 0,
+          sizeLabel: "<= 200 MB",
+          direct: true,
+          downloadUrl: dsHref,
+        };
+        setEpStates((prev) => ({
+          ...prev,
+          [key]: { status: "ready", link: dsLink },
+        }));
+        return dsLink;
+      }
+
+      throw new Error("No direct MP4 available");
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") {
         setEpStates((prev) => ({ ...prev, [key]: { status: "idle" } }));
@@ -196,7 +245,7 @@ export function SeriesBatchPanel({
       }));
       return null;
     }
-  };
+  }, [id, pref, seasonOffsetMap, title, year]);
 
   const triggerNativeAnchorDownload = (url: string, filename: string) => {
     const anchor = document.createElement("a");
@@ -397,6 +446,7 @@ export function SeriesBatchPanel({
                 aria-selected={active}
                 onClick={() => {
                   setViewTab(s.seasonNumber);
+                  setVisibleLimit(EPISODE_PAGE_SIZE);
                   onSelectEpisode(s.seasonNumber, s.episodes[0]?.episode ?? 1);
                 }}
                 className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 tabular-nums transition-colors ${
@@ -414,7 +464,10 @@ export function SeriesBatchPanel({
               type="button"
               role="tab"
               aria-selected={effectiveViewTab === "all"}
-              onClick={() => setViewTab("all")}
+              onClick={() => {
+                setViewTab("all");
+                setVisibleLimit(EPISODE_PAGE_SIZE);
+              }}
               className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 tabular-nums transition-colors ${
                 effectiveViewTab === "all"
                   ? "bg-white text-black"
@@ -547,121 +600,259 @@ export function SeriesBatchPanel({
         </div>
       ) : (
         <div className="divide-y divide-white/10 max-h-[520px] overflow-y-auto">
-          {visibleEpisodes.map((ep) => {
+          {displayedEpisodes.map((ep) => {
             const key = episodeKey(ep.season, ep.episode);
-            const code = formatSeriesEpisodeCode(ep.season, ep.episode);
-            const checked = selectedKeys.has(key);
-            const isInspecting =
-              activeSeason === ep.season && activeEpisode === ep.episode;
-            const st = epStates[key];
-
+            const absEp = (seasonOffsetMap[ep.season] ?? 0) + ep.episode;
             return (
-              <div
+              <SeriesEpisodeRow
                 key={key}
-                className={`flex flex-wrap items-center justify-between gap-3 px-6 py-3 transition-colors ${
-                  isInspecting ? "bg-[#282828]" : "hover:bg-[#232323]"
-                }`}
-              >
-                <div className="flex items-center gap-3 min-w-0 flex-1">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleEpisode(ep.season, ep.episode)}
-                    aria-label={`Select ${code} ${ep.name}`}
-                    className="h-4 w-4 rounded border-white/30 bg-[#141414] accent-[#E50914] cursor-pointer shrink-0"
-                  />
-
-                  <button
-                    type="button"
-                    onClick={() => onSelectEpisode(ep.season, ep.episode)}
-                    className="flex items-center gap-3 min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded"
-                  >
-                    <span className="font-mono text-xs font-bold text-[#E50914] tabular-nums shrink-0 w-14">
-                      {code}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-white">
-                        {ep.name}
-                      </p>
-                      <p className="text-[11px] text-white/50 tabular-nums">
-                        {ep.airDate ? ep.airDate : `Season ${ep.season}`}
-                        {st?.link?.sizeLabel
-                          ? ` · ${st.link.quality} (${st.link.sizeLabel})`
-                          : ""}
-                      </p>
-                    </div>
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onSelectEpisode(ep.season, ep.episode)}
-                    aria-label={`Inspect ${code}`}
-                    className={`inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-xs font-semibold whitespace-nowrap transition-colors ${
-                      isInspecting
-                        ? "bg-white text-black"
-                        : "bg-[#2a2a2a] text-white/80 hover:text-white hover:bg-[#3a3a3a]"
-                    }`}
-                  >
-                    <Play className="h-3 w-3 fill-current" aria-hidden="true" />
-                    <span>{isInspecting ? "Active" : "Select"}</span>
-                  </button>
-
-                  {st?.status === "error" ? (
-                    <button
-                      type="button"
-                      onClick={() => void resolveSingleEpisode(ep.season, ep.episode)}
-                      className="text-xs font-medium text-amber-300 hover:underline whitespace-nowrap"
-                    >
-                      Retry ({st.error})
-                    </button>
-                  ) : st?.link ? (
-                    <a
-                      href={st.link.downloadUrl}
-                      download
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      aria-label={`Download ${code} ${st.link.quality} MP4 (${st.link.sizeLabel})`}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#E50914] px-3 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap transition-colors"
-                    >
-                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>
-                        {st.link.quality} ({st.link.sizeLabel})
-                      </span>
-                    </a>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={st?.status === "resolving"}
-                      onPointerDown={() =>
-                        void resolveSingleEpisode(ep.season, ep.episode)
-                      }
-                      onClick={() =>
-                        void resolveSingleEpisode(ep.season, ep.episode)
-                      }
-                      aria-label={`Download ${code} MP4`}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-white/10 px-3 text-xs font-semibold text-white hover:bg-[#E50914] disabled:opacity-60 whitespace-nowrap transition-colors"
-                    >
-                      {st?.status === "resolving" ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          <span>Resolving...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>1-Click MP4</span>
-                        </>
-                      )}
-                    </button>
-                  )}
-                </div>
-              </div>
+                ep={ep}
+                id={id}
+                title={title}
+                year={year}
+                absEp={absEp}
+                checked={selectedKeys.has(key)}
+                isInspecting={
+                  activeSeason === ep.season && activeEpisode === ep.episode
+                }
+                state={epStates[key]}
+                onToggle={toggleEpisode}
+                onSelectEpisode={onSelectEpisode}
+                onResolveEpisode={resolveSingleEpisode}
+              />
             );
           })}
+
+          {visibleEpisodes.length > displayedEpisodes.length && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 bg-[#181818]">
+              <span className="text-xs text-white/60 tabular-nums">
+                Showing {displayedEpisodes.length} of {visibleEpisodes.length}{" "}
+                episodes
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setVisibleLimit((prev) => prev + EPISODE_PAGE_SIZE)
+                  }
+                  className="rounded-lg bg-[#2a2a2a] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#3a3a3a] transition-colors"
+                >
+                  Show{" "}
+                  {Math.min(
+                    EPISODE_PAGE_SIZE,
+                    visibleEpisodes.length - displayedEpisodes.length
+                  )}{" "}
+                  More
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit(visibleEpisodes.length)}
+                  className="rounded-lg bg-white/10 px-3 py-1.5 text-xs font-medium text-white/80 hover:text-white hover:bg-white/20 transition-colors"
+                >
+                  Show All ({visibleEpisodes.length})
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>
   );
 }
+
+interface SeriesEpisodeRowProps {
+  ep: SeriesEpisodeInfo;
+  id: number | string;
+  title: string;
+  year?: string;
+  absEp: number;
+  checked: boolean;
+  isInspecting: boolean;
+  state?: EpisodeDownloadState;
+  onToggle: (se: number, ep: number) => void;
+  onSelectEpisode: (se: number, ep: number) => void;
+  onResolveEpisode: (se: number, ep: number) => Promise<MovieboxLinkItem | null>;
+}
+
+const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
+  ep,
+  id,
+  title,
+  year,
+  absEp,
+  checked,
+  isInspecting,
+  state,
+  onToggle,
+  onSelectEpisode,
+  onResolveEpisode,
+}: SeriesEpisodeRowProps) {
+  const code = formatSeriesEpisodeCode(ep.season, ep.episode);
+
+  const dataSaverEpMp4 = useMemo(
+    () =>
+      buildDataSaver360Href({
+        format: "mp4",
+        type: "tv",
+        id,
+        title,
+        year,
+        se: ep.season,
+        ep: ep.episode,
+        absEp,
+        durationSeconds: ep.runtime ? ep.runtime * 60 : null,
+      }),
+    [id, title, year, ep.season, ep.episode, absEp, ep.runtime]
+  );
+
+  const dataSaverEpMkv = useMemo(
+    () =>
+      buildDataSaver360Href({
+        format: "mkv",
+        type: "tv",
+        id,
+        title,
+        year,
+        se: ep.season,
+        ep: ep.episode,
+        absEp,
+        durationSeconds: ep.runtime ? ep.runtime * 60 : null,
+      }),
+    [id, title, year, ep.season, ep.episode, absEp, ep.runtime]
+  );
+
+  return (
+    <div
+      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 sm:px-6 py-3.5 transition-colors ${
+        isInspecting ? "bg-[#282828]" : "hover:bg-[#232323]"
+      }`}
+    >
+      <div className="flex items-center gap-3 min-w-0 flex-1">
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={() => onToggle(ep.season, ep.episode)}
+          aria-label={`Select ${code} ${ep.name}`}
+          className="h-4 w-4 rounded border-white/30 bg-[#141414] accent-[#E50914] cursor-pointer shrink-0"
+        />
+
+        <button
+          type="button"
+          onClick={() => onSelectEpisode(ep.season, ep.episode)}
+          className="flex items-center gap-2.5 min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded"
+        >
+          <span className="font-mono text-xs font-bold text-[#E50914] tabular-nums shrink-0 w-14">
+            {code}
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-medium text-white">
+              {ep.name}
+            </p>
+            <p className="text-[11px] text-white/50 tabular-nums truncate">
+              {ep.airDate ? ep.airDate : `Season ${ep.season}`}
+              {state?.link?.sizeLabel
+                ? ` · ${state.link.quality} (${state.link.sizeLabel})`
+                : ""}
+            </p>
+          </div>
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 shrink-0 pl-7 sm:pl-0">
+        <button
+          type="button"
+          onClick={() => onSelectEpisode(ep.season, ep.episode)}
+          aria-label={`Inspect ${code}`}
+          className={`inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            isInspecting
+              ? "bg-white text-black"
+              : "bg-[#2a2a2a] text-white/80 hover:text-white hover:bg-[#3a3a3a]"
+          }`}
+        >
+          <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+          <span>{isInspecting ? "Active" : "Select"}</span>
+        </button>
+
+        {state?.status === "error" ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void onResolveEpisode(ep.season, ep.episode)}
+              className="inline-flex h-8 items-center rounded-md bg-amber-500/15 px-2.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 whitespace-nowrap shrink-0"
+            >
+              Retry ({state.error})
+            </button>
+            <a
+              href={dataSaverEpMp4}
+              download
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-8 items-center gap-1 rounded-md bg-emerald-600/20 px-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-600/35 whitespace-nowrap shrink-0"
+            >
+              <span>360p MP4</span>
+            </a>
+          </div>
+        ) : state?.link ? (
+          <>
+            <a
+              href={state.link.downloadUrl}
+              download
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`Download ${code} ${state.link.quality} MP4 (${state.link.sizeLabel})`}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#E50914] px-3 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {state.link.quality} ({state.link.sizeLabel})
+              </span>
+            </a>
+            <a
+              href={dataSaverEpMkv}
+              download
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`Download ${code} 360p Data Saver MKV (<= 200 MB)`}
+              className="inline-flex h-8 items-center rounded-md bg-white/10 px-2.5 text-xs font-semibold text-white/85 hover:bg-white/20 whitespace-nowrap shrink-0"
+            >
+              360p MKV
+            </a>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={state?.status === "resolving"}
+              onClick={() => void onResolveEpisode(ep.season, ep.episode)}
+              aria-label={`Download ${code} MP4`}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-white/10 px-3 text-xs font-semibold text-white hover:bg-[#E50914] disabled:opacity-60 whitespace-nowrap shrink-0 transition-colors"
+            >
+              {state?.status === "resolving" ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <span>Resolving...</span>
+                </>
+              ) : (
+                <>
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>1-Click MP4</span>
+                </>
+              )}
+            </button>
+            <a
+              href={dataSaverEpMp4}
+              download
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`Download ${code} 360p Data Saver MP4 (<= 200 MB)`}
+              title="Data Saver 360p MP4 (<= 200 MB max)"
+              className="inline-flex h-8 items-center rounded-md bg-[#262626] px-2.5 text-xs font-semibold text-emerald-300 hover:bg-[#333] whitespace-nowrap shrink-0"
+            >
+              360p
+            </a>
+          </>
+        )}
+      </div>
+    </div>
+  );
+});

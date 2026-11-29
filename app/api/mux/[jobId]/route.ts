@@ -2,6 +2,10 @@ import fs from "node:fs";
 import { Readable } from "node:stream";
 import { NextRequest, NextResponse } from "next/server";
 import { getMuxJob } from "@/lib/moviebox-mux";
+import {
+  applyChunkedStreamingHeaders,
+  shouldIncludeContentLength,
+} from "@/lib/stream-headers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -10,6 +14,134 @@ export const maxDuration = 60;
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
 };
+
+function handleDownloadResponse(req: NextRequest, job: NonNullable<ReturnType<typeof getMuxJob>>) {
+  if (job.state !== "done" || !job.filePath || !fs.existsSync(job.filePath)) {
+    return NextResponse.json(
+      { error: "Prepared MP4 is not ready yet", code: 409 },
+      { status: 409, headers: CORS_HEADERS }
+    );
+  }
+
+  const stat = fs.statSync(job.filePath);
+  const outHeaders = new Headers(CORS_HEADERS);
+  applyChunkedStreamingHeaders(outHeaders, {
+    contentType: "video/mp4",
+    attachmentFilename: job.filename,
+    acceptRanges: true,
+  });
+
+  const rangeHeader = req.headers.get("range");
+  if (req.method === "HEAD") {
+    const safeLen = shouldIncludeContentLength({
+      method: "HEAD",
+      status: 200,
+      rawContentLength: stat.size,
+    });
+    if (safeLen) outHeaders.set("Content-Length", safeLen);
+    return new NextResponse(null, { status: 200, headers: outHeaders });
+  }
+
+  let start = 0;
+  let end = stat.size - 1;
+  let status = 200;
+
+  if (rangeHeader) {
+    const m = rangeHeader.match(/bytes=(\d+)-(\d*)/i);
+    if (m) {
+      start = Math.min(stat.size - 1, Number.parseInt(m[1], 10));
+      end = m[2] ? Math.min(stat.size - 1, Number.parseInt(m[2], 10)) : stat.size - 1;
+      if (end >= start) {
+        status = 206;
+        outHeaders.set("Content-Range", `bytes ${start}-${end}/${stat.size}`);
+      }
+    }
+  }
+
+  const safeLen = shouldIncludeContentLength({
+    method: "GET",
+    status,
+    rawContentLength: end - start + 1,
+    contentRange: outHeaders.get("content-range"),
+  });
+  if (safeLen) {
+    outHeaders.set("Content-Length", safeLen);
+  }
+
+  if (status === 206 && safeLen) {
+    const chunkLen = end - start + 1;
+    const buf = Buffer.allocUnsafe(chunkLen);
+    const fd = fs.openSync(job.filePath, "r");
+    try {
+      fs.readSync(fd, buf, 0, chunkLen, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+    outHeaders.set("Content-Length", String(chunkLen));
+    return new NextResponse(new Uint8Array(buf), {
+      status: 206,
+      headers: outHeaders,
+    });
+  }
+
+  const nodeStream = fs.createReadStream(job.filePath, { start, end });
+  const destroyStream = () => {
+    if (!nodeStream.destroyed) nodeStream.destroy();
+  };
+  req.signal.addEventListener("abort", destroyStream, { once: true });
+  nodeStream.once("close", () => req.signal.removeEventListener("abort", destroyStream));
+
+  const rawWebStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+  const reader = rawWebStream.getReader();
+  const webStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        if (value) controller.enqueue(value);
+      } catch (err) {
+        destroyStream();
+        controller.error(err);
+      }
+    },
+    cancel() {
+      destroyStream();
+      void reader.cancel().catch(() => {});
+    },
+  });
+
+  return new NextResponse(webStream, {
+    status,
+    headers: outHeaders,
+  });
+}
+
+export async function HEAD(
+  req: NextRequest,
+  context: { params: Promise<{ jobId: string }> }
+) {
+  const { jobId } = await context.params;
+  if (!/^[a-f0-9]{16,48}$/i.test(jobId)) {
+    return NextResponse.json(
+      { error: "Invalid jobId", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+  const job = getMuxJob(jobId);
+  if (!job) {
+    return NextResponse.json(
+      { error: "Mux job not found or expired", code: 404 },
+      { status: 404, headers: CORS_HEADERS }
+    );
+  }
+  if (req.nextUrl.searchParams.get("download") === "1") {
+    return handleDownloadResponse(req, job);
+  }
+  return new NextResponse(null, { status: 200, headers: CORS_HEADERS });
+}
 
 export async function GET(
   req: NextRequest,
@@ -32,28 +164,7 @@ export async function GET(
   }
 
   if (req.nextUrl.searchParams.get("download") === "1") {
-    if (job.state !== "done" || !job.filePath || !fs.existsSync(job.filePath)) {
-      return NextResponse.json(
-        { error: "Prepared MP4 is not ready yet", code: 409 },
-        { status: 409, headers: CORS_HEADERS }
-      );
-    }
-
-    const stat = await fs.promises.stat(job.filePath);
-    const nodeStream = fs.createReadStream(job.filePath);
-    const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
-
-    return new NextResponse(webStream, {
-      status: 200,
-      headers: {
-        ...CORS_HEADERS,
-        "Content-Type": "video/mp4",
-        "Content-Length": String(stat.size),
-        "Content-Disposition": `attachment; filename="${job.filename}"`,
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "no-store",
-      },
-    });
+    return handleDownloadResponse(req, job);
   }
 
   return NextResponse.json(

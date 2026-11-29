@@ -29,6 +29,7 @@ const movieboxQuerySchema = z.object({
   year: z.string().trim().max(10).optional(),
   se: z.coerce.number().int().min(0).max(200).optional(),
   ep: z.coerce.number().int().min(0).max(2000).optional(),
+  absEp: z.coerce.number().int().min(1).max(5000).optional(),
   allow4k: z.enum(["0", "1", "true", "false"]).optional(),
 });
 
@@ -55,6 +56,7 @@ export async function GET(req: NextRequest) {
     year: sp.get("year") ?? undefined,
     se: sp.get("se") ?? sp.get("season") ?? undefined,
     ep: sp.get("ep") ?? sp.get("episode") ?? undefined,
+    absEp: sp.get("absEp") ?? undefined,
     allow4k: sp.get("allow4k") ?? undefined,
   });
 
@@ -65,7 +67,7 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const { id, se, ep } = parsed.data;
+  const { id, se, ep, absEp } = parsed.data;
   const type = parsed.data.type;
   const isDirectSubjectId = /^\d{13,}$/.test(id);
   const isImdb = /^tt\d{5,10}$/.test(id);
@@ -127,6 +129,7 @@ export async function GET(req: NextRequest) {
       year,
       se,
       ep,
+      absEp,
       allow4k,
     });
 

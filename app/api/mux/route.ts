@@ -25,8 +25,8 @@ const muxBodySchema = z.object({
 export async function POST(req: NextRequest) {
   if (!isFfmpegAvailable()) {
     return NextResponse.json(
-      { error: "Muxing unavailable on this runtime", code: 501 },
-      { status: 501, headers: CORS_HEADERS }
+      { error: "Muxing requires FFmpeg, which is unavailable on this runtime", code: 503 },
+      { status: 503, headers: CORS_HEADERS }
     );
   }
 

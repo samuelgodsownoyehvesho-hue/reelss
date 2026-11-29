@@ -40,7 +40,7 @@ const nextConfig = {
       },
     ],
   },
-  serverExternalPackages: ["better-sqlite3"],
+  serverExternalPackages: ["better-sqlite3", "ffmpeg-static"],
 };
 
 export default nextConfig;

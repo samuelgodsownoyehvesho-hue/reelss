@@ -3,8 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { assertSafeMovieboxRelayUrl } from "./moviebox-relay";
+import { assertSafeMovieboxRelayUrl, buildMovieboxFfmpegHeaders } from "./moviebox-relay";
 import { sanitizeMp4Filename } from "./moviebox";
+import { getFfmpegPathOrNull, verifyFfmpegStartup } from "./ffmpeg";
 
 export interface MuxJobRecord {
   jobId: string;
@@ -33,13 +34,7 @@ function pruneExpiredJobs() {
 }
 
 export function isFfmpegAvailable(): boolean {
-  return fs.existsSync("/usr/bin/ffmpeg") || fs.existsSync("/usr/local/bin/ffmpeg");
-}
-
-function getFfmpegPath(): string {
-  if (fs.existsSync("/usr/bin/ffmpeg")) return "/usr/bin/ffmpeg";
-  if (fs.existsSync("/usr/local/bin/ffmpeg")) return "/usr/local/bin/ffmpeg";
-  return "ffmpeg";
+  return verifyFfmpegStartup().available;
 }
 
 export function getMuxJob(jobId: string): MuxJobRecord | null {
@@ -56,11 +51,12 @@ export async function startMuxJob(options: {
 }): Promise<{ ok: true; jobId: string } | { ok: false; status: number; error: string }> {
   pruneExpiredJobs();
 
-  if (!isFfmpegAvailable()) {
+  const ffmpegBin = getFfmpegPathOrNull();
+  if (!ffmpegBin) {
     return {
       ok: false,
-      status: 501,
-      error: "DASH/4K muxing requires ffmpeg (unavailable on this serverless runtime)",
+      status: 503,
+      error: "DASH/4K muxing requires FFmpeg, which is unavailable on this runtime",
     };
   }
 
@@ -84,18 +80,10 @@ export async function startMuxJob(options: {
   };
   muxJobs.set(jobId, record);
 
-  const headerLines = [
-    "User-Agent: ExoPlayerLib/2.19.1",
-    "Referer: https://www.movieboxpro.app/",
-  ];
-  if (options.signCookie) {
-    headerLines.push(`Cookie: ${options.signCookie.replace(/[\r\n]/g, "")}`);
-  }
-
   const args = [
     "-y",
     "-headers",
-    `${headerLines.join("\r\n")}\r\n`,
+    buildMovieboxFfmpegHeaders(options.signCookie),
     "-i",
     check.url.toString(),
     "-c",
@@ -105,7 +93,7 @@ export async function startMuxJob(options: {
     outPath,
   ];
 
-  const child = spawn(getFfmpegPath(), args, { stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(ffmpegBin, args, { stdio: ["ignore", "ignore", "pipe"] });
   let stderrTail = "";
 
   child.stderr?.on("data", (chunk: Buffer) => {

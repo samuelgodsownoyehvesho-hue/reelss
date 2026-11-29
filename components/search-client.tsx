@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -50,10 +50,14 @@ export function SearchClient({
   const [cardStates, setCardStates] = useState<Record<string, CardResolveState>>(
     {}
   );
+  const cardStatesRef = useRef(cardStates);
+  cardStatesRef.current = cardStates;
+  const inflightKeysRef = useRef<Set<string>>(new Set());
 
-  // Debounced MovieBox search (350ms)
+  // Debounced MovieBox search (350ms) with AbortController
   useEffect(() => {
     const trimmed = input.trim();
+    const controller = new AbortController();
     const timer = setTimeout(() => {
       if (trimmed.length < 2) {
         setResults([]);
@@ -64,20 +68,28 @@ export function SearchClient({
       setLoading(true);
       const params = new URLSearchParams({ q: trimmed });
 
-      fetch(`/api/search?${params.toString()}`)
+      fetch(`/api/search?${params.toString()}`, { signal: controller.signal })
         .then((res) => (res.ok ? res.json() : null))
         .then((data: { results?: SearchCardItem[] } | null) => {
-          setResults(data?.results ?? []);
+          if (!controller.signal.aborted) {
+            setResults(data?.results ?? []);
+          }
         })
-        .catch(() => {
+        .catch((err: unknown) => {
+          if (err instanceof Error && err.name === "AbortError") return;
           setResults([]);
         })
         .finally(() => {
-          setLoading(false);
+          if (!controller.signal.aborted) {
+            setLoading(false);
+          }
         });
     }, 350);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [input]);
 
   const handleRawIdSubmit = (e: React.FormEvent) => {
@@ -89,12 +101,19 @@ export function SearchClient({
     }
   };
 
-  // Resolve smallest direct H.264 MP4 on pointerdown (2s budget, per interaction only)
+  // Resolve smallest direct H.264 MP4 on pointerdown (4s budget, per interaction only)
   const resolveCardSmallestMp4 = async (item: SearchCardItem) => {
     const key = `${item.type}-${item.id}`;
-    const current = cardStates[key];
-    if (current?.status === "ready" || current?.status === "resolving") return;
+    const current = cardStatesRef.current[key];
+    if (
+      inflightKeysRef.current.has(key) ||
+      current?.status === "ready" ||
+      current?.status === "resolving"
+    ) {
+      return;
+    }
 
+    inflightKeysRef.current.add(key);
     setCardStates((prev) => ({ ...prev, [key]: { status: "resolving" } }));
 
     const params = new URLSearchParams({
@@ -105,10 +124,10 @@ export function SearchClient({
     if (item.year) params.set("year", item.year);
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2000);
+    const timer = setTimeout(() => controller.abort(), 4000);
 
     try {
-      const res = await fetch(`/api/resolve?${params.toString()}`, {
+      const res = await fetch(`/api/moviebox?${params.toString()}`, {
         signal: controller.signal,
       });
       const json = (await res.json().catch(() => null)) as {
@@ -144,6 +163,7 @@ export function SearchClient({
       }));
     } finally {
       clearTimeout(timer);
+      inflightKeysRef.current.delete(key);
     }
   };
 

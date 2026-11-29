@@ -17,6 +17,46 @@ import { fetchAndSaveHydratedTitle } from "./hydrate";
 
 const TMDB_BASE = "https://api.themoviedb.org/3";
 
+export interface HomeCatalogData {
+  billboard: NormalizedTitle[];
+  trending: NormalizedTitle[];
+  newReleases: NormalizedTitle[];
+  topTen: NormalizedTitle[];
+  genreRows: Array<{ slug: string; name: string; items: NormalizedTitle[] }>;
+}
+
+const HOME_CACHE_TTL_MS = 10 * 60 * 1000;
+const TITLE_DETAIL_CACHE_TTL_MS = 15 * 60 * 1000;
+const SEASON_EPS_CACHE_TTL_MS = 30 * 60 * 1000;
+const GENRE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+let homeCatalogCache: { expiresAt: number; data: HomeCatalogData } | null = null;
+let homeCatalogInflight: Promise<HomeCatalogData> | null = null;
+
+const titleDetailCache = new Map<
+  string,
+  { expiresAt: number; data: NormalizedTitleDetail | null }
+>();
+const titleDetailInflight = new Map<
+  string,
+  Promise<NormalizedTitleDetail | null>
+>();
+
+const seasonEpisodesCache = new Map<
+  string,
+  { expiresAt: number; data: NormalizedEpisode[] }
+>();
+const seasonEpisodesInflight = new Map<
+  string,
+  Promise<NormalizedEpisode[]>
+>();
+
+const genreTitlesCache = new Map<
+  string,
+  { expiresAt: number; data: NormalizedTitle[] }
+>();
+const genreTitlesInflight = new Map<string, Promise<NormalizedTitle[]>>();
+
 export interface NormalizedTitleDetail extends NormalizedTitle {
   cast: NormalizedCastMember[];
   similar: NormalizedTitle[];
@@ -673,108 +713,136 @@ function getLocalCatalogRows(options: {
   });
 }
 
-export async function getHomeCatalog(): Promise<{
-  billboard: NormalizedTitle[];
-  trending: NormalizedTitle[];
-  newReleases: NormalizedTitle[];
-  topTen: NormalizedTitle[];
-  genreRows: Array<{ slug: string; name: string; items: NormalizedTitle[] }>;
-}> {
-  if (!hasLiveTmdbKey()) {
-    const useSeed = true;
-    const trendingSeed = SEED_CATALOG.filter((i) =>
-      i.bucket.includes("trending")
-    ).map(stripSeedToNormalized);
-    const localTop = getLocalCatalogRows({ limit: 24 });
-    const trending =
-      trendingSeed.length > 0 && useSeed
-        ? trendingSeed
-        : localTop.slice(0, 20);
-    const newReleases = SEED_CATALOG.filter((i) =>
-      i.bucket.includes("now_playing")
-    ).map(stripSeedToNormalized);
-    const topTen = SEED_CATALOG.filter((i) => i.bucket.includes("top_ten"))
-      .slice(0, 10)
-      .map(stripSeedToNormalized);
+export async function getHomeCatalog(): Promise<HomeCatalogData> {
+  const now = Date.now();
+  if (homeCatalogCache && homeCatalogCache.expiresAt > now) {
+    return homeCatalogCache.data;
+  }
+  if (homeCatalogInflight) {
+    return homeCatalogInflight;
+  }
 
-    const billboard = [SEED_CATALOG[0], SEED_CATALOG[2], SEED_CATALOG[3]].map(
-      stripSeedToNormalized
+  const run = async (): Promise<HomeCatalogData> => {
+    if (!hasLiveTmdbKey()) {
+      const useSeed = true;
+      const trendingSeed = SEED_CATALOG.filter((i) =>
+        i.bucket.includes("trending")
+      ).map(stripSeedToNormalized);
+      const localTop = getLocalCatalogRows({ limit: 20 });
+      const trending =
+        trendingSeed.length > 0 && useSeed
+          ? trendingSeed
+          : localTop.slice(0, 16);
+      const newReleases = SEED_CATALOG.filter((i) =>
+        i.bucket.includes("now_playing")
+      ).map(stripSeedToNormalized);
+      const topTen = SEED_CATALOG.filter((i) => i.bucket.includes("top_ten"))
+        .slice(0, 10)
+        .map(stripSeedToNormalized);
+
+      const billboard = [SEED_CATALOG[0], SEED_CATALOG[2], SEED_CATALOG[3]].map(
+        stripSeedToNormalized
+      );
+
+      const genreRows = HOME_GENRES.map((genre) => {
+        const seedMatches = SEED_CATALOG.filter((item) =>
+          item.bucket.includes(genre.slug as (typeof item.bucket)[number])
+        ).map(stripSeedToNormalized);
+        return {
+          slug: genre.slug,
+          name: genre.name,
+          items:
+            seedMatches.length > 0
+              ? seedMatches
+              : getLocalCatalogRows({ category: genre.slug, limit: 15 }),
+        };
+      });
+
+      const data: HomeCatalogData = {
+        billboard,
+        trending,
+        newReleases,
+        topTen,
+        genreRows,
+      };
+      homeCatalogCache = { expiresAt: Date.now() + HOME_CACHE_TTL_MS, data };
+      return data;
+    }
+
+    const [trendMoviesRaw, trendTvRaw, nowPlayingRaw, ...genreRaws] =
+      await Promise.all([
+        fetchRawTmdb("trending/movie/day", {}, 3600) as Promise<{
+          results: RawTmdbItem[];
+        }>,
+        fetchRawTmdb("trending/tv/day", {}, 3600) as Promise<{
+          results: RawTmdbItem[];
+        }>,
+        fetchRawTmdb("movie/now_playing", {}, 3600) as Promise<{
+          results: RawTmdbItem[];
+        }>,
+        ...HOME_GENRES.map(
+          (genre) =>
+            fetchRawTmdb(
+              "discover/movie",
+              {
+                with_genres: String(genre.movieGenreId),
+                sort_by: "popularity.desc",
+              },
+              3600
+            ) as Promise<{ results: RawTmdbItem[] }>
+        ),
+      ]);
+
+    const trendMovies = (trendMoviesRaw.results ?? []).map((item) =>
+      normalizeTmdbItem(item, "movie")
+    );
+    const trendTv = (trendTvRaw.results ?? []).map((item) =>
+      normalizeTmdbItem(item, "tv")
+    );
+    const trending = interleaveArrays(trendMovies, trendTv).slice(0, 16);
+    const newReleases = (nowPlayingRaw.results ?? [])
+      .map((item) => normalizeTmdbItem(item, "movie"))
+      .slice(0, 15);
+    const topTen = trending.slice(0, 10);
+
+    const billboardBase = trending.slice(0, 3);
+    const billboard = await Promise.all(
+      billboardBase.map(async (item) => {
+        const detail = await getTitleDetail(item.type, item.id).catch(() => null);
+        return detail ?? item;
+      })
     );
 
-    const genreRows = HOME_GENRES.map((genre) => {
-      const seedMatches = SEED_CATALOG.filter((item) =>
-        item.bucket.includes(genre.slug as (typeof item.bucket)[number])
-      ).map(stripSeedToNormalized);
-      return {
-        slug: genre.slug,
-        name: genre.name,
-        items:
-          seedMatches.length > 0
-            ? seedMatches
-            : getLocalCatalogRows({ category: genre.slug, limit: 18 }),
-      };
+    const genreRows = HOME_GENRES.map((genre, idx) => ({
+      slug: genre.slug,
+      name: genre.name,
+      items: (genreRaws[idx]?.results ?? [])
+        .map((item) => normalizeTmdbItem(item, "movie"))
+        .slice(0, 15),
+    }));
+
+    // Defer SQLite cache writes so the initial page render returns immediately
+    queueMicrotask(() => {
+      for (const item of [...trending, ...newReleases]) {
+        upsertCachedTitle(item, { markHydrated: true });
+      }
     });
 
-    return { billboard, trending, newReleases, topTen, genreRows };
-  }
+    const data: HomeCatalogData = {
+      billboard,
+      trending,
+      newReleases,
+      topTen,
+      genreRows,
+    };
+    homeCatalogCache = { expiresAt: Date.now() + HOME_CACHE_TTL_MS, data };
+    return data;
+  };
 
-  const [trendMoviesRaw, trendTvRaw, nowPlayingRaw, ...genreRaws] =
-    await Promise.all([
-      fetchRawTmdb("trending/movie/day", {}, 3600) as Promise<{
-        results: RawTmdbItem[];
-      }>,
-      fetchRawTmdb("trending/tv/day", {}, 3600) as Promise<{
-        results: RawTmdbItem[];
-      }>,
-      fetchRawTmdb("movie/now_playing", {}, 3600) as Promise<{
-        results: RawTmdbItem[];
-      }>,
-      ...HOME_GENRES.map(
-        (genre) =>
-          fetchRawTmdb(
-            "discover/movie",
-            {
-              with_genres: String(genre.movieGenreId),
-              sort_by: "popularity.desc",
-            },
-            3600
-          ) as Promise<{ results: RawTmdbItem[] }>
-      ),
-    ]);
-
-  const trendMovies = (trendMoviesRaw.results ?? []).map((item) =>
-    normalizeTmdbItem(item, "movie")
-  );
-  const trendTv = (trendTvRaw.results ?? []).map((item) =>
-    normalizeTmdbItem(item, "tv")
-  );
-  const trending = interleaveArrays(trendMovies, trendTv).slice(0, 20);
-  const newReleases = (nowPlayingRaw.results ?? [])
-    .map((item) => normalizeTmdbItem(item, "movie"))
-    .slice(0, 18);
-  const topTen = trending.slice(0, 10);
-
-  const billboardBase = trending.slice(0, 3);
-  const billboard = await Promise.all(
-    billboardBase.map(async (item) => {
-      const detail = await getTitleDetail(item.type, item.id).catch(() => null);
-      return detail ?? item;
-    })
-  );
-
-  for (const item of [...trending, ...newReleases]) {
-    upsertCachedTitle(item, { markHydrated: true });
-  }
-
-  const genreRows = HOME_GENRES.map((genre, idx) => ({
-    slug: genre.slug,
-    name: genre.name,
-    items: (genreRaws[idx]?.results ?? [])
-      .map((item) => normalizeTmdbItem(item, "movie"))
-      .slice(0, 18),
-  }));
-
-  return { billboard, trending, newReleases, topTen, genreRows };
+  homeCatalogInflight = run().finally(() => {
+    homeCatalogInflight = null;
+  });
+  return homeCatalogInflight;
 }
 
 function interleaveArrays<T>(a: T[], b: T[]): T[] {
@@ -791,169 +859,235 @@ export async function getTitleDetail(
   type: "movie" | "tv",
   tmdbId: number
 ): Promise<NormalizedTitleDetail | null> {
-  const cachedRow = getCachedTitle(tmdbId, type);
-
-  // On-demand hydration for catalog entries past 50k (or unhydrated rows)
-  if (cachedRow && !cachedRow.hydratedAt && hasLiveTmdbKey()) {
-    await fetchAndSaveHydratedTitle(type, tmdbId).catch(() => false);
+  const cacheKey = `${type}:${tmdbId}`;
+  const now = Date.now();
+  const cachedMem = titleDetailCache.get(cacheKey);
+  if (cachedMem && cachedMem.expiresAt > now) {
+    return cachedMem.data;
   }
 
-  if (!hasLiveTmdbKey()) {
-    const seed = SEED_CATALOG.find(
-      (item) => item.id === tmdbId && item.type === type
-    );
-    if (seed) {
-      const base = stripSeedToNormalized(seed);
-      const similar = seed.similarIds
-        .map((id) => SEED_CATALOG.find((x) => x.id === id))
-        .filter((x): x is NonNullable<typeof x> => Boolean(x))
-        .map(stripSeedToNormalized);
-      const firstSeason = seed.seasons?.[0]?.seasonNumber ?? 1;
-      return {
-        ...base,
-        cast: seed.cast,
-        similar,
-        videos: [],
-        seasons: seed.seasons ?? [],
-        initialEpisodes: seed.episodesBySeason?.[firstSeason] ?? [],
-      };
+  const inflight = titleDetailInflight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<NormalizedTitleDetail | null> => {
+    const cachedRow = getCachedTitle(tmdbId, type);
+
+    // On-demand hydration for catalog entries past 50k (or unhydrated rows)
+    if (cachedRow && !cachedRow.hydratedAt && hasLiveTmdbKey()) {
+      await fetchAndSaveHydratedTitle(type, tmdbId).catch(() => false);
     }
 
-    // Never 404 a title present in the local ingested catalog (even unhydrated)
-    if (cachedRow) {
-      const sameCategorySimilar = getLocalCatalogRows({
-        category: cachedRow.category || type,
-        limit: 8,
-      }).filter((x) => !(x.id === cachedRow.id && x.type === cachedRow.type));
-      return {
-        ...cachedRow,
-        overview:
-          cachedRow.overview ||
-          "Indexed in the Reel catalog. Stream via available embeds or search verified download sources below.",
-        cast: [],
-        similar: sameCategorySimilar,
-        videos: [],
-        seasons: [],
-        initialEpisodes: [],
-      };
-    }
-
-    return null;
-  }
-
-  try {
-    const raw = (await fetchRawTmdb(
-      `${type}/${tmdbId}`,
-      {
-        append_to_response: "credits,similar,videos,external_ids",
-      },
-      86400
-    )) as RawTmdbItem;
-
-    const base = normalizeTmdbItem(raw, type);
-    if (!base.imdbId) {
-      base.imdbId = await lookupOmdbImdbId(base.title, base.year, type);
-    }
-    upsertCachedTitle(base, { markHydrated: true });
-
-    const cast: NormalizedCastMember[] = (raw.credits?.cast ?? [])
-      .slice(0, 12)
-      .map((member) => ({
-        id: member.id,
-        name: member.name,
-        character: member.character ?? "",
-        profilePath: member.profile_path ?? null,
-      }));
-
-    const similar: NormalizedTitle[] = (raw.similar?.results ?? [])
-      .slice(0, 16)
-      .map((item) => normalizeTmdbItem(item, type));
-
-    const videos: NormalizedVideo[] = (raw.videos?.results ?? []).filter(
-      (v) => v.site === "YouTube"
-    );
-
-    const seasons: NormalizedSeason[] = (raw.seasons ?? [])
-      .filter((s) => s.season_number >= 1)
-      .map((s) => ({
-        seasonNumber: s.season_number,
-        name: s.name || `Season ${s.season_number}`,
-        episodeCount: s.episode_count ?? 0,
-      }));
-
-    let initialEpisodes: NormalizedEpisode[] = [];
-    if (type === "tv" && seasons.length > 0) {
-      initialEpisodes = await getTvSeasonEpisodes(
-        tmdbId,
-        seasons[0].seasonNumber
+    if (!hasLiveTmdbKey()) {
+      const seed = SEED_CATALOG.find(
+        (item) => item.id === tmdbId && item.type === type
       );
+      if (seed) {
+        const base = stripSeedToNormalized(seed);
+        const similar = seed.similarIds
+          .map((id) => SEED_CATALOG.find((x) => x.id === id))
+          .filter((x): x is NonNullable<typeof x> => Boolean(x))
+          .map(stripSeedToNormalized);
+        const firstSeason = seed.seasons?.[0]?.seasonNumber ?? 1;
+        const result: NormalizedTitleDetail = {
+          ...base,
+          cast: seed.cast,
+          similar,
+          videos: [],
+          seasons: seed.seasons ?? [],
+          initialEpisodes: seed.episodesBySeason?.[firstSeason] ?? [],
+        };
+        titleDetailCache.set(cacheKey, {
+          expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
+          data: result,
+        });
+        return result;
+      }
+
+      // Never 404 a title present in the local ingested catalog (even unhydrated)
+      if (cachedRow) {
+        const sameCategorySimilar = getLocalCatalogRows({
+          category: cachedRow.category || type,
+          limit: 8,
+        }).filter((x) => !(x.id === cachedRow.id && x.type === cachedRow.type));
+        const result: NormalizedTitleDetail = {
+          ...cachedRow,
+          overview:
+            cachedRow.overview ||
+            "Indexed in the Reel catalog. Stream via available embeds or search verified download sources below.",
+          cast: [],
+          similar: sameCategorySimilar,
+          videos: [],
+          seasons: [],
+          initialEpisodes: [],
+        };
+        titleDetailCache.set(cacheKey, {
+          expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
+          data: result,
+        });
+        return result;
+      }
+
+      return null;
     }
 
-    return {
-      ...base,
-      cast,
-      similar,
-      videos,
-      seasons,
-      initialEpisodes,
-    };
-  } catch {
-    if (cachedRow) {
-      return {
-        ...cachedRow,
-        cast: [],
-        similar: [],
-        videos: [],
-        seasons: [],
-        initialEpisodes: [],
+    try {
+      const raw = (await fetchRawTmdb(
+        `${type}/${tmdbId}`,
+        {
+          append_to_response: "credits,similar,videos,external_ids",
+        },
+        86400
+      )) as RawTmdbItem;
+
+      const base = normalizeTmdbItem(raw, type);
+      if (!base.imdbId) {
+        base.imdbId = await lookupOmdbImdbId(base.title, base.year, type);
+      }
+
+      const cast: NormalizedCastMember[] = (raw.credits?.cast ?? [])
+        .slice(0, 12)
+        .map((member) => ({
+          id: member.id,
+          name: member.name,
+          character: member.character ?? "",
+          profilePath: member.profile_path ?? null,
+        }));
+
+      const similar: NormalizedTitle[] = (raw.similar?.results ?? [])
+        .slice(0, 16)
+        .map((item) => normalizeTmdbItem(item, type));
+
+      const videos: NormalizedVideo[] = (raw.videos?.results ?? []).filter(
+        (v) => v.site === "YouTube"
+      );
+
+      const seasons: NormalizedSeason[] = (raw.seasons ?? [])
+        .filter((s) => s.season_number >= 1)
+        .map((s) => ({
+          seasonNumber: s.season_number,
+          name: s.name || `Season ${s.season_number}`,
+          episodeCount: s.episode_count ?? 0,
+        }));
+
+      let initialEpisodes: NormalizedEpisode[] = [];
+      if (type === "tv" && seasons.length > 0) {
+        initialEpisodes = await getTvSeasonEpisodes(
+          tmdbId,
+          seasons[0].seasonNumber
+        );
+      }
+
+      queueMicrotask(() => {
+        upsertCachedTitle(base, { markHydrated: true });
+      });
+
+      const result: NormalizedTitleDetail = {
+        ...base,
+        cast,
+        similar,
+        videos,
+        seasons,
+        initialEpisodes,
       };
+      titleDetailCache.set(cacheKey, {
+        expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
+        data: result,
+      });
+      return result;
+    } catch {
+      if (cachedRow) {
+        return {
+          ...cachedRow,
+          cast: [],
+          similar: [],
+          videos: [],
+          seasons: [],
+          initialEpisodes: [],
+        };
+      }
+      return null;
     }
-    return null;
-  }
+  })().finally(() => {
+    titleDetailInflight.delete(cacheKey);
+  });
+
+  titleDetailInflight.set(cacheKey, task);
+  return task;
 }
 
 export async function getTvSeasonEpisodes(
   tmdbId: number,
   seasonNumber: number
 ): Promise<NormalizedEpisode[]> {
-  if (!hasLiveTmdbKey()) {
-    const found = SEED_CATALOG.find(
-      (item) => item.id === tmdbId && item.type === "tv"
-    );
-    return found?.episodesBySeason?.[seasonNumber] ?? [];
+  const cacheKey = `${tmdbId}:${seasonNumber}`;
+  const now = Date.now();
+  const cached = seasonEpisodesCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
   }
 
-  try {
-    const raw = (await fetchRawTmdb(
-      `tv/${tmdbId}/season/${seasonNumber}`,
-      {},
-      86400
-    )) as {
-      episodes?: Array<{
-        id: number;
-        episode_number: number;
-        season_number: number;
-        name: string;
-        overview: string;
-        runtime: number | null;
-        still_path: string | null;
-        air_date: string;
-      }>;
-    };
+  const inflight = seasonEpisodesInflight.get(cacheKey);
+  if (inflight) return inflight;
 
-    return (raw.episodes ?? []).map((ep) => ({
-      id: ep.id,
-      episodeNumber: ep.episode_number,
-      seasonNumber: ep.season_number,
-      name: ep.name || `Episode ${ep.episode_number}`,
-      overview: ep.overview || "",
-      runtime: ep.runtime ?? null,
-      stillPath: ep.still_path ?? null,
-      airDate: ep.air_date || "",
-    }));
-  } catch {
-    return [];
-  }
+  const task = (async (): Promise<NormalizedEpisode[]> => {
+    if (!hasLiveTmdbKey()) {
+      const found = SEED_CATALOG.find(
+        (item) => item.id === tmdbId && item.type === "tv"
+      );
+      const eps = found?.episodesBySeason?.[seasonNumber] ?? [];
+      if (eps.length > 0) {
+        seasonEpisodesCache.set(cacheKey, {
+          expiresAt: Date.now() + SEASON_EPS_CACHE_TTL_MS,
+          data: eps,
+        });
+      }
+      return eps;
+    }
+
+    try {
+      const raw = (await fetchRawTmdb(
+        `tv/${tmdbId}/season/${seasonNumber}`,
+        {},
+        86400
+      )) as {
+        episodes?: Array<{
+          id: number;
+          episode_number: number;
+          season_number: number;
+          name: string;
+          overview: string;
+          runtime: number | null;
+          still_path: string | null;
+          air_date: string;
+        }>;
+      };
+
+      const eps: NormalizedEpisode[] = (raw.episodes ?? []).map((ep) => ({
+        id: ep.id,
+        episodeNumber: ep.episode_number,
+        seasonNumber: ep.season_number,
+        name: ep.name || `Episode ${ep.episode_number}`,
+        overview: ep.overview || "",
+        runtime: ep.runtime ?? null,
+        stillPath: ep.still_path ?? null,
+        airDate: ep.air_date || "",
+      }));
+      if (eps.length > 0) {
+        seasonEpisodesCache.set(cacheKey, {
+          expiresAt: Date.now() + SEASON_EPS_CACHE_TTL_MS,
+          data: eps,
+        });
+      }
+      return eps;
+    } catch {
+      return [];
+    }
+  })().finally(() => {
+    seasonEpisodesInflight.delete(cacheKey);
+  });
+
+  seasonEpisodesInflight.set(cacheKey, task);
+  return task;
 }
 
 export function searchTitles(
@@ -975,33 +1109,60 @@ export async function getGenreTitles(
   tvGenreId: number,
   slug?: string
 ): Promise<NormalizedTitle[]> {
-  if (!hasLiveTmdbKey()) {
-    const filtered = SEED_CATALOG.filter(
-      (item) =>
-        (slug && item.bucket.includes(slug as (typeof item.bucket)[number])) ||
-        item.genres.some((g) => g.id === movieGenreId || g.id === tvGenreId)
-    );
-    if (filtered.length > 0) {
-      return filtered.map(stripSeedToNormalized);
-    }
-    return getLocalCatalogRows({ category: slug, limit: 24 });
+  const cacheKey = `${movieGenreId}:${tvGenreId}:${slug || ""}`;
+  const now = Date.now();
+  const cached = genreTitlesCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
   }
 
-  const [movieRaw, tvRaw] = await Promise.all([
-    fetchRawTmdb(
-      "discover/movie",
-      { with_genres: String(movieGenreId), sort_by: "popularity.desc" },
-      3600
-    ) as Promise<{ results: RawTmdbItem[] }>,
-    fetchRawTmdb(
-      "discover/tv",
-      { with_genres: String(tvGenreId), sort_by: "popularity.desc" },
-      3600
-    ) as Promise<{ results: RawTmdbItem[] }>,
-  ]);
+  const inflight = genreTitlesInflight.get(cacheKey);
+  if (inflight) return inflight;
 
-  return interleaveArrays(
-    (movieRaw.results ?? []).map((i) => normalizeTmdbItem(i, "movie")),
-    (tvRaw.results ?? []).map((i) => normalizeTmdbItem(i, "tv"))
-  ).slice(0, 24);
+  const task = (async (): Promise<NormalizedTitle[]> => {
+    if (!hasLiveTmdbKey()) {
+      const filtered = SEED_CATALOG.filter(
+        (item) =>
+          (slug && item.bucket.includes(slug as (typeof item.bucket)[number])) ||
+          item.genres.some((g) => g.id === movieGenreId || g.id === tvGenreId)
+      );
+      const result =
+        filtered.length > 0
+          ? filtered.map(stripSeedToNormalized)
+          : getLocalCatalogRows({ category: slug, limit: 24 });
+      genreTitlesCache.set(cacheKey, {
+        expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
+        data: result,
+      });
+      return result;
+    }
+
+    const [movieRaw, tvRaw] = await Promise.all([
+      fetchRawTmdb(
+        "discover/movie",
+        { with_genres: String(movieGenreId), sort_by: "popularity.desc" },
+        3600
+      ) as Promise<{ results: RawTmdbItem[] }>,
+      fetchRawTmdb(
+        "discover/tv",
+        { with_genres: String(tvGenreId), sort_by: "popularity.desc" },
+        3600
+      ) as Promise<{ results: RawTmdbItem[] }>,
+    ]);
+
+    const result = interleaveArrays(
+      (movieRaw.results ?? []).map((i) => normalizeTmdbItem(i, "movie")),
+      (tvRaw.results ?? []).map((i) => normalizeTmdbItem(i, "tv"))
+    ).slice(0, 24);
+    genreTitlesCache.set(cacheKey, {
+      expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
+      data: result,
+    });
+    return result;
+  })().finally(() => {
+    genreTitlesInflight.delete(cacheKey);
+  });
+
+  genreTitlesInflight.set(cacheKey, task);
+  return task;
 }

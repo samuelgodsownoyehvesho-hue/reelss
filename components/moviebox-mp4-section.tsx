@@ -3,6 +3,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Download, Loader2, Play, RotateCw, Wrench, X } from "lucide-react";
 import type { MovieboxLinkItem, MovieboxResolvePayload } from "@/lib/moviebox";
+import {
+  buildDataSaver360Href,
+  estimateDataSaver360Label,
+  STRICT_DATA_SAVER_MAX_BYTES,
+} from "@/lib/series-utils";
 
 interface MovieboxMp4SectionProps {
   type: "movie" | "tv";
@@ -11,9 +16,11 @@ interface MovieboxMp4SectionProps {
   year?: string;
   season: number;
   episode: number;
+  absEp?: number;
   selectedLinkId: string | null;
   onSelectLink: (link: MovieboxLinkItem) => void;
   onLinksChange: (links: MovieboxLinkItem[]) => void;
+  onDurationChange?: (durationSeconds: number | null) => void;
 }
 
 interface MuxState {
@@ -30,14 +37,17 @@ export function MovieboxMp4Section({
   year,
   season,
   episode,
+  absEp,
   selectedLinkId,
   onSelectLink,
   onLinksChange,
+  onDurationChange,
 }: MovieboxMp4SectionProps) {
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [links, setLinks] = useState<MovieboxLinkItem[]>([]);
   const [subjectId, setSubjectId] = useState<string | null>(null);
+  const [durationSeconds, setDurationSeconds] = useState<number | null>(null);
   const [sortOrder, setSortOrder] = useState<"smallest" | "highest">("smallest");
   const [allow4k, setAllow4k] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
@@ -45,7 +55,7 @@ export function MovieboxMp4Section({
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [muxStates, setMuxStates] = useState<Record<string, MuxState>>({});
 
-  const loadLinks = useCallback(async () => {
+  const loadLinks = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setErrorMsg(null);
     setRowErrors({});
@@ -58,36 +68,55 @@ export function MovieboxMp4Section({
     if (type === "tv") {
       params.set("se", String(season));
       params.set("ep", String(episode));
+      if (absEp && absEp > 0) {
+        params.set("absEp", String(absEp));
+      }
     }
     if (allow4k) {
       params.set("allow4k", "1");
     }
 
     try {
-      const res = await fetch(`/api/moviebox?${params.toString()}`);
+      const res = await fetch(`/api/moviebox?${params.toString()}`, { signal });
       const json = (await res.json().catch(() => null)) as
         | (MovieboxResolvePayload & { error?: string })
         | null;
       if (!res.ok) {
         throw new Error(json?.error || `HTTP ${res.status}`);
       }
+      if (signal?.aborted) return;
       const list = json?.links ?? [];
+      const dur =
+        typeof json?.durationSeconds === "number" && json.durationSeconds > 0
+          ? json.durationSeconds
+          : null;
       setSubjectId(json?.subjectId ?? null);
+      setDurationSeconds(dur);
+      onDurationChange?.(dur);
       setLinks(list);
       onLinksChange(list);
+      setLoading(false);
     } catch (err: unknown) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return;
+      }
       setLinks([]);
+      setDurationSeconds(null);
+      onDurationChange?.(null);
       onLinksChange([]);
       setErrorMsg(
         err instanceof Error ? err.message : "Failed to resolve MovieBox streams"
       );
-    } finally {
       setLoading(false);
     }
-  }, [type, id, title, year, season, episode, allow4k, onLinksChange]);
+  }, [type, id, title, year, season, episode, absEp, allow4k, onLinksChange, onDurationChange]);
 
   useEffect(() => {
-    void loadLinks();
+    const controller = new AbortController();
+    void loadLinks(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loadLinks, refreshToken]);
 
   const orderedLinks = useMemo(() => {
@@ -111,6 +140,49 @@ export function MovieboxMp4Section({
       return cur.resolution < best.resolution ? cur : best;
     }).id;
   }, [links]);
+
+  const direct360Under200Size = useMemo(() => {
+    const match = links.find(
+      (l) =>
+        l.resolution > 0 &&
+        l.resolution <= 360 &&
+        l.size > 0 &&
+        l.size <= STRICT_DATA_SAVER_MAX_BYTES
+    );
+    return match?.size ?? null;
+  }, [links]);
+
+  const dataSaverLabel = useMemo(() => {
+    return estimateDataSaver360Label(durationSeconds, direct360Under200Size);
+  }, [durationSeconds, direct360Under200Size]);
+
+  const dataSaverMp4Href = useMemo(() => {
+    return buildDataSaver360Href({
+      format: "mp4",
+      type,
+      id: subjectId || id,
+      title,
+      year,
+      se: season,
+      ep: episode,
+      absEp,
+      durationSeconds,
+    });
+  }, [type, subjectId, id, title, year, season, episode, absEp, durationSeconds]);
+
+  const dataSaverMkvHref = useMemo(() => {
+    return buildDataSaver360Href({
+      format: "mkv",
+      type,
+      id: subjectId || id,
+      title,
+      year,
+      se: season,
+      ep: episode,
+      absEp,
+      durationSeconds,
+    });
+  }, [type, subjectId, id, title, year, season, episode, absEp, durationSeconds]);
 
   const handlePointerPrecheck = (link: MovieboxLinkItem) => {
     // 2s fast background check when user presses down on a download anchor
@@ -229,15 +301,15 @@ export function MovieboxMp4Section({
   return (
     <section
       aria-label="MovieBox One-Click MP4 Downloads"
-      className="rounded-xl bg-[#1f1f1f] p-6 ring-1 ring-white/10 space-y-5"
+      className="rounded-xl bg-[#1f1f1f] p-4 sm:p-6 ring-1 ring-white/10 space-y-5"
     >
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
         <div>
           <h2 className="text-lg font-bold text-white">
-            One-Click MP4 Downloads
+            One-Click Video Downloads
           </h2>
           <p className="text-xs text-white/60 mt-0.5">
-            Sorted smallest file size first (H.264 MP4 up to 1080p) · Relayed directly without buffering.
+            Sorted smallest file size first (H.264 MP4 up to 1080p) · Chunked streaming without buffering.
           </p>
         </div>
 
@@ -251,7 +323,7 @@ export function MovieboxMp4Section({
               type="button"
               aria-pressed={sortOrder === "smallest"}
               onClick={() => setSortOrder("smallest")}
-              className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+              className={`rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                 sortOrder === "smallest"
                   ? "bg-[#E50914] text-white"
                   : "text-white/70 hover:text-white"
@@ -263,7 +335,7 @@ export function MovieboxMp4Section({
               type="button"
               aria-pressed={sortOrder === "highest"}
               onClick={() => setSortOrder("highest")}
-              className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+              className={`rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                 sortOrder === "highest"
                   ? "bg-[#E50914] text-white"
                   : "text-white/70 hover:text-white"
@@ -277,7 +349,7 @@ export function MovieboxMp4Section({
             type="button"
             aria-pressed={allow4k}
             onClick={() => setAllow4k((v) => !v)}
-            className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold ring-1 transition-colors ${
+            className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold ring-1 whitespace-nowrap shrink-0 transition-colors ${
               allow4k
                 ? "bg-amber-500/20 text-amber-300 ring-amber-500/40"
                 : "bg-[#2a2a2a] text-white/70 ring-white/10 hover:text-white"
@@ -294,6 +366,51 @@ export function MovieboxMp4Section({
           >
             <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
+        </div>
+      </div>
+
+      {/* Data Saver 360p (<= 200 MB Max) MP4 & MKV Row */}
+      <div
+        data-testid="datasaver-360p-card"
+        className="rounded-xl bg-[#161e19] p-4 ring-1 ring-emerald-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex h-10 w-12 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 font-mono text-xs font-bold text-emerald-300">
+            360p
+          </div>
+          <div className="min-w-0 space-y-0.5">
+            <p className="font-semibold text-sm text-white">
+              360p Data Saver · MP4 & MKV
+            </p>
+            <p className="text-xs text-emerald-300/90 font-mono tabular-nums">
+              {dataSaverLabel}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <a
+            href={dataSaverMp4Href}
+            download
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Download 360p Data Saver MP4 (<= 200 MB)"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E50914] px-3.5 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>360p .MP4</span>
+          </a>
+          <a
+            href={dataSaverMkvHref}
+            download
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Download 360p Data Saver MKV (<= 200 MB)"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3.5 text-xs font-bold text-white hover:bg-[#3a3a3a] ring-1 ring-white/15 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>360p .MKV</span>
+          </a>
         </div>
       </div>
 
@@ -345,8 +462,8 @@ export function MovieboxMp4Section({
           </button>
         </div>
       ) : orderedLinks.length === 0 ? (
-        <div className="py-8 text-center text-sm text-white/60">
-          No direct MovieBox streams found for this title.
+        <div className="py-6 text-center text-sm text-white/60">
+          No direct MovieBox streams found for this selection.
         </div>
       ) : (
         <div className="space-y-3">
@@ -355,6 +472,7 @@ export function MovieboxMp4Section({
             const isSmallest = link.id === smallestDirectId;
             const rowErr = rowErrors[link.id];
             const mux = muxStates[link.id];
+            const mkvHref = `${link.downloadUrl}${link.downloadUrl.includes("?") ? "&" : "?"}format=mkv`;
 
             return (
               <div
@@ -365,29 +483,23 @@ export function MovieboxMp4Section({
                     : "bg-[#181818] ring-white/10 hover:bg-[#222]"
                 }`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <button
                     type="button"
                     onClick={() => onSelectLink(link)}
-                    className="flex flex-1 items-center gap-3 text-left min-w-[200px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-lg"
+                    className="flex flex-1 items-center gap-3 text-left min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-lg"
                   >
-                    <div className="flex h-10 w-12 shrink-0 items-center justify-center rounded-lg bg-white/5 font-mono text-xs font-bold text-white">
+                    <div className="flex h-10 w-12 shrink-0 items-center justify-center rounded-lg bg-white/5 font-mono text-xs font-bold text-white tabular-nums">
                       {link.quality}
                     </div>
                     <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-sm text-white">
-                          {link.quality} {link.direct ? "MP4" : "Stream"}
+                      <p className="font-semibold text-sm text-white">
+                        {link.quality} {link.direct ? "MP4" : "Stream"}
+                        <span className="text-white/50 font-normal">
+                          {" "}· {link.codec}
+                          {isSmallest ? " · Smallest File" : ""}
                         </span>
-                        <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-white/80">
-                          {link.codec}
-                        </span>
-                        {isSmallest && (
-                          <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                            Smallest File
-                          </span>
-                        )}
-                      </div>
+                      </p>
                       <p className="text-xs text-white/65 font-mono tabular-nums">
                         File size:{" "}
                         <span className="text-white font-semibold">
@@ -402,7 +514,7 @@ export function MovieboxMp4Section({
                       type="button"
                       onClick={() => setActiveStream(link)}
                       aria-label={`Play ${link.quality} inline`}
-                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3 text-xs font-semibold text-white hover:bg-[#3a3a3a] transition-colors"
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3 text-xs font-semibold text-white hover:bg-[#3a3a3a] whitespace-nowrap shrink-0 transition-colors"
                     >
                       <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
                       <span>Play</span>
@@ -411,31 +523,43 @@ export function MovieboxMp4Section({
                     {rowErr ? (
                       <span className="text-xs text-amber-300">{rowErr}</span>
                     ) : link.direct ? (
-                      <a
-                        href={link.downloadUrl}
-                        download
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onPointerDown={() => handlePointerPrecheck(link)}
-                        aria-label={`Download ${link.quality} MP4 (${link.sizeLabel})`}
-                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E50914] px-4 text-xs font-bold text-white hover:bg-[#c80812] transition-colors"
-                      >
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Download MP4</span>
-                      </a>
+                      <>
+                        <a
+                          href={link.downloadUrl}
+                          download
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onPointerDown={() => handlePointerPrecheck(link)}
+                          aria-label={`Download ${link.quality} MP4 (${link.sizeLabel})`}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E50914] px-3.5 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Download MP4</span>
+                        </a>
+                        <a
+                          href={mkvHref}
+                          download
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Download ${link.quality} MKV (${link.sizeLabel})`}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white/10 px-3 text-xs font-semibold text-white hover:bg-white/20 whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <span>MKV</span>
+                        </a>
+                      </>
                     ) : mux?.status === "done" && mux.url ? (
                       <a
                         href={mux.url}
                         download
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-bold text-white hover:bg-emerald-500 transition-colors"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-bold text-white hover:bg-emerald-500 whitespace-nowrap shrink-0 transition-colors"
                       >
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Save Prepared MP4</span>
                       </a>
                     ) : mux?.status === "muxing" ? (
-                      <span className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3 text-xs font-semibold text-white/80">
+                      <span className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3 text-xs font-semibold text-white/80 whitespace-nowrap shrink-0">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                         <span>Preparing {mux.progress}%</span>
                       </span>
@@ -446,7 +570,7 @@ export function MovieboxMp4Section({
                         type="button"
                         onClick={() => void handlePrepareMux(link)}
                         aria-label={`Prepare ${link.quality} MP4`}
-                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white px-3.5 text-xs font-bold text-black hover:bg-white/90 transition-colors"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white px-3.5 text-xs font-bold text-black hover:bg-white/90 whitespace-nowrap shrink-0 transition-colors"
                       >
                         <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Prepare</span>

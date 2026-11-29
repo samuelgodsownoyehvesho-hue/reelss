@@ -156,11 +156,15 @@ export async function GET(req: NextRequest) {
   }
 
   // Stream-proxy fallback only if HEAD verification failed (e.g. strict 403)
+  const upstreamAbort = new AbortController();
+  const onAbort = () => upstreamAbort.abort();
+  req.signal.addEventListener("abort", onAbort, { once: true });
+
   try {
     const streamRes = await fetch(targetUrl, {
       headers: { "User-Agent": "ReelDownloader/1.0" },
       redirect: "follow",
-      signal: AbortSignal.timeout(10000),
+      signal: upstreamAbort.signal,
     });
 
     if (
@@ -171,19 +175,43 @@ export async function GET(req: NextRequest) {
       console.log(
         `[LOG] type=${type} id=${id} quality=${matched.quality} format=${format} status=200-proxy latency=${Date.now() - startTime}ms`
       );
-      return new NextResponse(streamRes.body, {
+      const reader = streamRes.body.getReader();
+      const webStream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              controller.close();
+              return;
+            }
+            if (value) controller.enqueue(value);
+          } catch (err) {
+            upstreamAbort.abort();
+            controller.error(err);
+          }
+        },
+        cancel() {
+          upstreamAbort.abort();
+          void reader.cancel().catch(() => {});
+        },
+      });
+      return new NextResponse(webStream, {
         status: 200,
         headers: {
           "Content-Type":
             streamRes.headers.get("content-type") ||
             (format === "mkv" ? "video/x-matroska" : "video/mp4"),
           "Content-Disposition": `attachment; filename="${type}-${id}-${matched.quality}.${format}"`,
-          "Cache-Control": "no-store",
+          "Cache-Control": "no-store, no-transform",
+          "X-Accel-Buffering": "no",
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
   } catch {
-    // fall through to clean error response
+    upstreamAbort.abort();
+  } finally {
+    req.signal.removeEventListener("abort", onAbort);
   }
 
   console.log(

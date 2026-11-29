@@ -2,6 +2,11 @@ import dns from "node:dns/promises";
 import { NextRequest, NextResponse } from "next/server";
 import { isPrivateOrBlockedIp } from "./dl-signing";
 import { sanitizeMp4Filename } from "./moviebox";
+import {
+  applyChunkedStreamingHeaders,
+  sanitizeMediaFilename,
+  shouldIncludeContentLength,
+} from "./stream-headers";
 
 const RELAY_HOST_REGEX = /(^|\.)(aoneroom\.com|hakunaymatata\.com|inmoviebox\.com)$/;
 
@@ -79,6 +84,20 @@ const MIRROR_PROFILES: ReadonlyArray<RelayProfile> = [
   EXO_PROFILE,
 ];
 
+export function buildMovieboxFfmpegHeaders(signCookie?: string): string {
+  const lines = signCookie
+    ? [
+        `User-Agent: ${EXO_PROFILE.userAgent}`,
+        `Referer: ${EXO_PROFILE.referer}`,
+        `Cookie: ${signCookie.replace(/[\r\n]/g, "")}`,
+      ]
+    : [
+        `User-Agent: ${MIRROR_PROFILES[0].userAgent}`,
+        `Referer: ${MIRROR_PROFILES[0].referer}`,
+      ];
+  return `${lines.join("\r\n")}\r\n`;
+}
+
 async function fetchRelayUpstream(options: {
   url: URL;
   method: "GET" | "HEAD";
@@ -131,6 +150,7 @@ async function fetchRelayUpstream(options: {
 export async function openMovieboxRelayUpstreamStream(options: {
   rawUrl: string;
   signCookie?: string;
+  range?: string | null;
   signal: AbortSignal;
 }): Promise<
   | { ok: true; stream: ReadableStream<Uint8Array>; contentLength?: number }
@@ -144,7 +164,7 @@ export async function openMovieboxRelayUpstreamStream(options: {
   const upstreamRes = await fetchRelayUpstream({
     url: check.url,
     method: "GET",
-    range: null,
+    range: options.range ?? null,
     signCookie: options.signCookie,
     signal: options.signal,
   });
@@ -185,6 +205,7 @@ export async function handleMovieboxRelay(
   const rawUrl = sp.get("u")?.trim() || "";
   const signCookie = sp.get("c")?.trim() || "";
   const rawName = sp.get("name")?.trim() || "moviebox-video";
+  const extParam = sp.get("format") === "mkv" ? "mkv" : "mp4";
 
   if (!rawUrl) {
     return NextResponse.json(
@@ -231,10 +252,10 @@ export async function handleMovieboxRelay(
       upstreamRes.headers.get("content-type") || "video/mp4"
     ).toLowerCase();
 
-    if (upstreamCt.includes("text/html")) {
+    if (upstreamCt.includes("text/html") || upstreamCt.includes("application/json")) {
       void upstreamRes.body?.cancel().catch(() => {});
       return NextResponse.json(
-        { error: "Upstream returned HTML instead of media stream", code: 502 },
+        { error: "Upstream returned non-media content", code: 502 },
         { status: 502, headers: CORS_HEADERS }
       );
     }
@@ -248,34 +269,51 @@ export async function handleMovieboxRelay(
     }
 
     const outHeaders = new Headers(CORS_HEADERS);
-    outHeaders.set("Cache-Control", "no-store");
-    outHeaders.set("X-Content-Type-Options", "nosniff");
-    outHeaders.set("Accept-Ranges", "bytes");
+    const safeName =
+      extParam === "mkv"
+        ? sanitizeMediaFilename(rawName, "mkv")
+        : sanitizeMp4Filename(rawName);
+    const outContentType =
+      mode === "download"
+        ? extParam === "mkv"
+          ? "video/x-matroska"
+          : "video/mp4"
+        : upstreamCt;
 
-    if (mode === "download") {
-      const safeName = sanitizeMp4Filename(rawName);
-      outHeaders.set("Content-Type", "video/mp4");
-      outHeaders.set(
-        "Content-Disposition",
-        `attachment; filename="${safeName}"`
-      );
-    } else {
-      outHeaders.set("Content-Type", upstreamCt);
-    }
+    applyChunkedStreamingHeaders(outHeaders, {
+      contentType: outContentType,
+      attachmentFilename: mode === "download" ? safeName : null,
+      acceptRanges: true,
+    });
 
     const contentRange = upstreamRes.headers.get("content-range");
     if (contentRange) outHeaders.set("Content-Range", contentRange);
 
+    const status = upstreamRes.status === 206 ? 206 : 200;
+    const safeLength = shouldIncludeContentLength({
+      method: req.method,
+      status,
+      rawContentLength: upstreamRes.headers.get("content-length"),
+      contentRange,
+    });
+    if (safeLength) {
+      outHeaders.set("Content-Length", safeLength);
+    }
+
     if (isHead) {
       void upstreamRes.body?.cancel().catch(() => {});
-      const totalMatch = contentRange?.match(/\/(\d+)$/);
-      const len = totalMatch?.[1] || upstreamRes.headers.get("content-length");
-      if (len) outHeaders.set("Content-Length", len);
       return new NextResponse(null, { status: 200, headers: outHeaders });
     }
 
-    const len = upstreamRes.headers.get("content-length");
-    if (len) outHeaders.set("Content-Length", len);
+    // For small bounded 206 byte ranges <= 4 MiB, return Uint8Array so NextResponse preserves Content-Length
+    if (status === 206 && safeLength) {
+      const smallBuf = new Uint8Array(await upstreamRes.arrayBuffer());
+      outHeaders.set("Content-Length", String(smallBuf.byteLength));
+      return new NextResponse(smallBuf, {
+        status: 206,
+        headers: outHeaders,
+      });
+    }
 
     const reader = upstreamRes.body!.getReader();
     const stream = new ReadableStream<Uint8Array>({
@@ -288,6 +326,7 @@ export async function handleMovieboxRelay(
           }
           if (value) controller.enqueue(value);
         } catch (err) {
+          upstreamAbort.abort();
           controller.error(err);
         }
       },
@@ -298,10 +337,11 @@ export async function handleMovieboxRelay(
     });
 
     return new NextResponse(stream, {
-      status: upstreamRes.status === 206 ? 206 : 200,
+      status,
       headers: outHeaders,
     });
   } catch {
+    upstreamAbort.abort();
     return NextResponse.json(
       { error: "Upstream media relay failed", code: 502 },
       { status: 502, headers: CORS_HEADERS }

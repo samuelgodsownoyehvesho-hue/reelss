@@ -101,6 +101,7 @@ export async function GET(req: NextRequest) {
   const typeParam = sp.get("type");
   const seRaw = sp.get("se") ?? sp.get("season");
   const epRaw = sp.get("ep") ?? sp.get("episode");
+  const absEpRaw = sp.get("absEp");
   const allow4k = sp.get("allow4k") === "1" || sp.get("allow4k") === "true";
 
   // Spec MovieBox resolve mode: /api/resolve?id=<subjectId>&se=&ep=
@@ -108,6 +109,7 @@ export async function GET(req: NextRequest) {
     try {
       const se = seRaw ? Number.parseInt(seRaw, 10) : undefined;
       const ep = epRaw ? Number.parseInt(epRaw, 10) : undefined;
+      const absEp = absEpRaw ? Number.parseInt(absEpRaw, 10) : undefined;
       const payload = await resolveMovieboxLinks({
         id,
         type: typeParam === "tv" || typeParam === "movie" ? typeParam : undefined,
@@ -115,6 +117,7 @@ export async function GET(req: NextRequest) {
         year: sp.get("year") ?? undefined,
         se: Number.isFinite(se) ? se : undefined,
         ep: Number.isFinite(ep) ? ep : undefined,
+        absEp: absEp && Number.isFinite(absEp) ? absEp : undefined,
         allow4k,
       });
       return NextResponse.json(payload, {

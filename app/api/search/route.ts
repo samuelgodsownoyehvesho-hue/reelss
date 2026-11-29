@@ -90,9 +90,9 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // Primary: MovieBox live search (POST /wefeed-mobile-bff/subject-api/search)
+  // Primary: MovieBox live search (POST /wefeed-mobile-bff/subject-api/search, max perPage=20)
   try {
-    const mbItems = await searchMoviebox(q, 1, 24);
+    const mbItems = await searchMoviebox(q, 1, 20);
     if (mbItems.length > 0) {
       return NextResponse.json(
         {
@@ -107,7 +107,13 @@ export async function GET(req: NextRequest) {
             detailPath: item.detailPath,
           })),
         },
-        { status: 200, headers: CORS_HEADERS }
+        {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            "Cache-Control": "public, max-age=120",
+          },
+        }
       );
     }
   } catch {

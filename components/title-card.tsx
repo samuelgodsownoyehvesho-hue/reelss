@@ -19,7 +19,7 @@ interface TitleCardProps {
   watchHref?: string;
 }
 
-export function TitleCard({
+export const TitleCard = React.memo(function TitleCard({
   item,
   variant = "portrait",
   priority = false,
@@ -58,16 +58,22 @@ export function TitleCard({
   }, [imagePath]);
 
   useEffect(() => {
+    return () => {
+      clearTimers();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previewRect) return;
     const onScroll = () => {
       clearTimers();
       setPreviewRect(null);
     };
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => {
-      clearTimers();
       window.removeEventListener("scroll", onScroll);
     };
-  }, []);
+  }, [previewRect]);
 
   const handleMouseEnter = () => {
     if (variant === "portrait") return;
@@ -141,8 +147,6 @@ export function TitleCard({
                   ? "(max-width: 640px) 44vw, (max-width: 1024px) 24vw, 200px"
                   : "(max-width: 640px) 62vw, (max-width: 1024px) 32vw, 240px"
               }
-              placeholder="blur"
-              blurDataURL={img.blurDataURL}
               referrerPolicy="no-referrer"
               onError={() => setImgFailed(true)}
               className="h-full w-full object-cover"
@@ -243,4 +247,4 @@ export function TitleCard({
       )}
     </div>
   );
-}
+});

@@ -1,0 +1,170 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildFfmpegDataSaverArgs,
+  computeDataSaver360Plan,
+  selectSourceForDataSaver360,
+  STRICT_DATA_SAVER_MAX_BYTES,
+  verifyFfmpegStartup,
+} from "./ffmpeg";
+import {
+  parseContentRangeHeader,
+  sanitizeMediaFilename,
+  shouldIncludeContentLength,
+} from "./stream-headers";
+
+test("verifyFfmpegStartup locates and verifies executable FFmpeg binary (ffmpeg-static / FFMPEG_PATH)", () => {
+  const status = verifyFfmpegStartup(true);
+  assert.equal(status.available, true);
+  assert.ok(status.path && status.path.length > 0);
+  assert.ok(status.version && status.version.toLowerCase().includes("ffmpeg"));
+});
+
+test("computeDataSaver360Plan uses passthrough/remux if upstream 360p <= 200 MB, otherwise strict <= 200 MB VBV transcode", () => {
+  // Upstream 360p H.264 MP4 under 200 MB -> zero re-encoding passthrough for MP4, remux for MKV
+  const passthroughPlan = computeDataSaver360Plan({
+    durationSeconds: 1440,
+    format: "mp4",
+    direct360Stream: {
+      size: 105_000_000,
+      codec: "H264",
+      isMp4: true,
+    },
+  });
+  assert.equal(passthroughPlan.strategy, "passthrough");
+  assert.equal(passthroughPlan.estimatedBytes, 105_000_000);
+
+  const remuxMkvPlan = computeDataSaver360Plan({
+    durationSeconds: 1440,
+    format: "mkv",
+    direct360Stream: {
+      size: 105_000_000,
+      codec: "H264",
+      isMp4: true,
+    },
+  });
+  assert.equal(remuxMkvPlan.strategy, "remux");
+
+  // Upstream 360p > 200 MB (e.g. 347 MB movie) -> transcode under strict 200 MB cap
+  for (const durationSeconds of [1440, 5400, 8400, 14400]) {
+    for (const format of ["mp4", "mkv"] as const) {
+      const plan = computeDataSaver360Plan({
+        durationSeconds,
+        format,
+        direct360Stream: {
+          size: 363_984_526,
+          codec: "H264",
+          isMp4: true,
+        },
+      });
+      assert.equal(plan.strategy, "transcode");
+      assert.ok(
+        plan.estimatedBytes <= STRICT_DATA_SAVER_MAX_BYTES,
+        `Estimated ${plan.estimatedBytes} exceeded 200 MB for ${durationSeconds}s ${format}`
+      );
+      assert.ok(plan.videoKbps >= 48);
+      assert.equal(plan.maxrateKbps, plan.videoKbps);
+    }
+  }
+});
+
+test("buildFfmpegDataSaverArgs configures 360p scaling, libx264 veryfast, AAC, and fragmented MP4 / MKV", () => {
+  const mp4Plan = computeDataSaver360Plan({
+    durationSeconds: 7200,
+    format: "mp4",
+    direct360Stream: null,
+  });
+  const mp4Args = buildFfmpegDataSaverArgs({
+    inputUrl: "https://bcdnxw.hakunaymatata.com/video/480.mp4",
+    headersRaw: "Referer: https://123moviesfree.club/\r\n",
+    plan: mp4Plan,
+  });
+  assert.ok(mp4Args.includes("scale=-2:360:flags=fast_bilinear"));
+  assert.ok(mp4Args.includes("frag_keyframe+empty_moov+default_base_moof"));
+  assert.ok(mp4Args.includes("veryfast"));
+  assert.equal(mp4Args[mp4Args.length - 1], "pipe:1");
+
+  const mkvPlan = computeDataSaver360Plan({
+    durationSeconds: 7200,
+    format: "mkv",
+    direct360Stream: null,
+  });
+  const mkvArgs = buildFfmpegDataSaverArgs({
+    inputUrl: "pipe:0",
+    headersRaw: "Referer: https://123moviesfree.club/\r\n",
+    plan: mkvPlan,
+  });
+  assert.ok(mkvArgs.includes("matroska"));
+  assert.ok(!mkvArgs.includes("-headers"));
+  assert.ok(!mkvArgs.includes("-reconnect"));
+  assert.equal(mkvArgs[mkvArgs.length - 1], "pipe:1");
+});
+
+test("selectSourceForDataSaver360 prefers <=200MB 360p, else prefers 480p before 720p", () => {
+  const { source, direct360Stream } = selectSourceForDataSaver360([
+    { resolution: 1080, codec: "H264", size: 1_500_000_000, url: "https://cdn.aoneroom.com/1080.mp4", direct: true, signCookie: "" },
+    { resolution: 720, codec: "H264", size: 800_000_000, url: "https://cdn.aoneroom.com/720.mp4", direct: true, signCookie: "" },
+    { resolution: 480, codec: "H264", size: 420_000_000, url: "https://cdn.aoneroom.com/480.mp4", direct: true, signCookie: "" },
+  ]);
+  assert.equal(direct360Stream, null);
+  assert.equal(source?.resolution, 480);
+});
+
+test("shouldIncludeContentLength enforces Cloud Run <= 4 MiB safety limit", () => {
+  assert.equal(
+    shouldIncludeContentLength({
+      method: "HEAD",
+      status: 200,
+      rawContentLength: "363984526",
+    }),
+    "363984526"
+  );
+
+  // Full GET 200 stream MUST omit Content-Length (Transfer-Encoding: chunked)
+  assert.equal(
+    shouldIncludeContentLength({
+      method: "GET",
+      status: 200,
+      rawContentLength: "363984526",
+    }),
+    null
+  );
+  assert.equal(
+    shouldIncludeContentLength({
+      method: "GET",
+      status: 200,
+      rawContentLength: "1024",
+    }),
+    null
+  );
+
+  // Small bounded 206 Partial Content <= 4 MiB keeps Content-Length
+  assert.equal(
+    shouldIncludeContentLength({
+      method: "GET",
+      status: 206,
+      rawContentLength: "1048576",
+      contentRange: "bytes 0-1048575/363984526",
+    }),
+    "1048576"
+  );
+
+  // Open-ended or large 206 Partial Content (> 4 MiB) omits Content-Length
+  assert.equal(
+    shouldIncludeContentLength({
+      method: "GET",
+      status: 206,
+      rawContentLength: "363984526",
+      contentRange: "bytes 0-363984525/363984526",
+    }),
+    null
+  );
+
+  assert.deepEqual(parseContentRangeHeader("bytes 100-599/1000"), {
+    start: 100,
+    end: 599,
+    span: 500,
+    total: 1000,
+  });
+  assert.equal(sanitizeMediaFilename("Fight Club: 1999", "mkv"), "Fight Club 1999.mkv");
+});

@@ -52,22 +52,18 @@ export function Billboard({ titles }: BillboardProps) {
     >
       {featured.map((item, idx) => {
         const key = `${item.type}:${item.id}`;
+        const isCurrent = idx === activeIndex;
+        if (!isCurrent) return null;
         const img = resolveTmdbImage(
           item.backdrop || item.poster,
           "hero",
           item.id
         );
-        const isCurrent = idx === activeIndex;
         const src = failedKeys[key] ? null : img.src;
         return (
           <div
             key={key}
-            aria-hidden={!isCurrent}
-            className={`absolute inset-0 transition-opacity duration-[600ms] ease-[cubic-bezier(0.2,0,0.2,1)] ${
-              isCurrent
-                ? "opacity-100 z-0"
-                : "opacity-0 -z-10 pointer-events-none"
-            }`}
+            className="absolute inset-0 z-0"
             style={{ background: img.gradient }}
           >
             {src && (
@@ -76,10 +72,8 @@ export function Billboard({ titles }: BillboardProps) {
                 alt={item.title}
                 width={1280}
                 height={720}
-                priority={idx === 0}
+                priority
                 sizes="100vw"
-                placeholder="blur"
-                blurDataURL={img.blurDataURL}
                 referrerPolicy="no-referrer"
                 onError={() =>
                   setFailedKeys((prev) => ({ ...prev, [key]: true }))
