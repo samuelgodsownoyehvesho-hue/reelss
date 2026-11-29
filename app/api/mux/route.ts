@@ -5,7 +5,7 @@ import { isFfmpegAvailable, startMuxJob } from "@/lib/moviebox-mux";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",

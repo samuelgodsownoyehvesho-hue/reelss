@@ -16,6 +16,7 @@ import {
   getFfmpegPathOrNull,
   probeMediaDurationFromBuffer,
   selectSourceForDataSaver360,
+  STRICT_DATA_SAVER_MAX_BYTES,
   type DataSaverFormat,
 } from "@/lib/ffmpeg";
 import {
@@ -316,6 +317,58 @@ export async function GET(req: NextRequest) {
   // 2. FFmpeg remux / on-the-fly 360p transcode capped strictly <= 200 MB via Node pipe:0
   const ffmpegBin = getFfmpegPathOrNull();
   if (!ffmpegBin) {
+    // Graceful fallback if FFmpeg is missing in a constrained runtime: pass through any direct MP4 <= 200 MB
+    if (format === "mp4") {
+      const smallMp4 = candidateLinks
+        .filter((l) => l.direct && l.size > 0 && l.size <= STRICT_DATA_SAVER_MAX_BYTES)
+        .sort((a, b) => a.size - b.size)[0];
+      if (smallMp4) {
+        const smallCheck = await assertSafeMovieboxRelayUrl(smallMp4.url);
+        if (smallCheck.ok) {
+          const upstreamAbort = new AbortController();
+          const onAbort = () => upstreamAbort.abort();
+          req.signal.addEventListener("abort", onAbort, { once: true });
+          try {
+            const upstream = await openMovieboxRelayUpstreamStream({
+              rawUrl: smallCheck.url.toString(),
+              signCookie: smallMp4.signCookie || undefined,
+              signal: upstreamAbort.signal,
+            });
+            if (upstream.ok) {
+              const outHeaders = new Headers(CORS_HEADERS);
+              applyChunkedStreamingHeaders(outHeaders, {
+                contentType: "video/mp4",
+                attachmentFilename: safeName,
+                acceptRanges: false,
+              });
+              const reader = upstream.stream.getReader();
+              const webStream = new ReadableStream<Uint8Array>({
+                async pull(controller) {
+                  try {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                      controller.close();
+                      return;
+                    }
+                    if (value) controller.enqueue(value);
+                  } catch (err) {
+                    upstreamAbort.abort();
+                    controller.error(err);
+                  }
+                },
+                cancel() {
+                  upstreamAbort.abort();
+                  void reader.cancel().catch(() => {});
+                },
+              });
+              return new NextResponse(webStream, { status: 200, headers: outHeaders });
+            }
+          } finally {
+            req.signal.removeEventListener("abort", onAbort);
+          }
+        }
+      }
+    }
     return NextResponse.json(
       {
         error:

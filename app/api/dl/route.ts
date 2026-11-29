@@ -12,7 +12,7 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 const MOVIEBOX_REFERERS: ReadonlyArray<{ referer: string; origin: string }> = [
   { referer: "https://123moviesfree.club/", origin: "https://123moviesfree.club" },

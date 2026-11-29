@@ -560,8 +560,6 @@ export function SeriesBatchPanel({
               <a
                 href={batchZipHref}
                 download
-                target="_blank"
-                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/20 whitespace-nowrap shrink-0 transition-colors"
               >
                 <FileArchive className="h-3.5 w-3.5" aria-hidden="true" />
@@ -785,8 +783,6 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
             <a
               href={dataSaverEpMp4}
               download
-              target="_blank"
-              rel="noopener noreferrer"
               className="inline-flex h-8 items-center gap-1 rounded-md bg-emerald-600/20 px-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-600/35 whitespace-nowrap shrink-0"
             >
               <span>360p MP4</span>
@@ -797,8 +793,6 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
             <a
               href={state.link.downloadUrl}
               download
-              target="_blank"
-              rel="noopener noreferrer"
               aria-label={`Download ${code} ${state.link.quality} MP4 (${state.link.sizeLabel})`}
               className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#E50914] px-3 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
             >
@@ -810,8 +804,6 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
             <a
               href={dataSaverEpMkv}
               download
-              target="_blank"
-              rel="noopener noreferrer"
               aria-label={`Download ${code} 360p Data Saver MKV (<= 200 MB)`}
               className="inline-flex h-8 items-center rounded-md bg-white/10 px-2.5 text-xs font-semibold text-white/85 hover:bg-white/20 whitespace-nowrap shrink-0"
             >
@@ -842,8 +834,6 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
             <a
               href={dataSaverEpMp4}
               download
-              target="_blank"
-              rel="noopener noreferrer"
               aria-label={`Download ${code} 360p Data Saver MP4 (<= 200 MB)`}
               title="Data Saver 360p MP4 (<= 200 MB max)"
               className="inline-flex h-8 items-center rounded-md bg-[#262626] px-2.5 text-xs font-semibold text-emerald-300 hover:bg-[#333] whitespace-nowrap shrink-0"

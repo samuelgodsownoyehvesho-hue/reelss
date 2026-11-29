@@ -286,8 +286,6 @@ export function SearchClient({
                     <a
                       href={state.link.downloadUrl}
                       download
-                      target="_blank"
-                      rel="noopener noreferrer"
                       className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#E50914] py-1.5 px-2 text-xs font-bold text-white hover:bg-[#c80812] transition-colors"
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />

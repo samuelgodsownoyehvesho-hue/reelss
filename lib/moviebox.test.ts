@@ -119,6 +119,8 @@ test("normalizeMovieboxLinks sorts smallest direct H264 MP4 first, filters 4K by
   assert.equal(links[0].quality, "360p");
   assert.equal(links[0].direct, true);
   assert.ok(links[0].downloadUrl.startsWith("/api/download?"));
+  assert.ok(links[0].downloadUrl.includes("mid=7148079028095045304"));
+  assert.ok(links[0].downloadUrl.includes("mq=360"));
   assert.ok(links[0].streamUrl.startsWith("/api/stream?"));
   assert.equal(links[1].quality, "720p");
   assert.equal(links[1].direct, true);

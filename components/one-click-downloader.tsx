@@ -406,8 +406,6 @@ export function OneClickDownloader({
                   <a
                     href={activeLink.downloadUrl}
                     download
-                    target="_blank"
-                    rel="noopener noreferrer"
                     className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#E50914] py-3.5 px-4 text-sm font-bold text-white shadow-xl shadow-red-950/40 hover:bg-[#c80812] transition-colors"
                   >
                     <Download className="h-4 w-4" aria-hidden="true" />
@@ -431,8 +429,6 @@ export function OneClickDownloader({
                     <a
                       href={sidebarDataSaverMp4}
                       download
-                      target="_blank"
-                      rel="noopener noreferrer"
                       className="flex items-center justify-center gap-1.5 rounded-lg bg-[#262626] py-2 px-3 text-xs font-bold text-white hover:bg-[#333] ring-1 ring-white/10 transition-colors"
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
@@ -441,8 +437,6 @@ export function OneClickDownloader({
                     <a
                       href={sidebarDataSaverMkv}
                       download
-                      target="_blank"
-                      rel="noopener noreferrer"
                       className="flex items-center justify-center gap-1.5 rounded-lg bg-[#262626] py-2 px-3 text-xs font-bold text-white hover:bg-[#333] ring-1 ring-white/10 transition-colors"
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />

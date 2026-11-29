@@ -184,25 +184,6 @@ export function MovieboxMp4Section({
     });
   }, [type, subjectId, id, title, year, season, episode, absEp, durationSeconds]);
 
-  const handlePointerPrecheck = (link: MovieboxLinkItem) => {
-    // 2s fast background check when user presses down on a download anchor
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2000);
-    fetch(link.downloadUrl, { method: "HEAD", signal: controller.signal })
-      .then((res) => {
-        if (!res.ok) {
-          setRowErrors((prev) => ({
-            ...prev,
-            [link.id]: `Stream unavailable (${res.status}). Refresh to get a fresh URL.`,
-          }));
-        }
-      })
-      .catch(() => {
-        // Ignore abort on slow mobile connections so native anchor still downloads
-      })
-      .finally(() => clearTimeout(timer));
-  };
-
   const handlePrepareMux = async (link: MovieboxLinkItem) => {
     setMuxStates((prev) => ({
       ...prev,
@@ -392,8 +373,6 @@ export function MovieboxMp4Section({
           <a
             href={dataSaverMp4Href}
             download
-            target="_blank"
-            rel="noopener noreferrer"
             aria-label="Download 360p Data Saver MP4 (<= 200 MB)"
             className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E50914] px-3.5 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
           >
@@ -403,8 +382,6 @@ export function MovieboxMp4Section({
           <a
             href={dataSaverMkvHref}
             download
-            target="_blank"
-            rel="noopener noreferrer"
             aria-label="Download 360p Data Saver MKV (<= 200 MB)"
             className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3.5 text-xs font-bold text-white hover:bg-[#3a3a3a] ring-1 ring-white/15 whitespace-nowrap shrink-0 transition-colors"
           >
@@ -527,9 +504,6 @@ export function MovieboxMp4Section({
                         <a
                           href={link.downloadUrl}
                           download
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onPointerDown={() => handlePointerPrecheck(link)}
                           aria-label={`Download ${link.quality} MP4 (${link.sizeLabel})`}
                           className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E50914] px-3.5 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
                         >
@@ -539,8 +513,6 @@ export function MovieboxMp4Section({
                         <a
                           href={mkvHref}
                           download
-                          target="_blank"
-                          rel="noopener noreferrer"
                           aria-label={`Download ${link.quality} MKV (${link.sizeLabel})`}
                           className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white/10 px-3 text-xs font-semibold text-white hover:bg-white/20 whitespace-nowrap shrink-0 transition-colors"
                         >
@@ -551,8 +523,6 @@ export function MovieboxMp4Section({
                       <a
                         href={mux.url}
                         download
-                        target="_blank"
-                        rel="noopener noreferrer"
                         className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-bold text-white hover:bg-emerald-500 whitespace-nowrap shrink-0 transition-colors"
                       >
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />

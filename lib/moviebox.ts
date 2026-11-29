@@ -557,12 +557,24 @@ export function normalizeMovieboxLinks(
     const cleanName = sanitizeMp4Filename(`${baseFileName} ${quality}`);
     const streamParams = new URLSearchParams({ u: resolvedUrl });
     if (signCookie) streamParams.set("c", signCookie);
+    if (options.subjectId) streamParams.set("mid", options.subjectId);
+    streamParams.set("mq", String(resolution));
+    if (options.se && options.se > 0 && options.ep && options.ep > 0) {
+      streamParams.set("mse", String(options.se));
+      streamParams.set("mep", String(options.ep));
+    }
 
     const downloadParams = new URLSearchParams({
       u: resolvedUrl,
       name: cleanName,
     });
     if (signCookie) downloadParams.set("c", signCookie);
+    if (options.subjectId) downloadParams.set("mid", options.subjectId);
+    downloadParams.set("mq", String(resolution));
+    if (options.se && options.se > 0 && options.ep && options.ep > 0) {
+      downloadParams.set("mse", String(options.se));
+      downloadParams.set("mep", String(options.ep));
+    }
 
     const item: MovieboxLinkItem = {
       id: String(raw.id || `${options.subjectId}-${quality}-${codec}`),
@@ -1065,6 +1077,7 @@ export async function resolveMovieboxLinks(input: {
   ep?: number;
   absEp?: number;
   allow4k?: boolean;
+  bypassCache?: boolean;
 }): Promise<MovieboxResolvePayload> {
   const isDirectSubjectId = /^\d{13,}$/.test(input.id.trim());
   const se =
@@ -1086,12 +1099,12 @@ export async function resolveMovieboxLinks(input: {
 
   const cacheKey = `${input.id}:${input.type || "auto"}:${se}:${ep}:${input.absEp || 0}:${input.allow4k ? "4k" : "1080"}`;
   const now = Date.now();
-  const cached = resolveCache.get(cacheKey);
+  const cached = !input.bypassCache ? resolveCache.get(cacheKey) : undefined;
   if (cached && cached.expiresAt > now) {
     return cached.payload;
   }
 
-  const inflight = resolveInflight.get(cacheKey);
+  const inflight = !input.bypassCache ? resolveInflight.get(cacheKey) : undefined;
   if (inflight) return inflight;
 
   const task = (async (): Promise<MovieboxResolvePayload> => {

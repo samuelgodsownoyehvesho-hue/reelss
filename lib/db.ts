@@ -9,7 +9,20 @@ import { SeedHostDefinitions } from "./hosts";
 import { SEED_CATALOG } from "./seed-catalog";
 
 function isServerlessReadOnlyEnv(): boolean {
-  return Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+  if (
+    process.env.VERCEL ||
+    process.env.VERCEL_ENV ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.NETLIFY
+  ) {
+    return true;
+  }
+  try {
+    fs.accessSync(process.cwd(), fs.constants.W_OK);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 function resolveDbFilePath(): string {
