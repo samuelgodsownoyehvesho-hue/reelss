@@ -75,9 +75,15 @@ export function MovieboxMp4Section({
     if (allow4k) {
       params.set("allow4k", "1");
     }
+    if (refreshToken > 0) {
+      params.set("refresh", "1");
+    }
 
     try {
-      const res = await fetch(`/api/moviebox?${params.toString()}`, { signal });
+      const res = await fetch(`/api/moviebox?${params.toString()}`, {
+        signal,
+        cache: refreshToken > 0 ? "no-store" : "default",
+      });
       const json = (await res.json().catch(() => null)) as
         | (MovieboxResolvePayload & { error?: string })
         | null;
@@ -109,7 +115,7 @@ export function MovieboxMp4Section({
       );
       setLoading(false);
     }
-  }, [type, id, title, year, season, episode, absEp, allow4k, onLinksChange, onDurationChange]);
+  }, [type, id, title, year, season, episode, absEp, allow4k, refreshToken, onLinksChange, onDurationChange]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -117,7 +123,7 @@ export function MovieboxMp4Section({
     return () => {
       controller.abort();
     };
-  }, [loadLinks, refreshToken]);
+  }, [loadLinks]);
 
   const orderedLinks = useMemo(() => {
     const copy = [...links];
@@ -207,14 +213,29 @@ export function MovieboxMp4Section({
       });
       const json = (await res.json().catch(() => null)) as {
         jobId?: string;
+        state?: string;
+        url?: string;
         error?: string;
       } | null;
 
-      if (!res.ok || !json?.jobId) {
+      if (!res.ok || (!json?.jobId && !json?.url)) {
         throw new Error(json?.error || `Prepare failed (${res.status})`);
       }
 
-      const jobId = json.jobId;
+      if (json.state === "done" && json.url) {
+        setMuxStates((prev) => ({
+          ...prev,
+          [link.id]: {
+            status: "done",
+            progress: 100,
+            url: json.url!,
+            error: null,
+          },
+        }));
+        return;
+      }
+
+      const jobId = json.jobId!;
       const poll = async () => {
         try {
           const pRes = await fetch(`/api/mux/${jobId}`);
@@ -370,24 +391,32 @@ export function MovieboxMp4Section({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <a
-            href={dataSaverMp4Href}
-            download
-            aria-label="Download 360p Data Saver MP4 (<= 200 MB)"
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E50914] px-3.5 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>360p .MP4</span>
-          </a>
-          <a
-            href={dataSaverMkvHref}
-            download
-            aria-label="Download 360p Data Saver MKV (<= 200 MB)"
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3.5 text-xs font-bold text-white hover:bg-[#3a3a3a] ring-1 ring-white/15 whitespace-nowrap shrink-0 transition-colors"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>360p .MKV</span>
-          </a>
+          {!loading && (Boolean(errorMsg) || links.length === 0) ? (
+            <span className="text-xs text-white/50">
+              Unavailable for this selection
+            </span>
+          ) : (
+            <>
+              <a
+                href={dataSaverMp4Href}
+                download
+                aria-label="Download 360p Data Saver MP4 (<= 200 MB)"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E50914] px-3.5 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>360p .MP4</span>
+              </a>
+              <a
+                href={dataSaverMkvHref}
+                download
+                aria-label="Download 360p Data Saver MKV (<= 200 MB)"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3.5 text-xs font-bold text-white hover:bg-[#3a3a3a] ring-1 ring-white/15 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>360p .MKV</span>
+              </a>
+            </>
+          )}
         </div>
       </div>
 

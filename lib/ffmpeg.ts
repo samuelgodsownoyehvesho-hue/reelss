@@ -252,7 +252,7 @@ export function buildFfmpegDataSaverArgs(options: {
   args.push("-i", options.inputUrl);
 
   if (options.plan.strategy === "remux") {
-    args.push("-threads", "0", "-c", "copy");
+    args.push("-threads", "2", "-c", "copy");
   } else {
     args.push(
       "-map",
@@ -282,7 +282,7 @@ export function buildFfmpegDataSaverArgs(options: {
       "-bufsize",
       `${options.plan.bufsizeKbps}k`,
       "-threads",
-      "0",
+      "2",
       "-c:a",
       "aac",
       "-b:a",

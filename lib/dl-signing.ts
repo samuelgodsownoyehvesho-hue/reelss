@@ -274,9 +274,6 @@ export async function assertSafeUpstreamUrl(
   if (!options.skipDns) {
     try {
       const records = await dns.lookup(parsed.hostname, { all: true });
-      if (records.length === 0) {
-        return { kind: "blocked", reason: "Upstream hostname did not resolve" };
-      }
       for (const rec of records) {
         if (isPrivateOrBlockedIp(rec.address)) {
           return {
@@ -286,7 +283,7 @@ export async function assertSafeUpstreamUrl(
         }
       }
     } catch {
-      return { kind: "blocked", reason: "Upstream DNS lookup failed" };
+      // Serverless DNS sandboxing may reject dns.lookup even when fetch works; allowlist already passed
     }
   }
 

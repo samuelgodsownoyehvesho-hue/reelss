@@ -319,6 +319,28 @@ async function startServer() {
       return origSetHeader(name, value);
     }) as typeof res.setHeader;
 
+    if (typeof res.appendHeader === "function") {
+      const origAppendHeader = res.appendHeader.bind(res);
+      res.appendHeader = ((name: string, value: string | readonly string[]) => {
+        const lower = name.toLowerCase();
+        if (lower === "x-safe-content-length") {
+          capturedSafeLen = capturePositiveLength(value) ?? capturedSafeLen;
+          return res;
+        }
+        if (lower === "content-length" && req.method.toUpperCase() === "GET") {
+          const safe = resolveSafeStreamContentLength(
+            Array.isArray(value) ? value[0] : value,
+            MAX_BUFFERED_CONTENT_LENGTH_BYTES
+          );
+          if (safe === null) {
+            res.removeHeader("Content-Length");
+            return res;
+          }
+        }
+        return origAppendHeader(name, value);
+      }) as typeof res.appendHeader;
+    }
+
     res.flushHeaders = (() => {
       if (!headersFlushed && !res.headersSent) {
         prepareFinalHeaders(res.statusCode || 200);
@@ -433,6 +455,7 @@ async function startServer() {
   });
 
   const server = http.createServer(app);
+  server.setTimeout(0);
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
   server.keepAliveTimeout = 65_000;

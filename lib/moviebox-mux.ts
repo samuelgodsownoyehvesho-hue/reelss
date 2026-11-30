@@ -109,7 +109,7 @@ export async function startMuxJob(options: {
   const args = [
     "-y",
     "-threads",
-    "0",
+    "2",
     "-headers",
     buildMovieboxFfmpegHeaders(options.signCookie),
     "-i",

@@ -332,17 +332,15 @@ async function bootstrapSession(forceNewIdentity = false): Promise<SessionState 
         tryHost(MOVIEBOX_HOSTS[1], 1),
       ]);
     } catch {
-      // Sequential fallback to remaining hosts if primary hosts both failed
-      for (let idx = 2; idx < MOVIEBOX_HOSTS.length; idx += 1) {
-        try {
-          return await tryHost(MOVIEBOX_HOSTS[idx], idx);
-        } catch {
-          continue;
-        }
+      // Parallel race across remaining hosts so worst-case bootstrap stays <= 10s
+      try {
+        return await Promise.any(
+          MOVIEBOX_HOSTS.slice(2).map((host, offset) => tryHost(host, offset + 2))
+        );
+      } catch {
+        return null;
       }
     }
-
-    return null;
   };
 
   if (forceNewIdentity) {
@@ -374,10 +372,21 @@ async function signedFailoverRequest<T>(
 
   const bodyStr = method === "POST" && bodyObj ? JSON.stringify(bodyObj) : null;
   let allAuthErrors = true;
+  const overallDeadline = Date.now() + 16_000;
+  const hostIndices = getOrderedHostIndices().slice(0, 4);
 
-  for (const hostIdx of getOrderedHostIndices()) {
+  for (let attempt = 0; attempt < hostIndices.length; attempt += 1) {
+    const remainingMs = overallDeadline - Date.now();
+    if (remainingMs <= 500) break;
+
+    const hostIdx = hostIndices[attempt];
     const host = MOVIEBOX_HOSTS[hostIdx];
     const fullUrl = `https://${host}${path}`;
+    const perHostMs = Math.min(
+      remainingMs,
+      attempt === 0 ? HOST_TIMEOUT_MS : 5_000
+    );
+
     try {
       const res = await fetch(fullUrl, {
         method,
@@ -390,7 +399,7 @@ async function signedFailoverRequest<T>(
           gaid: session.gaid,
         }),
         body: bodyStr ?? undefined,
-        signal: AbortSignal.timeout(HOST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(perHostMs),
       });
 
       absorbRotatedToken(res, session);
@@ -430,7 +439,7 @@ async function signedFailoverRequest<T>(
     }
   }
 
-  if (allAuthErrors && allowRebootstrap) {
+  if (allAuthErrors && allowRebootstrap && Date.now() < overallDeadline - 1000) {
     cachedSession = null;
     const fresh = await bootstrapSession(true);
     if (fresh) {
@@ -713,7 +722,7 @@ export async function searchMoviebox(
       const subjectType = Number(sub.subjectType ?? 1);
       const detailUrl = String(sub.detailUrl || sub.detailPath || "");
       const detailPath = detailUrl.includes("/")
-        ? detailUrl.split("/").pop() || undefined
+        ? detailUrl.split("/").filter(Boolean).pop() || undefined
         : detailUrl || undefined;
 
       const initialStreams: RawMovieboxResourceCandidate[] = [];
@@ -858,6 +867,11 @@ export async function getMovieboxSubjectDetail(
   return task;
 }
 
+export interface RawMovieboxResourceCandidateWithDuration
+  extends RawMovieboxResourceCandidate {
+  duration?: number | string;
+}
+
 async function queryH5Mirror(
   mirrorIdx: number,
   subjectId: string,
@@ -866,7 +880,7 @@ async function queryH5Mirror(
   ep: number,
   token: string | undefined,
   signal: AbortSignal
-): Promise<RawMovieboxResourceCandidate[]> {
+): Promise<RawMovieboxResourceCandidateWithDuration[]> {
   const mirror = H5_MIRRORS[mirrorIdx];
   const url =
     `${mirror.origin}/wefeed-h5api-bff/subject/play?` +
@@ -891,13 +905,13 @@ async function queryH5Mirror(
 
   const json = (await res.json().catch(() => null)) as {
     data?: {
-      streams?: RawMovieboxResourceCandidate[];
+      streams?: RawMovieboxResourceCandidateWithDuration[];
       dash?: Array<{ url?: string; resolution?: number; size?: number; codec?: string }>;
       hls?: Array<{ url?: string; resolution?: number; size?: number; codec?: string }>;
     };
   } | null;
 
-  const found: RawMovieboxResourceCandidate[] = [
+  const found: RawMovieboxResourceCandidateWithDuration[] = [
     ...(json?.data?.streams ?? []),
     ...(json?.data?.dash ?? []).map((d) => ({
       url: d.url,
@@ -927,11 +941,11 @@ async function fetchH5FallbackStreams(
   se: number,
   ep: number,
   token?: string
-): Promise<RawMovieboxResourceCandidate[]> {
+): Promise<RawMovieboxResourceCandidateWithDuration[]> {
   if (!detailPath) return [];
 
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 4000);
+  const timer = setTimeout(() => abort.abort(), 9000);
 
   try {
     const result = await Promise.any(
@@ -965,58 +979,73 @@ async function resolveSubjectResources(
 ): Promise<{
   title: string;
   detailPath: string;
+  durationSeconds: number | null;
   rawCandidates: RawMovieboxResourceCandidate[];
 }> {
   let detailPath = detailPathHint;
   let subjectTitle = "";
+  let durationSeconds: number | null = null;
 
   if (!detailPath) {
     const detail = await getMovieboxSubjectDetail(subjectId);
     if (detail) {
       detailPath = detail.detailPath;
       subjectTitle = detail.title;
+      durationSeconds = detail.durationSeconds;
     }
   }
 
-  const [resourceRes, playInfoRes, h5Streams] = await Promise.all([
-    signedFailoverRequest<{
-      data?: {
-        subjectTitle?: string;
-        list?: Array<{
-          resourceId?: string;
-          resourceLink?: string;
-          resolution?: number;
-          codecName?: string;
-          size?: string | number;
-          signCookie?: string;
-        }>;
-      };
-    }>(
-      "GET",
-      `/wefeed-mobile-bff/subject-api/resource/v2?subjectId=${encodeURIComponent(
-        subjectId
-      )}&se=${se}&ep=${ep}&resolution=1080&isVip=true&pagerMode=2`
-    ),
-    signedFailoverRequest<{
-      data?: {
-        title?: string;
-        streams?: RawMovieboxResourceCandidate[];
-      };
-    }>(
-      "GET",
-      `/wefeed-mobile-bff/subject-api/play-info/v2?subjectId=${encodeURIComponent(
-        subjectId
-      )}&se=${se}&ep=${ep}`
-    ),
-    detailPath
-      ? fetchH5FallbackStreams(
-          subjectId,
-          detailPath,
-          se,
-          ep,
-          cachedSession?.token
-        )
-      : Promise.resolve([] as RawMovieboxResourceCandidate[]),
+  const resourcePromise = signedFailoverRequest<{
+    data?: {
+      subjectTitle?: string;
+      list?: Array<{
+        resourceId?: string;
+        resourceLink?: string;
+        resolution?: number;
+        codecName?: string;
+        size?: string | number;
+        signCookie?: string;
+      }>;
+    };
+  }>(
+    "GET",
+    `/wefeed-mobile-bff/subject-api/resource/v2?subjectId=${encodeURIComponent(
+      subjectId
+    )}&se=${se}&ep=${ep}&resolution=1080&isVip=true&pagerMode=2`
+  );
+
+  const playInfoPromise = signedFailoverRequest<{
+    data?: {
+      title?: string;
+      streams?: RawMovieboxResourceCandidate[];
+    };
+  }>(
+    "GET",
+    `/wefeed-mobile-bff/subject-api/play-info/v2?subjectId=${encodeURIComponent(
+      subjectId
+    )}&se=${se}&ep=${ep}`
+  );
+
+  const h5Promise = detailPath
+    ? fetchH5FallbackStreams(
+        subjectId,
+        detailPath,
+        se,
+        ep,
+        cachedSession?.token
+      )
+    : Promise.resolve([] as RawMovieboxResourceCandidateWithDuration[]);
+
+  // Once H5 mirrors resolve with usable streams, give mobile BFF at most 3.5s extra so slow hosts don't stall
+  const h5Streams = await h5Promise;
+  const mobileCapMs = h5Streams.length > 0 ? 3_500 : 12_000;
+  const mobileTimedOut = new Promise<null>((resolve) =>
+    setTimeout(() => resolve(null), mobileCapMs)
+  );
+
+  const [resourceRes, playInfoRes] = await Promise.all([
+    Promise.race([resourcePromise, mobileTimedOut]),
+    Promise.race([playInfoPromise, mobileTimedOut]),
   ]);
 
   subjectTitle =
@@ -1024,6 +1053,12 @@ async function resolveSubjectResources(
     resourceRes?.data?.subjectTitle ||
     playInfoRes?.data?.title ||
     "";
+
+  const h5DurationRaw = h5Streams.find((s) => s.duration)?.duration;
+  const h5DurationNum = Number(h5DurationRaw ?? 0);
+  if (!durationSeconds && Number.isFinite(h5DurationNum) && h5DurationNum > 0) {
+    durationSeconds = Math.round(h5DurationNum);
+  }
 
   const rawFromMobile: RawMovieboxResourceCandidate[] = [
     ...(resourceRes?.data?.list ?? []).map((item) => ({
@@ -1054,6 +1089,7 @@ async function resolveSubjectResources(
   return {
     title: subjectTitle,
     detailPath,
+    durationSeconds,
     rawCandidates: allCandidates,
   };
 }
@@ -1239,6 +1275,7 @@ export async function resolveMovieboxLinks(input: {
       );
       rawCandidates = attempt.res.rawCandidates;
       targetDetailPath = attempt.res.detailPath || targetDetailPath;
+      durationSeconds = durationSeconds ?? attempt.res.durationSeconds;
       if (attempt.res.rawCandidates.length > 0) {
         movieboxSe = attempt.resolvedSe;
         movieboxEp = attempt.resolvedEp;
@@ -1265,7 +1302,7 @@ export async function resolveMovieboxLinks(input: {
             targetSubjectId = eng.subjectId;
             targetTitle = targetTitle || detail?.title || "MovieBox Release";
             targetDetailPath = dubRes.detailPath;
-            durationSeconds = detail?.durationSeconds ?? null;
+            durationSeconds = detail?.durationSeconds ?? dubRes.durationSeconds ?? null;
             rawCandidates = dubRes.rawCandidates;
             movieboxSe = attempt.resolvedSe;
             movieboxEp = attempt.resolvedEp;
@@ -1298,7 +1335,7 @@ export async function resolveMovieboxLinks(input: {
           targetSubjectId = cand.subjectId;
           targetTitle = targetTitle || cand.title;
           targetDetailPath = attempt.res.detailPath || resolvedDetailPath;
-          durationSeconds = detail?.durationSeconds ?? null;
+          durationSeconds = detail?.durationSeconds ?? attempt.res.durationSeconds ?? null;
           rawCandidates = attempt.res.rawCandidates;
           movieboxSe = attempt.resolvedSe;
           movieboxEp = attempt.resolvedEp;
@@ -1322,7 +1359,7 @@ export async function resolveMovieboxLinks(input: {
               targetSubjectId = eng.subjectId;
               targetTitle = targetTitle || cand.title;
               targetDetailPath = dubRes.detailPath;
-              durationSeconds = detail?.durationSeconds ?? null;
+              durationSeconds = detail?.durationSeconds ?? dubRes.durationSeconds ?? null;
               rawCandidates = dubRes.rawCandidates;
               movieboxSe = attempt.resolvedSe;
               movieboxEp = attempt.resolvedEp;

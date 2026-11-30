@@ -78,14 +78,8 @@ async function fetchUpstreamWithRedirects(options: {
 
   for (let i = 0; i < maxProfiles; i += 1) {
     const headers = buildUpstreamHeaders(options.initialUrl, options.range, i);
-    const hopAbort = new AbortController();
-    const onAbort = () => hopAbort.abort();
-    if (options.signal.aborted) {
-      hopAbort.abort();
-    } else {
-      options.signal.addEventListener("abort", onAbort, { once: true });
-    }
-    const hopTimer = setTimeout(() => hopAbort.abort(), 8000);
+    const connectAbort = new AbortController();
+    const connectTimer = setTimeout(() => connectAbort.abort(), 15_000);
 
     let res: Response;
     try {
@@ -93,19 +87,17 @@ async function fetchUpstreamWithRedirects(options: {
         method: options.method,
         headers,
         redirect: "manual",
-        signal: hopAbort.signal,
+        signal: AbortSignal.any([connectAbort.signal, options.signal]),
       });
     } catch {
-      clearTimeout(hopTimer);
-      options.signal.removeEventListener("abort", onAbort);
+      clearTimeout(connectTimer);
       if (options.signal.aborted) {
         return { ok: false, status: 499, error: "Client aborted download" };
       }
       if (i + 1 < maxProfiles) continue;
       return { ok: false, status: 504, error: "Upstream header timeout" };
     }
-    clearTimeout(hopTimer);
-    options.signal.removeEventListener("abort", onAbort);
+    clearTimeout(connectTimer);
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
@@ -128,10 +120,7 @@ async function fetchUpstreamWithRedirects(options: {
         i
       );
       const followAbort = new AbortController();
-      const onFollowAbort = () => followAbort.abort();
-      if (options.signal.aborted) followAbort.abort();
-      else options.signal.addEventListener("abort", onFollowAbort, { once: true });
-      const followTimer = setTimeout(() => followAbort.abort(), 8000);
+      const followTimer = setTimeout(() => followAbort.abort(), 15_000);
 
       let followedRes: Response;
       try {
@@ -139,11 +128,10 @@ async function fetchUpstreamWithRedirects(options: {
           method: options.method,
           headers: followedHeaders,
           redirect: "manual",
-          signal: followAbort.signal,
+          signal: AbortSignal.any([followAbort.signal, options.signal]),
         });
       } catch {
         clearTimeout(followTimer);
-        options.signal.removeEventListener("abort", onFollowAbort);
         if (options.signal.aborted) {
           return { ok: false, status: 499, error: "Client aborted download" };
         }
@@ -151,7 +139,6 @@ async function fetchUpstreamWithRedirects(options: {
         return { ok: false, status: 504, error: "Upstream redirect timeout" };
       }
       clearTimeout(followTimer);
-      options.signal.removeEventListener("abort", onFollowAbort);
       if (
         isMoviebox &&
         i + 1 < maxProfiles &&

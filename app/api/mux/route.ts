@@ -1,7 +1,14 @@
+import { spawn } from "node:child_process";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { resolveMovieboxLinks } from "@/lib/moviebox";
+import { getFfmpegPathOrNull } from "@/lib/ffmpeg";
+import { resolveMovieboxLinks, sanitizeMp4Filename } from "@/lib/moviebox";
 import { isFfmpegAvailable, startMuxJob } from "@/lib/moviebox-mux";
+import {
+  assertSafeMovieboxRelayUrl,
+  buildMovieboxFfmpegHeaders,
+} from "@/lib/moviebox-relay";
+import { applyChunkedStreamingHeaders } from "@/lib/stream-headers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -21,6 +28,195 @@ const muxBodySchema = z.object({
   quality: z.string().trim().max(20).optional(),
   allow4k: z.boolean().optional(),
 });
+
+function isServerlessRuntime(): boolean {
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.NETLIFY
+  );
+}
+
+export async function GET(req: NextRequest) {
+  const ffmpegBin = getFfmpegPathOrNull();
+  if (!ffmpegBin) {
+    return NextResponse.json(
+      { error: "Muxing requires FFmpeg, which is unavailable on this runtime", code: 503 },
+      { status: 503, headers: CORS_HEADERS }
+    );
+  }
+
+  const sp = req.nextUrl.searchParams;
+  const rawUrl = sp.get("u")?.trim() || "";
+  const signCookie = sp.get("c")?.trim() || "";
+  const rawName = sp.get("name")?.trim() || "moviebox-video";
+  if (!rawUrl) {
+    return NextResponse.json(
+      { error: "Missing u parameter", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+
+  const check = await assertSafeMovieboxRelayUrl(rawUrl);
+  if (!check.ok) {
+    return NextResponse.json(
+      { error: check.reason, code: check.status },
+      { status: check.status, headers: CORS_HEADERS }
+    );
+  }
+
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-nostdin",
+    "-threads",
+    "2",
+    "-headers",
+    buildMovieboxFfmpegHeaders(signCookie || undefined),
+    "-i",
+    check.url.toString(),
+    "-c",
+    "copy",
+    "-f",
+    "mp4",
+    "-movflags",
+    "frag_keyframe+empty_moov+default_base_moof",
+    "pipe:1",
+  ];
+
+  const child = spawn(ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"] });
+  let stderrTail = "";
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1200);
+  });
+
+  const killChild = () => {
+    if (!child.killed) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  };
+  req.signal.addEventListener("abort", killChild, { once: true });
+
+  const initial = await new Promise<
+    | { ok: true; firstChunk: Buffer }
+    | { ok: false; error: string }
+  >((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        killChild();
+        resolve({ ok: false, error: "FFmpeg mux startup timed out" });
+      }
+    }, 20_000);
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.stdout?.off("data", onFirst);
+      child.off("close", onClose);
+      child.off("error", onErr);
+    };
+
+    const onFirst = (chunk: Buffer) => {
+      if (settled || chunk.length === 0) return;
+      settled = true;
+      child.stdout?.pause();
+      cleanup();
+      resolve({ ok: true, firstChunk: chunk });
+    };
+    const onClose = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        ok: false,
+        error: stderrTail.trim() || `FFmpeg mux exited with code ${code ?? "null"}`,
+      });
+    };
+    const onErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ ok: false, error: err.message || "Failed to launch FFmpeg" });
+    };
+
+    child.stdout?.on("data", onFirst);
+    child.on("close", onClose);
+    child.on("error", onErr);
+  });
+
+  if (!initial.ok) {
+    req.signal.removeEventListener("abort", killChild);
+    killChild();
+    return NextResponse.json(
+      { error: initial.error, code: 502 },
+      { status: 502, headers: CORS_HEADERS }
+    );
+  }
+
+  let closed = false;
+  const webStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(initial.firstChunk));
+      const stdout = child.stdout;
+      if (!stdout) {
+        controller.close();
+        return;
+      }
+      const onData = (chunk: Buffer) => {
+        if (closed) return;
+        try {
+          controller.enqueue(new Uint8Array(chunk));
+          if ((controller.desiredSize ?? 1) <= 0) stdout.pause();
+        } catch {
+          closed = true;
+          killChild();
+        }
+      };
+      const onEnd = () => {
+        if (closed) return;
+        closed = true;
+        req.signal.removeEventListener("abort", killChild);
+        controller.close();
+      };
+      const onErr = (err: Error) => {
+        if (closed) return;
+        closed = true;
+        req.signal.removeEventListener("abort", killChild);
+        killChild();
+        controller.error(err);
+      };
+      stdout.on("data", onData);
+      stdout.once("end", onEnd);
+      stdout.once("error", onErr);
+      child.once("close", onEnd);
+      stdout.resume();
+    },
+    pull() {
+      if (!closed) child.stdout?.resume();
+    },
+    cancel() {
+      closed = true;
+      req.signal.removeEventListener("abort", killChild);
+      killChild();
+    },
+  });
+
+  const outHeaders = new Headers(CORS_HEADERS);
+  applyChunkedStreamingHeaders(outHeaders, {
+    contentType: "video/mp4",
+    attachmentFilename: sanitizeMp4Filename(rawName),
+    acceptRanges: false,
+  });
+
+  return new NextResponse(webStream, { status: 200, headers: outHeaders });
+}
 
 export async function POST(req: NextRequest) {
   if (!isFfmpegAvailable()) {
@@ -78,6 +274,30 @@ export async function POST(req: NextRequest) {
   const name = parsed.data.quality
     ? `${title} ${parsed.data.quality}`
     : title;
+
+  // Serverless runtimes (Vercel/Lambda) freeze background tasks after 202; return direct streaming mux URL
+  if (isServerlessRuntime()) {
+    const check = await assertSafeMovieboxRelayUrl(manifestUrl);
+    if (!check.ok) {
+      return NextResponse.json(
+        { error: check.reason, code: check.status },
+        { status: check.status, headers: CORS_HEADERS }
+      );
+    }
+    const directParams = new URLSearchParams({
+      u: check.url.toString(),
+      name: sanitizeMp4Filename(name),
+    });
+    if (signCookie) directParams.set("c", signCookie);
+    return NextResponse.json(
+      {
+        jobId: "direct",
+        state: "done",
+        url: `/api/mux?${directParams.toString()}`,
+      },
+      { status: 200, headers: CORS_HEADERS }
+    );
+  }
 
   const started = await startMuxJob({
     manifestUrl,

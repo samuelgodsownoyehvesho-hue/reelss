@@ -124,7 +124,7 @@ export function SearchClient({
     if (item.year) params.set("year", item.year);
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
+    const timer = setTimeout(() => controller.abort(), 12000);
 
     try {
       const res = await fetch(`/api/moviebox?${params.toString()}`, {

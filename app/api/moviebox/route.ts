@@ -32,6 +32,7 @@ const movieboxQuerySchema = z.object({
   ep: z.coerce.number().int().min(0).max(2000).optional(),
   absEp: z.coerce.number().int().min(1).max(5000).optional(),
   allow4k: z.enum(["0", "1", "true", "false"]).optional(),
+  refresh: z.enum(["0", "1", "true", "false"]).optional(),
 });
 
 export async function GET(req: NextRequest) {
@@ -59,6 +60,7 @@ export async function GET(req: NextRequest) {
     ep: sp.get("ep") ?? sp.get("episode") ?? undefined,
     absEp: sp.get("absEp") ?? undefined,
     allow4k: sp.get("allow4k") ?? undefined,
+    refresh: sp.get("refresh") ?? undefined,
   });
 
   if (!parsed.success) {
@@ -129,6 +131,8 @@ export async function GET(req: NextRequest) {
 
   const allow4k =
     parsed.data.allow4k === "1" || parsed.data.allow4k === "true";
+  const bypassCache =
+    parsed.data.refresh === "1" || parsed.data.refresh === "true";
 
   try {
     const payload = await resolveMovieboxLinks({
@@ -140,6 +144,7 @@ export async function GET(req: NextRequest) {
       ep,
       absEp,
       allow4k,
+      bypassCache,
     });
 
     return NextResponse.json<MovieboxResolvePayload>(payload, {

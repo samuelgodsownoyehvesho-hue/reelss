@@ -604,6 +604,9 @@ export async function GET(req: NextRequest) {
         if (closed) return;
         try {
           controller.enqueue(new Uint8Array(chunk));
+          if ((controller.desiredSize ?? 1) <= 0) {
+            stdout.pause();
+          }
         } catch {
           closed = true;
           stopAll();
@@ -634,6 +637,11 @@ export async function GET(req: NextRequest) {
       stdout.once("error", onError);
       child.once("close", onEnd);
       stdout.resume();
+    },
+    pull() {
+      if (!closed) {
+        child.stdout?.resume();
+      }
     },
     cancel() {
       closed = true;
