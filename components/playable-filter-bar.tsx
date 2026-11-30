@@ -1,6 +1,7 @@
 "use client";
 
-import React from "react";
+import React, { useTransition } from "react";
+import { RotateCw } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 interface PlayableFilterBarProps {
@@ -15,6 +16,7 @@ export function PlayableFilterBar({
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
+  const [isPending, startTransition] = useTransition();
 
   const toggle = (next: boolean) => {
     const params = new URLSearchParams(searchParams.toString());
@@ -25,6 +27,15 @@ export function PlayableFilterBar({
     }
     const qs = params.toString();
     router.push(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
+
+  const handleRefresh = () => {
+    const params = new URLSearchParams(searchParams.toString());
+    params.set("refresh", String(Date.now()));
+    startTransition(() => {
+      router.push(`${pathname}?${params.toString()}`, { scroll: false });
+      router.refresh();
+    });
   };
 
   return (
@@ -59,6 +70,20 @@ export function PlayableFilterBar({
           Playable only ({cachedPlayableCount})
         </button>
       </div>
+
+      <button
+        type="button"
+        onClick={handleRefresh}
+        disabled={isPending}
+        aria-label="Refresh movie and series recommendations"
+        className="inline-flex h-9 items-center gap-2 rounded-[6px] bg-[#181818] px-3.5 text-xs font-semibold text-white ring-1 ring-white/15 hover:bg-[#262626] disabled:opacity-60 whitespace-nowrap transition-colors"
+      >
+        <RotateCw
+          className={`h-3.5 w-3.5 ${isPending ? "animate-spin" : ""}`}
+          aria-hidden="true"
+        />
+        <span>{isPending ? "Refreshing..." : "Refresh Picks"}</span>
+      </button>
     </div>
   );
 }

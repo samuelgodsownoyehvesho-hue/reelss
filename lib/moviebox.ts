@@ -307,7 +307,7 @@ async function bootstrapSession(forceNewIdentity = false): Promise<SessionState 
           deviceId,
           gaid,
         }),
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(4500),
       });
 
       const xUser = res.headers.get("x-user");
@@ -332,7 +332,7 @@ async function bootstrapSession(forceNewIdentity = false): Promise<SessionState 
         tryHost(MOVIEBOX_HOSTS[1], 1),
       ]);
     } catch {
-      // Parallel race across remaining hosts so worst-case bootstrap stays <= 10s
+      // Parallel race across remaining hosts so worst-case bootstrap stays <= 9s
       try {
         return await Promise.any(
           MOVIEBOX_HOSTS.slice(2).map((host, offset) => tryHost(host, offset + 2))
@@ -365,26 +365,28 @@ async function signedFailoverRequest<T>(
   method: "GET" | "POST",
   path: string,
   bodyObj?: Record<string, unknown>,
-  allowRebootstrap = true
+  allowRebootstrap = true,
+  timing?: { overallMs?: number; firstHostMs?: number; maxHosts?: number }
 ): Promise<T | null> {
   const session = await bootstrapSession(false);
   if (!session) return null;
 
   const bodyStr = method === "POST" && bodyObj ? JSON.stringify(bodyObj) : null;
   let allAuthErrors = true;
-  const overallDeadline = Date.now() + 16_000;
-  const hostIndices = getOrderedHostIndices().slice(0, 4);
+  const overallDeadline = Date.now() + (timing?.overallMs ?? 14_000);
+  const hostIndices = getOrderedHostIndices().slice(0, timing?.maxHosts ?? 4);
+  const firstHostCap = timing?.firstHostMs ?? HOST_TIMEOUT_MS;
 
   for (let attempt = 0; attempt < hostIndices.length; attempt += 1) {
     const remainingMs = overallDeadline - Date.now();
-    if (remainingMs <= 500) break;
+    if (remainingMs <= 400) break;
 
     const hostIdx = hostIndices[attempt];
     const host = MOVIEBOX_HOSTS[hostIdx];
     const fullUrl = `https://${host}${path}`;
     const perHostMs = Math.min(
       remainingMs,
-      attempt === 0 ? HOST_TIMEOUT_MS : 5_000
+      attempt === 0 ? firstHostCap : 4_000
     );
 
     try {
@@ -443,7 +445,7 @@ async function signedFailoverRequest<T>(
     cachedSession = null;
     const fresh = await bootstrapSession(true);
     if (fresh) {
-      return signedFailoverRequest<T>(method, path, bodyObj, false);
+      return signedFailoverRequest<T>(method, path, bodyObj, false, timing);
     }
   }
 
@@ -642,6 +644,260 @@ export function normalizeMovieboxLinks(
   });
 }
 
+interface RawMovieboxSearchEntry {
+  subjectId?: string | number;
+  title?: string;
+  subjectType?: number;
+  releaseDate?: string;
+  detailPath?: string;
+  detailUrl?: string;
+  hasResource?: boolean;
+  cover?: { url?: string };
+  resourceDetectors?: Array<{
+    resolutionList?: Array<{
+      resourceId?: string | number;
+      resourceLink?: string;
+      resolution?: number;
+      codecName?: string;
+      size?: number;
+    }>;
+  }>;
+  subject?: {
+    subjectId?: string | number;
+    title?: string;
+    subjectType?: number;
+    releaseDate?: string;
+    detailPath?: string;
+    detailUrl?: string;
+    hasResource?: boolean;
+    cover?: { url?: string };
+    resourceDetectors?: Array<{
+      resolutionList?: Array<{
+        resourceId?: string | number;
+        resourceLink?: string;
+        resolution?: number;
+        codecName?: string;
+        size?: number;
+      }>;
+    }>;
+  };
+}
+
+function normalizeRawSearchItems(
+  items: RawMovieboxSearchEntry[]
+): MovieboxSearchItem[] {
+  const normalized: MovieboxSearchItem[] = [];
+  for (const entry of items) {
+    const sub = entry.subject ?? entry;
+    const subjectId = String(sub.subjectId ?? "").trim();
+    const title = (sub.title || "").trim();
+    if (!subjectId || !title) continue;
+
+    const subjectType = Number(sub.subjectType ?? 1);
+    const detailUrl = String(sub.detailUrl || sub.detailPath || "");
+    const detailPath = detailUrl.includes("/")
+      ? detailUrl.split("/").filter(Boolean).pop() || undefined
+      : detailUrl || undefined;
+
+    const initialStreams: RawMovieboxResourceCandidate[] = [];
+    const resourceDetectors = Array.isArray(sub.resourceDetectors)
+      ? sub.resourceDetectors
+      : Array.isArray(entry.resourceDetectors)
+        ? entry.resourceDetectors
+        : [];
+
+    for (const rd of resourceDetectors) {
+      const resList = Array.isArray(rd.resolutionList) ? rd.resolutionList : [];
+      for (const rl of resList) {
+        const rawLink = String(rl.resourceLink || "").trim();
+        if (rawLink && !isDecoyUrl(rawLink)) {
+          initialStreams.push({
+            id: rl.resourceId ? String(rl.resourceId) : undefined,
+            url: rawLink,
+            resolution: rl.resolution,
+            codecName: rl.codecName,
+            size: rl.size,
+          });
+        }
+      }
+    }
+
+    normalized.push({
+      subjectId,
+      title,
+      year: (sub.releaseDate || "").slice(0, 4),
+      poster: sub.cover?.url || null,
+      subjectType,
+      type: subjectType === 2 ? "tv" : "movie",
+      detailPath,
+      releaseDate: sub.releaseDate,
+      hasResource: sub.hasResource,
+      initialStreams: initialStreams.length > 0 ? initialStreams : undefined,
+    });
+  }
+  return normalized;
+}
+
+const H5_PUBLIC_MIRRORS = H5_MIRRORS.slice(1); // 123moviesfree.club, movie-box.co, movieboxonline.net
+const h5TokenCache = new Map<string, { token: string; expiresAt: number }>();
+
+async function getH5MirrorToken(
+  origin: string,
+  forceRefresh = false,
+  signal?: AbortSignal
+): Promise<string | null> {
+  const now = Date.now();
+  const cached = !forceRefresh ? h5TokenCache.get(origin) : undefined;
+  if (cached && cached.expiresAt > now) {
+    return cached.token;
+  }
+
+  try {
+    const res = await fetch(`${origin}/wefeed-h5api-bff/home`, {
+      headers: { Accept: "application/json", Referer: `${origin}/` },
+      signal: signal ?? AbortSignal.timeout(4500),
+    });
+    const xUser = res.headers.get("x-user");
+    if (!xUser) return null;
+    const parsed = JSON.parse(xUser) as { token?: string };
+    if (!parsed.token) return null;
+    h5TokenCache.set(origin, {
+      token: parsed.token,
+      expiresAt: Date.now() + 2 * 60 * 60 * 1000,
+    });
+    return parsed.token;
+  } catch {
+    return null;
+  }
+}
+
+async function queryH5SearchMirror(
+  origin: string,
+  keyword: string,
+  page: number,
+  perPage: number,
+  signal: AbortSignal
+): Promise<MovieboxSearchItem[]> {
+  let token = await getH5MirrorToken(origin, false, signal);
+  if (!token) throw new Error("No H5 token");
+
+  const doSearch = (tok: string) =>
+    fetch(`${origin}/wefeed-h5api-bff/subject/search`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Referer: `${origin}/`,
+        Cookie: `token=${tok}`,
+        Authorization: `Bearer ${tok}`,
+      },
+      body: JSON.stringify({ keyword, page, perPage, subjectType: 0 }),
+      signal,
+    });
+
+  let res = await doSearch(token);
+  if (res.status === 400 || res.status === 401 || res.status === 403) {
+    token = await getH5MirrorToken(origin, true, signal);
+    if (!token) throw new Error(`HTTP ${res.status}`);
+    res = await doSearch(token);
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+  const json = (await res.json().catch(() => null)) as {
+    code?: number;
+    data?: { items?: RawMovieboxSearchEntry[] };
+  } | null;
+  if (!json || json.code !== 0) throw new Error("H5 search code error");
+
+  const normalized = normalizeRawSearchItems(json.data?.items ?? []);
+  if (normalized.length === 0) throw new Error("Empty H5 search");
+  return normalized;
+}
+
+async function searchMovieboxViaH5(
+  query: string,
+  page: number,
+  perPage: number
+): Promise<MovieboxSearchItem[]> {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 5000);
+  try {
+    const items = await Promise.any(
+      H5_PUBLIC_MIRRORS.map((m) =>
+        queryH5SearchMirror(m.origin, query, page, perPage, abort.signal)
+      )
+    );
+    abort.abort();
+    return items;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface MovieboxLiveFeedSection {
+  title: string;
+  items: MovieboxSearchItem[];
+}
+
+export async function fetchMovieboxLiveFeed(): Promise<{
+  trending: MovieboxSearchItem[];
+  sections: MovieboxLiveFeedSection[];
+}> {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 5000);
+  try {
+    const origin = H5_PUBLIC_MIRRORS[0].origin;
+    const [homeRes, trendRes] = await Promise.all([
+      fetch(`${origin}/wefeed-h5api-bff/home`, {
+        headers: { Accept: "application/json", Referer: `${origin}/` },
+        signal: abort.signal,
+      }).catch(() => null),
+      fetch(`${origin}/wefeed-h5api-bff/subject/trending?page=0&perPage=24`, {
+        headers: { Accept: "application/json", Referer: `${origin}/` },
+        signal: abort.signal,
+      }).catch(() => null),
+    ]);
+
+    const sections: MovieboxLiveFeedSection[] = [];
+    if (homeRes?.ok) {
+      const homeJson = (await homeRes.json().catch(() => null)) as {
+        data?: {
+          operatingList?: Array<{
+            title?: string;
+            subjects?: RawMovieboxSearchEntry[];
+          }>;
+        };
+      } | null;
+      for (const op of homeJson?.data?.operatingList ?? []) {
+        if (!Array.isArray(op.subjects) || op.subjects.length === 0) continue;
+        const normalized = normalizeRawSearchItems(op.subjects);
+        if (normalized.length > 0) {
+          sections.push({
+            title: op.title || "Featured",
+            items: normalized,
+          });
+        }
+      }
+    }
+
+    let trending: MovieboxSearchItem[] = [];
+    if (trendRes?.ok) {
+      const trendJson = (await trendRes.json().catch(() => null)) as {
+        data?: { subjectList?: RawMovieboxSearchEntry[] };
+      } | null;
+      trending = normalizeRawSearchItems(trendJson?.data?.subjectList ?? []);
+    }
+
+    return { trending, sections };
+  } catch {
+    return { trending: [], sections: [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function searchMoviebox(
   query: string,
   page = 1,
@@ -663,103 +919,37 @@ export async function searchMoviebox(
   if (inflight) return inflight;
 
   const task = (async () => {
-    // Verified live against MovieBox API: POST /wefeed-mobile-bff/subject-api/search with { keyword } returns code: 0
-    const searchRes = await signedFailoverRequest<{
-      data?: {
-        items?: Array<{
-          subjectId?: string | number;
-          title?: string;
-          subjectType?: number;
-          releaseDate?: string;
-          detailPath?: string;
-          detailUrl?: string;
-          hasResource?: boolean;
-          cover?: { url?: string };
-          resourceDetectors?: Array<{
-            resolutionList?: Array<{
-              resourceId?: string | number;
-              resourceLink?: string;
-              resolution?: number;
-              codecName?: string;
-              size?: number;
-            }>;
-          }>;
-          subject?: {
-            subjectId?: string | number;
-            title?: string;
-            subjectType?: number;
-            releaseDate?: string;
-            detailPath?: string;
-            detailUrl?: string;
-            hasResource?: boolean;
-            cover?: { url?: string };
-            resourceDetectors?: Array<{
-              resolutionList?: Array<{
-                resourceId?: string | number;
-                resourceLink?: string;
-                resolution?: number;
-                codecName?: string;
-                size?: number;
-              }>;
-            }>;
-          };
-        }>;
-      };
-    }>("POST", "/wefeed-mobile-bff/subject-api/search", {
-      keyword: clean,
-      page,
-      perPage: safePerPage,
-    });
+    const mobileSearch = async (): Promise<MovieboxSearchItem[]> => {
+      const searchRes = await signedFailoverRequest<{
+        data?: { items?: RawMovieboxSearchEntry[] };
+      }>(
+        "POST",
+        "/wefeed-mobile-bff/subject-api/search",
+        {
+          keyword: clean,
+          page,
+          perPage: safePerPage,
+        },
+        true,
+        { overallMs: 5500, firstHostMs: 3200, maxHosts: 2 }
+      );
+      const items = normalizeRawSearchItems(searchRes?.data?.items ?? []);
+      if (items.length === 0) throw new Error("Empty mobile search");
+      return items;
+    };
 
-    const items = searchRes?.data?.items ?? [];
-    const normalized: MovieboxSearchItem[] = [];
-    for (const entry of items) {
-      const sub = entry.subject ?? entry;
-      const subjectId = String(sub.subjectId ?? "").trim();
-      const title = (sub.title || "").trim();
-      if (!subjectId || !title) continue;
+    const h5Search = async (): Promise<MovieboxSearchItem[]> => {
+      const items = await searchMovieboxViaH5(clean, page, safePerPage);
+      if (items.length === 0) throw new Error("Empty H5 search");
+      return items;
+    };
 
-      const subjectType = Number(sub.subjectType ?? 1);
-      const detailUrl = String(sub.detailUrl || sub.detailPath || "");
-      const detailPath = detailUrl.includes("/")
-        ? detailUrl.split("/").filter(Boolean).pop() || undefined
-        : detailUrl || undefined;
-
-      const initialStreams: RawMovieboxResourceCandidate[] = [];
-      const resourceDetectors = Array.isArray(sub.resourceDetectors)
-        ? sub.resourceDetectors
-        : Array.isArray(entry.resourceDetectors)
-          ? entry.resourceDetectors
-          : [];
-
-      for (const rd of resourceDetectors) {
-        const resList = Array.isArray(rd.resolutionList) ? rd.resolutionList : [];
-        for (const rl of resList) {
-          const rawLink = String(rl.resourceLink || "").trim();
-          if (rawLink && !isDecoyUrl(rawLink)) {
-            initialStreams.push({
-              id: rl.resourceId ? String(rl.resourceId) : undefined,
-              url: rawLink,
-              resolution: rl.resolution,
-              codecName: rl.codecName,
-              size: rl.size,
-            });
-          }
-        }
-      }
-
-      normalized.push({
-        subjectId,
-        title,
-        year: (sub.releaseDate || "").slice(0, 4),
-        poster: sub.cover?.url || null,
-        subjectType,
-        type: subjectType === 2 ? "tv" : "movie",
-        detailPath,
-        releaseDate: sub.releaseDate,
-        hasResource: sub.hasResource,
-        initialStreams: initialStreams.length > 0 ? initialStreams : undefined,
-      });
+    let normalized: MovieboxSearchItem[] = [];
+    try {
+      // Race mobile BFF and CloudFront H5 search so blocked/slow datacenter IPs resolve via H5 in <1s
+      normalized = await Promise.any([mobileSearch(), h5Search()]);
+    } catch {
+      normalized = [];
     }
 
     if (normalized.length > 0) {
@@ -812,7 +1002,10 @@ export async function getMovieboxSubjectDetail(
       };
     }>(
       "GET",
-      `/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(cleanId)}`
+      `/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(cleanId)}`,
+      undefined,
+      true,
+      { overallMs: 5500, firstHostMs: 3200, maxHosts: 2 }
     );
 
     const d = res?.data;
@@ -1011,19 +1204,25 @@ async function resolveSubjectResources(
     "GET",
     `/wefeed-mobile-bff/subject-api/resource/v2?subjectId=${encodeURIComponent(
       subjectId
-    )}&se=${se}&ep=${ep}&resolution=1080&isVip=true&pagerMode=2`
+    )}&se=${se}&ep=${ep}&resolution=1080&isVip=true&pagerMode=2`,
+    undefined,
+    true,
+    { overallMs: 6500, firstHostMs: 3500, maxHosts: 2 }
   );
 
   const playInfoPromise = signedFailoverRequest<{
     data?: {
       title?: string;
-      streams?: RawMovieboxResourceCandidate[];
+      streams?: RawMovieboxResourceCandidateWithDuration[];
     };
   }>(
     "GET",
     `/wefeed-mobile-bff/subject-api/play-info/v2?subjectId=${encodeURIComponent(
       subjectId
-    )}&se=${se}&ep=${ep}`
+    )}&se=${se}&ep=${ep}`,
+    undefined,
+    true,
+    { overallMs: 6500, firstHostMs: 3500, maxHosts: 2 }
   );
 
   const h5Promise = detailPath
@@ -1036,9 +1235,9 @@ async function resolveSubjectResources(
       )
     : Promise.resolve([] as RawMovieboxResourceCandidateWithDuration[]);
 
-  // Once H5 mirrors resolve with usable streams, give mobile BFF at most 3.5s extra so slow hosts don't stall
+  // Once H5 mirrors resolve with usable streams, give mobile BFF at most 2.5s extra so slow hosts don't stall
   const h5Streams = await h5Promise;
-  const mobileCapMs = h5Streams.length > 0 ? 3_500 : 12_000;
+  const mobileCapMs = h5Streams.length > 0 ? 2_500 : 7_500;
   const mobileTimedOut = new Promise<null>((resolve) =>
     setTimeout(() => resolve(null), mobileCapMs)
   );
@@ -1054,7 +1253,10 @@ async function resolveSubjectResources(
     playInfoRes?.data?.title ||
     "";
 
-  const h5DurationRaw = h5Streams.find((s) => s.duration)?.duration;
+  const playInfoStreams = playInfoRes?.data?.streams ?? [];
+  const h5DurationRaw =
+    h5Streams.find((s) => s.duration)?.duration ??
+    playInfoStreams.find((s) => s.duration)?.duration;
   const h5DurationNum = Number(h5DurationRaw ?? 0);
   if (!durationSeconds && Number.isFinite(h5DurationNum) && h5DurationNum > 0) {
     durationSeconds = Math.round(h5DurationNum);
@@ -1266,6 +1468,21 @@ export async function resolveMovieboxLinks(input: {
       targetDetailPath = detail?.detailPath || "";
       durationSeconds = detail?.durationSeconds ?? null;
 
+      // If mobile BFF detail failed (e.g. datacenter IP blocked) and title is known, recover detailPath via H5 search
+      if (!targetDetailPath && targetTitle && !/^(Title #|IMDb |movie |tv |MovieBox Release)/.test(targetTitle)) {
+        const searchItems = await searchMoviebox(targetTitle, 1, 10);
+        const exactSub =
+          searchItems.find((s) => s.subjectId === targetSubjectId) ??
+          rankMovieboxMatches(searchItems, {
+            title: targetTitle,
+            type: input.type,
+            year: input.year,
+          })[0];
+        if (exactSub?.detailPath) {
+          targetDetailPath = exactSub.detailPath;
+        }
+      }
+
       const attempt = await trySubjectWithAbsFallback(
         targetSubjectId,
         targetDetailPath,
@@ -1336,6 +1553,13 @@ export async function resolveMovieboxLinks(input: {
           targetTitle = targetTitle || cand.title;
           targetDetailPath = attempt.res.detailPath || resolvedDetailPath;
           durationSeconds = detail?.durationSeconds ?? attempt.res.durationSeconds ?? null;
+          if (!durationSeconds) {
+            const extraDetail = await Promise.race([
+              getMovieboxSubjectDetail(cand.subjectId).catch(() => null),
+              new Promise<null>((r) => setTimeout(() => r(null), 1800)),
+            ]);
+            durationSeconds = extraDetail?.durationSeconds ?? null;
+          }
           rawCandidates = attempt.res.rawCandidates;
           movieboxSe = attempt.resolvedSe;
           movieboxEp = attempt.resolvedEp;

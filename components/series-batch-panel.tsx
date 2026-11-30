@@ -162,27 +162,44 @@ export function SeriesBatchPanel({
     setBatchSummary(null);
   };
 
+  const triggerNativeAnchorDownload = useCallback((url: string, filename: string) => {
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.rel = "noopener noreferrer";
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  }, []);
+
   const resolveSingleEpisode = useCallback(async (
     se: number,
     ep: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    autoDownload = false
   ): Promise<MovieboxLinkItem | null> => {
     const key = episodeKey(se, ep);
     setEpStates((prev) => ({ ...prev, [key]: { status: "resolving" } }));
 
     const absEp = (seasonOffsetMap[se] ?? 0) + ep;
-    const params = new URLSearchParams({
-      type: "tv",
-      id: String(id),
-      title,
-      se: String(se),
-      ep: String(ep),
-    });
-    if (absEp > 0) params.set("absEp", String(absEp));
-    if (year) params.set("year", year);
 
-    try {
-      const res = await fetch(`/api/moviebox?${params.toString()}`, { signal });
+    const queryOnce = async (forceRefresh: boolean) => {
+      const params = new URLSearchParams({
+        type: "tv",
+        id: String(id),
+        title,
+        se: String(se),
+        ep: String(ep),
+      });
+      if (absEp > 0) params.set("absEp", String(absEp));
+      if (year) params.set("year", year);
+      if (forceRefresh) params.set("refresh", "1");
+
+      const res = await fetch(`/api/moviebox?${params.toString()}`, {
+        signal,
+        cache: forceRefresh ? "no-store" : "default",
+      });
       const json = (await res.json().catch(() => null)) as {
         links?: MovieboxLinkItem[];
         durationSeconds?: number | null;
@@ -192,18 +209,32 @@ export function SeriesBatchPanel({
       if (!res.ok) {
         throw new Error(json?.error || `HTTP ${res.status}`);
       }
+      return json;
+    };
 
-      const chosen = selectBatchLinkByPreference(json?.links ?? [], pref);
-      if (chosen && chosen.direct) {
-        setEpStates((prev) => ({
-          ...prev,
-          [key]: { status: "ready", link: chosen },
-        }));
-        return chosen;
+    try {
+      let json: {
+        links?: MovieboxLinkItem[];
+        durationSeconds?: number | null;
+      } | null = null;
+      try {
+        json = await queryOnce(false);
+        if (!json?.links || json.links.length === 0) {
+          json = await queryOnce(true);
+        }
+      } catch (firstErr: unknown) {
+        if (firstErr instanceof Error && firstErr.name === "AbortError") {
+          throw firstErr;
+        }
+        json = await queryOnce(true);
       }
 
-      // If MovieBox only returned DASH/HLS streams (no direct MP4), synthesize a 360p Data Saver MP4 fallback
-      if (json?.links && json.links.length > 0) {
+      const chosen = selectBatchLinkByPreference(json?.links ?? [], pref);
+      let resolvedLink: MovieboxLinkItem | null = null;
+      if (chosen && chosen.direct) {
+        resolvedLink = chosen;
+      } else if (json?.links && json.links.length > 0) {
+        // If MovieBox only returned DASH/HLS streams (no direct MP4), synthesize a 360p Data Saver MP4 fallback
         const dsHref = buildDataSaver360Href({
           format: "mp4",
           type: "tv",
@@ -215,7 +246,7 @@ export function SeriesBatchPanel({
           absEp,
           durationSeconds: json.durationSeconds ?? null,
         });
-        const dsLink: MovieboxLinkItem = {
+        resolvedLink = {
           ...json.links[0],
           quality: "360p",
           size: 0,
@@ -223,14 +254,25 @@ export function SeriesBatchPanel({
           direct: true,
           downloadUrl: dsHref,
         };
-        setEpStates((prev) => ({
-          ...prev,
-          [key]: { status: "ready", link: dsLink },
-        }));
-        return dsLink;
       }
 
-      throw new Error("No direct MP4 available");
+      if (!resolvedLink) {
+        throw new Error("No direct MP4 available");
+      }
+
+      if (autoDownload) {
+        const code = formatSeriesEpisodeCode(se, ep);
+        triggerNativeAnchorDownload(
+          resolvedLink.downloadUrl,
+          `${title} ${code} ${resolvedLink.quality}.mp4`
+        );
+      }
+
+      setEpStates((prev) => ({
+        ...prev,
+        [key]: { status: autoDownload ? "done" : "ready", link: resolvedLink! },
+      }));
+      return resolvedLink;
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") {
         setEpStates((prev) => ({ ...prev, [key]: { status: "idle" } }));
@@ -245,18 +287,7 @@ export function SeriesBatchPanel({
       }));
       return null;
     }
-  }, [id, pref, seasonOffsetMap, title, year]);
-
-  const triggerNativeAnchorDownload = (url: string, filename: string) => {
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = filename;
-    anchor.rel = "noopener noreferrer";
-    anchor.style.display = "none";
-    document.body.appendChild(anchor);
-    anchor.click();
-    document.body.removeChild(anchor);
-  };
+  }, [id, pref, seasonOffsetMap, title, triggerNativeAnchorDownload, year]);
 
   const handleBatchMp4Download = async () => {
     if (selectedEpisodesList.length === 0 || batchRunning) return;
@@ -669,7 +700,12 @@ interface SeriesEpisodeRowProps {
   state?: EpisodeDownloadState;
   onToggle: (se: number, ep: number) => void;
   onSelectEpisode: (se: number, ep: number) => void;
-  onResolveEpisode: (se: number, ep: number) => Promise<MovieboxLinkItem | null>;
+  onResolveEpisode: (
+    se: number,
+    ep: number,
+    signal?: AbortSignal,
+    autoDownload?: boolean
+  ) => Promise<MovieboxLinkItem | null>;
 }
 
 const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
@@ -772,22 +808,15 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
         </button>
 
         {state?.status === "error" ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void onResolveEpisode(ep.season, ep.episode)}
-              className="inline-flex h-8 items-center rounded-md bg-amber-500/15 px-2.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 whitespace-nowrap shrink-0"
-            >
-              Retry ({state.error})
-            </button>
-            <a
-              href={dataSaverEpMp4}
-              download
-              className="inline-flex h-8 items-center gap-1 rounded-md bg-emerald-600/20 px-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-600/35 whitespace-nowrap shrink-0"
-            >
-              <span>360p MP4</span>
-            </a>
-          </div>
+          <button
+            type="button"
+            onClick={() =>
+              void onResolveEpisode(ep.season, ep.episode, undefined, true)
+            }
+            className="inline-flex h-8 items-center rounded-md bg-amber-500/15 px-2.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 whitespace-nowrap shrink-0"
+          >
+            Retry ({state.error})
+          </button>
         ) : state?.link ? (
           <>
             <a
@@ -815,7 +844,9 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
             <button
               type="button"
               disabled={state?.status === "resolving"}
-              onClick={() => void onResolveEpisode(ep.season, ep.episode)}
+              onClick={() =>
+                void onResolveEpisode(ep.season, ep.episode, undefined, true)
+              }
               aria-label={`Download ${code} MP4`}
               className="inline-flex h-8 items-center gap-1.5 rounded-md bg-white/10 px-3 text-xs font-semibold text-white hover:bg-[#E50914] disabled:opacity-60 whitespace-nowrap shrink-0 transition-colors"
             >

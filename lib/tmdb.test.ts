@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { matchTmdbAllowlist } from "./tmdb-allowlist";
 import { resolveTmdbImage } from "./images";
+import { cinemetaItemToNormalizedTitle } from "./cinemeta";
+import { rotateAndMixList, toRelativeTmdbPath } from "./tmdb";
 
 test("matchTmdbAllowlist permits only allowlisted paths and assigns revalidate TTL", () => {
   assert.deepEqual(matchTmdbAllowlist(["trending", "movie", "day"]), {
@@ -59,4 +61,58 @@ test("resolveTmdbImage emits w342/w500/w1280 URLs, gates /demo behind COVERS=ai,
   const empty2 = resolveTmdbImage(null, "card", 157336);
   assert.equal(empty1.src, null);
   assert.equal(empty1.gradient, empty2.gradient);
+});
+
+test("toRelativeTmdbPath preserves external non-TMDB URLs and normalizes TMDB URLs", () => {
+  assert.equal(
+    toRelativeTmdbPath("https://image.tmdb.org/t/p/w500/poster.jpg"),
+    "/poster.jpg"
+  );
+  assert.equal(
+    toRelativeTmdbPath("https://images.metahub.space/poster/medium/tt18224594/img"),
+    "https://images.metahub.space/poster/medium/tt18224594/img"
+  );
+  assert.equal(
+    toRelativeTmdbPath("https://pbcdn.aoneroom.com/image/cover.jpg"),
+    "https://pbcdn.aoneroom.com/image/cover.jpg"
+  );
+  assert.equal(toRelativeTmdbPath("abc.jpg"), "/abc.jpg");
+  assert.equal(toRelativeTmdbPath(null), null);
+});
+
+test("rotateAndMixList deterministically rotates items across different seeds without duplicates", () => {
+  const pool = Array.from({ length: 20 }, (_, i) => ({ id: i + 1 }));
+  const r1 = rotateAndMixList(pool, 1001, 12);
+  const r2 = rotateAndMixList(pool, 1002, 12);
+  assert.equal(r1.length, 12);
+  assert.equal(r2.length, 12);
+  assert.equal(new Set(r1.map((x) => x.id)).size, 12);
+  assert.notDeepEqual(
+    r1.map((x) => x.id),
+    r2.map((x) => x.id)
+  );
+});
+
+test("cinemetaItemToNormalizedTitle preserves IMDb IDs, TMDB IDs, and external posters", () => {
+  const mapped = cinemetaItemToNormalizedTitle({
+    id: "tt18224594",
+    imdb_id: "tt18224594",
+    moviedb_id: 171802,
+    name: "Blade Runner 2099",
+    type: "series",
+    releaseInfo: "2026-",
+    genres: ["Sci-Fi", "Drama"],
+    poster: "https://images.metahub.space/poster/medium/tt18224594/img",
+    background: "https://images.metahub.space/background/medium/tt18224594/img",
+    imdbRating: "8.1",
+  });
+
+  assert.equal(mapped.id, 171802);
+  assert.equal(mapped.imdbId, "tt18224594");
+  assert.equal(mapped.type, "tv");
+  assert.equal(mapped.year, "2026");
+  assert.equal(
+    resolveTmdbImage(mapped.poster, "card", mapped.id).src,
+    "https://images.metahub.space/poster/medium/tt18224594/img"
+  );
 });

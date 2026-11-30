@@ -16,7 +16,7 @@ export const dynamic = "force-dynamic";
 
 interface GenrePageProps {
   params: Promise<{ slug: string }>;
-  searchParams: Promise<{ playable?: string }>;
+  searchParams: Promise<{ playable?: string; refresh?: string }>;
 }
 
 export async function generateMetadata({
@@ -43,8 +43,12 @@ export default async function GenrePage({
   params,
   searchParams,
 }: GenrePageProps) {
-  const [{ slug }, { playable }] = await Promise.all([params, searchParams]);
+  const [{ slug }, { playable, refresh }] = await Promise.all([
+    params,
+    searchParams,
+  ]);
   const playableOnly = playable === "1" || playable === "true";
+  const forceRefresh = Boolean(refresh);
   const isTvHub = slug.toLowerCase() === "tv";
   const genre = isTvHub ? null : getGenreBySlug(slug);
 
@@ -54,7 +58,11 @@ export default async function GenrePage({
 
   let items: NormalizedTitle[] = [];
   if (isTvHub) {
-    const payload = (await proxyTmdbPath("tv/popular", {}, 3600)) as {
+    const payload = (await proxyTmdbPath(
+      "tv/popular",
+      forceRefresh ? { refresh: "1" } : {},
+      300
+    )) as {
       results?: NormalizedTitle[];
     };
     items = payload.results ?? [];
@@ -62,7 +70,8 @@ export default async function GenrePage({
     items = await getGenreTitles(
       genre.movieGenreId,
       genre.tvGenreId,
-      genre.slug
+      genre.slug,
+      { forceRefresh }
     );
   }
 

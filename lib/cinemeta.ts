@@ -57,81 +57,35 @@ export function parseImdbNumericId(imdbId: string): number {
   return Math.floor(Math.random() * 800000) + 100000;
 }
 
-export function upsertCinemetaItemToDb(item: CinemetaItem): NormalizedTitle {
-  const db = getDb();
-  const now = Date.now();
+export function cinemetaItemToNormalizedTitle(
+  item: CinemetaItem
+): NormalizedTitle {
   const rawType = item.type === "series" ? "tv" : "movie";
-  const tmdbId = item.moviedb_id || parseImdbNumericId(item.id || item.imdb_id || "");
+  const tmdbId =
+    item.moviedb_id || parseImdbNumericId(item.id || item.imdb_id || "");
   const title = (item.name || "Untitled").trim();
   const originalTitle = title;
   const year = (item.year || item.releaseInfo || "").trim().slice(0, 4);
   const genreList = item.genres || item.genre || [];
   const category = rawType === "tv" ? "tv" : inferCategoryFromGenres(genreList);
-  const searchVector = buildSearchVector(title, originalTitle, category);
   const popularity =
     item.popularities?.moviedb ||
     item.popularities?.trakt ||
     item.popularity ||
     150;
-  const rating = item.imdbRating ? Number.parseFloat(item.imdbRating) || 7.0 : 7.0;
+  const rating = item.imdbRating
+    ? Number.parseFloat(item.imdbRating) || 7.0
+    : 7.0;
   const runtime = parseRuntimeMinutes(item.runtime);
   const overview = (item.description || "").trim();
   const posterPath = item.poster || null;
   const backdropPath = item.background || null;
-  const imdbId = item.imdb_id || item.id || null;
+  const imdbId = item.imdb_id || (/^tt\d{5,10}$/.test(item.id) ? item.id : null);
 
   const normalizedGenres: NormalizedGenre[] = genreList.map((g, idx) => ({
     id: idx + 1,
     name: g,
   }));
-
-  try {
-    db.insert(titles)
-      .values({
-        tmdbId,
-        type: rawType,
-        title,
-        originalTitle,
-        year: year || null,
-        popularity,
-        runtime,
-        rating,
-        overview,
-        backdropPath,
-        posterPath,
-        imdbId,
-        genres: JSON.stringify(normalizedGenres),
-        hydratedAt: now,
-        category,
-        status: "active",
-        searchVector,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: [titles.tmdbId, titles.type],
-        set: {
-          title,
-          originalTitle,
-          year: year || null,
-          popularity,
-          runtime,
-          rating,
-          overview: overview || undefined,
-          backdropPath: backdropPath || undefined,
-          posterPath: posterPath || undefined,
-          imdbId: imdbId || undefined,
-          genres: JSON.stringify(normalizedGenres),
-          hydratedAt: now,
-          category,
-          status: "active",
-          searchVector,
-          updatedAt: now,
-        },
-      })
-      .run();
-  } catch {
-    // Non-fatal duplicate or locked DB write
-  }
 
   return {
     id: tmdbId,
@@ -148,20 +102,83 @@ export function upsertCinemetaItemToDb(item: CinemetaItem): NormalizedTitle {
     poster: posterPath,
     genres: normalizedGenres,
     runtime,
-    hydratedAt: now,
+    hydratedAt: Date.now(),
   };
+}
+
+export function upsertCinemetaItemToDb(item: CinemetaItem): NormalizedTitle {
+  const normalized = cinemetaItemToNormalizedTitle(item);
+  const db = getDb();
+  const now = Date.now();
+  const searchVector = buildSearchVector(
+    normalized.title,
+    normalized.originalTitle,
+    normalized.category
+  );
+
+  try {
+    db.insert(titles)
+      .values({
+        tmdbId: normalized.id,
+        type: normalized.type,
+        title: normalized.title,
+        originalTitle: normalized.originalTitle,
+        year: normalized.year || null,
+        popularity: normalized.popularity,
+        runtime: normalized.runtime ?? null,
+        rating: normalized.rating,
+        overview: normalized.overview,
+        backdropPath: normalized.backdrop,
+        posterPath: normalized.poster,
+        imdbId: normalized.imdbId,
+        genres: JSON.stringify(normalized.genres),
+        hydratedAt: now,
+        category: normalized.category,
+        status: "active",
+        searchVector,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [titles.tmdbId, titles.type],
+        set: {
+          title: normalized.title,
+          originalTitle: normalized.originalTitle,
+          year: normalized.year || null,
+          popularity: normalized.popularity,
+          runtime: normalized.runtime ?? null,
+          rating: normalized.rating,
+          overview: normalized.overview || undefined,
+          backdropPath: normalized.backdrop || undefined,
+          posterPath: normalized.poster || undefined,
+          imdbId: normalized.imdbId || undefined,
+          genres: JSON.stringify(normalized.genres),
+          hydratedAt: now,
+          category: normalized.category,
+          status: "active",
+          searchVector,
+          updatedAt: now,
+        },
+      })
+      .run();
+  } catch {
+    // Non-fatal duplicate or locked DB write
+  }
+
+  return normalized;
 }
 
 export async function fetchCinemetaCatalog(options: {
   type: "movie" | "series";
+  catalog?: "top" | "year";
   genre?: string;
   skip?: number;
 }): Promise<CinemetaItem[]> {
   try {
+    const catalogName = options.catalog ?? "top";
     const parts = [
       "https://v3-cinemeta.strem.io/catalog",
       options.type,
-      "top",
+      catalogName,
     ];
     const queryParts: string[] = [];
     if (options.genre) {
@@ -178,8 +195,8 @@ export async function fetchCinemetaCatalog(options: {
 
     const res = await fetch(url, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(6000),
-      next: { revalidate: 86400 },
+      signal: AbortSignal.timeout(5000),
+      next: { revalidate: 300 },
     });
 
     if (!res.ok) return [];

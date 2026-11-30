@@ -10,15 +10,15 @@ import { TopTenRow } from "@/components/top-ten-row";
 export const dynamic = "force-dynamic";
 
 interface HomePageProps {
-  searchParams: Promise<{ playable?: string }>;
+  searchParams: Promise<{ playable?: string; refresh?: string }>;
 }
 
 export default async function HomePage({ searchParams }: HomePageProps) {
-  const { playable } = await searchParams;
+  const { playable, refresh } = await searchParams;
   const playableOnly = playable === "1" || playable === "true";
 
   const [catalog, playableKeys] = await Promise.all([
-    getHomeCatalog(),
+    getHomeCatalog({ forceRefresh: Boolean(refresh) }),
     Promise.resolve(getCachedPlayableTitleKeys()),
   ]);
 

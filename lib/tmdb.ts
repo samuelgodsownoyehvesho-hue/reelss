@@ -14,6 +14,12 @@ import { HOME_GENRES, formatYear } from "./format";
 import { isAiCoversEnabled } from "./images";
 import { searchLocalCatalog } from "./search";
 import { fetchAndSaveHydratedTitle } from "./hydrate";
+import {
+  cinemetaItemToNormalizedTitle,
+  fetchCinemetaCatalog,
+  fetchCinemetaTitleDetail,
+} from "./cinemeta";
+import { fetchBraflixMeta } from "./file-resolver";
 
 const TMDB_BASE = "https://api.themoviedb.org/3";
 
@@ -25,10 +31,10 @@ export interface HomeCatalogData {
   genreRows: Array<{ slug: string; name: string; items: NormalizedTitle[] }>;
 }
 
-const HOME_CACHE_TTL_MS = 10 * 60 * 1000;
+export const HOME_CACHE_TTL_MS = 3 * 60 * 1000;
 const TITLE_DETAIL_CACHE_TTL_MS = 15 * 60 * 1000;
 const SEASON_EPS_CACHE_TTL_MS = 30 * 60 * 1000;
-const GENRE_CACHE_TTL_MS = 10 * 60 * 1000;
+const GENRE_CACHE_TTL_MS = 3 * 60 * 1000;
 
 let homeCatalogCache: { expiresAt: number; data: HomeCatalogData } | null = null;
 let homeCatalogInflight: Promise<HomeCatalogData> | null = null;
@@ -145,15 +151,68 @@ export function hasLiveTmdbKey(): boolean {
   return Boolean(key && key.length > 5);
 }
 
-function toRelativeTmdbPath(pathOrUrl: string | null | undefined): string | null {
+export function toRelativeTmdbPath(pathOrUrl: string | null | undefined): string | null {
   if (!pathOrUrl) return null;
   const trimmed = pathOrUrl.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith("/demo/")) return trimmed;
   const tmdbMatch = trimmed.match(/^https?:\/\/image\.tmdb\.org\/t\/p\/[^/]+(\/.*)$/i);
   if (tmdbMatch) return tmdbMatch[1];
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
   return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
 }
+
+export function rotateAndMixList<T>(items: T[], seed: number, limit: number): T[] {
+  if (!Array.isArray(items) || items.length === 0 || limit <= 0) return [];
+  if (items.length <= 1) return items.slice(0, limit);
+
+  let state = (Math.floor(seed) >>> 0) || 1;
+  const nextRand = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  // Shuffle within top & secondary pools so fresh titles rotate prominently on refresh
+  const pool = items.slice(0, Math.max(limit * 2, 24));
+  const tierSplit = Math.min(pool.length, Math.max(6, Math.ceil(limit * 0.6)));
+  const topTier = pool.slice(0, tierSplit);
+  const restTier = pool.slice(tierSplit);
+
+  for (const arr of [topTier, restTier]) {
+    for (let i = arr.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(nextRand() * (i + 1));
+      const tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+    }
+  }
+
+  return [...topTier, ...restTier].slice(0, limit);
+}
+
+function dedupeTitles(items: NormalizedTitle[]): NormalizedTitle[] {
+  const seen = new Set<string>();
+  const out: NormalizedTitle[] = [];
+  for (const item of items) {
+    if (!item || !item.id || !item.title) continue;
+    const key = `${item.type}:${item.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+const CINEMETA_GENRE_MAP: Record<string, string> = {
+  action: "Action",
+  comedy: "Comedy",
+  "sci-fi": "Sci-Fi",
+  horror: "Horror",
+  drama: "Drama",
+  animation: "Animation",
+};
 
 function inferCategory(
   type: "movie" | "tv",
@@ -625,6 +684,32 @@ export async function proxyTmdbPath(
   }
 
   if (!hasLiveTmdbKey()) {
+    if (tmdbPath === "tv/popular" || tmdbPath === "tv/top_rated") {
+      const [tvTop, tvYear] = await Promise.all([
+        fetchCinemetaCatalog({ type: "series", catalog: "top" }),
+        fetchCinemetaCatalog({ type: "series", catalog: "year" }),
+      ]);
+      const combined = dedupeTitles(
+        [...tvYear, ...tvTop]
+          .filter((m) => m.poster || m.background)
+          .map(cinemetaItemToNormalizedTitle)
+      );
+      if (combined.length > 0) {
+        queueMicrotask(() => {
+          for (const item of combined.slice(0, 30)) {
+            upsertCachedTitle(item, { markHydrated: true });
+          }
+        });
+        const seed = searchParams.refresh
+          ? (Date.now() ^ Math.floor(Math.random() * 1_000_000)) >>> 0
+          : Math.floor(Date.now() / HOME_CACHE_TTL_MS);
+        return {
+          page: 1,
+          totalPages: 1,
+          results: rotateAndMixList(combined, seed, 24),
+        };
+      }
+    }
     return getSeedFallbackForPath(tmdbPath, searchParams);
   }
 
@@ -713,38 +798,111 @@ function getLocalCatalogRows(options: {
   });
 }
 
-export async function getHomeCatalog(): Promise<HomeCatalogData> {
+export async function getHomeCatalog(
+  options: { forceRefresh?: boolean } = {}
+): Promise<HomeCatalogData> {
   const now = Date.now();
-  if (homeCatalogCache && homeCatalogCache.expiresAt > now) {
+  const forceRefresh = Boolean(options.forceRefresh);
+  if (!forceRefresh && homeCatalogCache && homeCatalogCache.expiresAt > now) {
     return homeCatalogCache.data;
   }
-  if (homeCatalogInflight) {
+  if (!forceRefresh && homeCatalogInflight) {
     return homeCatalogInflight;
   }
 
+  const rotationSeed = forceRefresh
+    ? (now ^ Math.floor(Math.random() * 1_000_000)) >>> 0
+    : Math.floor(now / HOME_CACHE_TTL_MS);
+
   const run = async (): Promise<HomeCatalogData> => {
     if (!hasLiveTmdbKey()) {
-      const useSeed = true;
-      const trendingSeed = SEED_CATALOG.filter((i) =>
+      const [
+        movieTopRaw,
+        seriesTopRaw,
+        movieYearRaw,
+        seriesYearRaw,
+        ...genreCinemetaRaws
+      ] = await Promise.all([
+        fetchCinemetaCatalog({ type: "movie", catalog: "top" }),
+        fetchCinemetaCatalog({ type: "series", catalog: "top" }),
+        fetchCinemetaCatalog({ type: "movie", catalog: "year" }),
+        fetchCinemetaCatalog({ type: "series", catalog: "year" }),
+        ...HOME_GENRES.map((genre) =>
+          fetchCinemetaCatalog({
+            type: "movie",
+            catalog: "top",
+            genre: CINEMETA_GENRE_MAP[genre.slug] ?? genre.name,
+          })
+        ),
+      ]);
+
+      const toList = (items: typeof movieTopRaw) =>
+        dedupeTitles(
+          items
+            .filter((item) => Boolean(item.poster || item.background))
+            .map(cinemetaItemToNormalizedTitle)
+        );
+
+      const liveMovieTop = toList(movieTopRaw);
+      const liveSeriesTop = toList(seriesTopRaw);
+      const liveMovieYear = toList(movieYearRaw);
+      const liveSeriesYear = toList(seriesYearRaw);
+
+      const trendingPool = dedupeTitles(
+        interleaveArrays(liveMovieTop, liveSeriesTop)
+      );
+      const newReleasesPool = dedupeTitles(
+        interleaveArrays(liveMovieYear, liveSeriesYear)
+      ).sort((a, b) => Number(b.year || 0) - Number(a.year || 0));
+
+      const seedFallbackTrending = SEED_CATALOG.filter((i) =>
         i.bucket.includes("trending")
       ).map(stripSeedToNormalized);
-      const localTop = getLocalCatalogRows({ limit: 20 });
-      const trending =
-        trendingSeed.length > 0 && useSeed
-          ? trendingSeed
-          : localTop.slice(0, 16);
-      const newReleases = SEED_CATALOG.filter((i) =>
+      const seedFallbackNew = SEED_CATALOG.filter((i) =>
         i.bucket.includes("now_playing")
       ).map(stripSeedToNormalized);
-      const topTen = SEED_CATALOG.filter((i) => i.bucket.includes("top_ten"))
-        .slice(0, 10)
-        .map(stripSeedToNormalized);
+      const seedFallbackTopTen = SEED_CATALOG.filter((i) =>
+        i.bucket.includes("top_ten")
+      ).map(stripSeedToNormalized);
 
-      const billboard = [SEED_CATALOG[0], SEED_CATALOG[2], SEED_CATALOG[3]].map(
-        stripSeedToNormalized
-      );
+      const trending =
+        trendingPool.length >= 6
+          ? rotateAndMixList(trendingPool, rotationSeed + 11, 16)
+          : seedFallbackTrending;
 
-      const genreRows = HOME_GENRES.map((genre) => {
+      const newReleases =
+        newReleasesPool.length >= 6
+          ? rotateAndMixList(newReleasesPool, rotationSeed + 23, 15)
+          : seedFallbackNew;
+
+      const topTenPool = dedupeTitles([...newReleasesPool, ...trendingPool]);
+      const topTen =
+        topTenPool.length >= 10
+          ? rotateAndMixList(topTenPool, rotationSeed + 37, 10)
+          : seedFallbackTopTen.slice(0, 10);
+
+      const billboardPool = dedupeTitles([
+        ...newReleases.filter((x) => x.backdrop && x.overview),
+        ...trending.filter((x) => x.backdrop && x.overview),
+        ...newReleases,
+        ...trending,
+      ]);
+      const billboard =
+        billboardPool.length >= 3
+          ? rotateAndMixList(billboardPool, rotationSeed + 53, 3)
+          : [SEED_CATALOG[0], SEED_CATALOG[2], SEED_CATALOG[3]].map(
+              stripSeedToNormalized
+            );
+
+      const genreRows = HOME_GENRES.map((genre, idx) => {
+        const liveGenre = toList(genreCinemetaRaws[idx] ?? []);
+        if (liveGenre.length >= 4) {
+          return {
+            slug: genre.slug,
+            name: genre.name,
+            items: rotateAndMixList(liveGenre, rotationSeed + 71 + idx * 7, 15),
+          };
+        }
         const seedMatches = SEED_CATALOG.filter((item) =>
           item.bucket.includes(genre.slug as (typeof item.bucket)[number])
         ).map(stripSeedToNormalized);
@@ -758,6 +916,21 @@ export async function getHomeCatalog(): Promise<HomeCatalogData> {
         };
       });
 
+      const itemsToPersist = dedupeTitles([
+        ...billboard,
+        ...trending,
+        ...newReleases,
+        ...topTen,
+        ...genreRows.flatMap((g) => g.items.slice(0, 8)),
+      ]);
+      if (itemsToPersist.length > 0) {
+        queueMicrotask(() => {
+          for (const item of itemsToPersist) {
+            upsertCachedTitle(item, { markHydrated: true });
+          }
+        });
+      }
+
       const data: HomeCatalogData = {
         billboard,
         trending,
@@ -769,29 +942,47 @@ export async function getHomeCatalog(): Promise<HomeCatalogData> {
       return data;
     }
 
-    const [trendMoviesRaw, trendTvRaw, nowPlayingRaw, ...genreRaws] =
-      await Promise.all([
-        fetchRawTmdb("trending/movie/day", {}, 3600) as Promise<{
-          results: RawTmdbItem[];
-        }>,
-        fetchRawTmdb("trending/tv/day", {}, 3600) as Promise<{
-          results: RawTmdbItem[];
-        }>,
-        fetchRawTmdb("movie/now_playing", {}, 3600) as Promise<{
-          results: RawTmdbItem[];
-        }>,
-        ...HOME_GENRES.map(
-          (genre) =>
-            fetchRawTmdb(
-              "discover/movie",
-              {
-                with_genres: String(genre.movieGenreId),
-                sort_by: "popularity.desc",
-              },
-              3600
-            ) as Promise<{ results: RawTmdbItem[] }>
-        ),
-      ]);
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const discoverPage = String((rotationSeed % 2) + 1);
+
+    const [
+      trendMoviesRaw,
+      trendTvRaw,
+      nowPlayingRaw,
+      latestMoviesRaw,
+      ...genreRaws
+    ] = await Promise.all([
+      fetchRawTmdb("trending/movie/day", { page: discoverPage }, 300) as Promise<{
+        results: RawTmdbItem[];
+      }>,
+      fetchRawTmdb("trending/tv/day", { page: discoverPage }, 300) as Promise<{
+        results: RawTmdbItem[];
+      }>,
+      fetchRawTmdb("movie/now_playing", {}, 300) as Promise<{
+        results: RawTmdbItem[];
+      }>,
+      fetchRawTmdb(
+        "discover/movie",
+        {
+          sort_by: "primary_release_date.desc",
+          "primary_release_date.lte": todayStr,
+          "vote_count.gte": "15",
+        },
+        300
+      ).catch(() => ({ results: [] })) as Promise<{ results: RawTmdbItem[] }>,
+      ...HOME_GENRES.map(
+        (genre) =>
+          fetchRawTmdb(
+            "discover/movie",
+            {
+              with_genres: String(genre.movieGenreId),
+              sort_by: "popularity.desc",
+              page: discoverPage,
+            },
+            300
+          ) as Promise<{ results: RawTmdbItem[] }>
+      ),
+    ]);
 
     const trendMovies = (trendMoviesRaw.results ?? []).map((item) =>
       normalizeTmdbItem(item, "movie")
@@ -799,11 +990,21 @@ export async function getHomeCatalog(): Promise<HomeCatalogData> {
     const trendTv = (trendTvRaw.results ?? []).map((item) =>
       normalizeTmdbItem(item, "tv")
     );
-    const trending = interleaveArrays(trendMovies, trendTv).slice(0, 16);
-    const newReleases = (nowPlayingRaw.results ?? [])
-      .map((item) => normalizeTmdbItem(item, "movie"))
-      .slice(0, 15);
-    const topTen = trending.slice(0, 10);
+    const trending = rotateAndMixList(
+      dedupeTitles(interleaveArrays(trendMovies, trendTv)),
+      rotationSeed + 11,
+      16
+    );
+    const newReleasesPool = dedupeTitles([
+      ...(latestMoviesRaw.results ?? []).map((item) =>
+        normalizeTmdbItem(item, "movie")
+      ),
+      ...(nowPlayingRaw.results ?? []).map((item) =>
+        normalizeTmdbItem(item, "movie")
+      ),
+    ]);
+    const newReleases = rotateAndMixList(newReleasesPool, rotationSeed + 23, 15);
+    const topTen = rotateAndMixList(trending, rotationSeed + 37, 10);
 
     const billboardBase = trending.slice(0, 3);
     const billboard = await Promise.all(
@@ -816,9 +1017,13 @@ export async function getHomeCatalog(): Promise<HomeCatalogData> {
     const genreRows = HOME_GENRES.map((genre, idx) => ({
       slug: genre.slug,
       name: genre.name,
-      items: (genreRaws[idx]?.results ?? [])
-        .map((item) => normalizeTmdbItem(item, "movie"))
-        .slice(0, 15),
+      items: rotateAndMixList(
+        (genreRaws[idx]?.results ?? []).map((item) =>
+          normalizeTmdbItem(item, "movie")
+        ),
+        rotationSeed + 71 + idx * 7,
+        15
+      ),
     }));
 
     // Defer SQLite cache writes so the initial page render returns immediately
@@ -838,6 +1043,10 @@ export async function getHomeCatalog(): Promise<HomeCatalogData> {
     homeCatalogCache = { expiresAt: Date.now() + HOME_CACHE_TTL_MS, data };
     return data;
   };
+
+  if (forceRefresh) {
+    return run();
+  }
 
   homeCatalogInflight = run().finally(() => {
     homeCatalogInflight = null;
@@ -903,8 +1112,30 @@ export async function getTitleDetail(
         return result;
       }
 
-      // Never 404 a title present in the local ingested catalog (even unhydrated)
+      // If cached row has an IMDb ID and needs richer overview/cast/images, enrich via Cinemeta
       if (cachedRow) {
+        if (cachedRow.imdbId && (!cachedRow.overview || !cachedRow.backdrop)) {
+          const cineEnriched = await fetchCinemetaTitleDetail(
+            type,
+            cachedRow.imdbId
+          ).catch(() => null);
+          if (cineEnriched) {
+            const merged: NormalizedTitleDetail = {
+              ...cineEnriched,
+              id: cachedRow.id,
+              similar: getLocalCatalogRows({
+                category: cineEnriched.category || cachedRow.category || type,
+                limit: 8,
+              }).filter((x) => !(x.id === cachedRow.id && x.type === cachedRow.type)),
+            };
+            titleDetailCache.set(cacheKey, {
+              expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
+              data: merged,
+            });
+            return merged;
+          }
+        }
+
         const sameCategorySimilar = getLocalCatalogRows({
           category: cachedRow.category || type,
           limit: 8,
@@ -925,6 +1156,34 @@ export async function getTitleDetail(
           data: result,
         });
         return result;
+      }
+
+      // Live Braflix/Cinemeta lookup when title is absent from SQLite (e.g. cold serverless instance)
+      const braflix = await fetchBraflixMeta(type, String(tmdbId)).catch(() => ({
+        status: 500,
+        media: null,
+      }));
+      if (braflix.media?.imdbId) {
+        const cine = await fetchCinemetaTitleDetail(
+          type,
+          braflix.media.imdbId
+        ).catch(() => null);
+        if (cine) {
+          const merged: NormalizedTitleDetail = {
+            ...cine,
+            id: braflix.media.tmdbId || tmdbId,
+            title: braflix.media.title || cine.title,
+            year: braflix.media.year || cine.year,
+            poster: cine.poster || braflix.media.poster || null,
+            backdrop: cine.backdrop || braflix.media.backdrop || null,
+          };
+          queueMicrotask(() => upsertCachedTitle(merged, { markHydrated: true }));
+          titleDetailCache.set(cacheKey, {
+            expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
+            data: merged,
+          });
+          return merged;
+        }
       }
 
       return null;
@@ -1107,20 +1366,52 @@ export function searchTitles(
 export async function getGenreTitles(
   movieGenreId: number,
   tvGenreId: number,
-  slug?: string
+  slug?: string,
+  options: { forceRefresh?: boolean } = {}
 ): Promise<NormalizedTitle[]> {
   const cacheKey = `${movieGenreId}:${tvGenreId}:${slug || ""}`;
   const now = Date.now();
-  const cached = genreTitlesCache.get(cacheKey);
+  const forceRefresh = Boolean(options.forceRefresh);
+  const cached = !forceRefresh ? genreTitlesCache.get(cacheKey) : undefined;
   if (cached && cached.expiresAt > now) {
     return cached.data;
   }
 
-  const inflight = genreTitlesInflight.get(cacheKey);
+  const inflight = !forceRefresh ? genreTitlesInflight.get(cacheKey) : undefined;
   if (inflight) return inflight;
+
+  const rotationSeed = forceRefresh
+    ? (now ^ Math.floor(Math.random() * 1_000_000)) >>> 0
+    : Math.floor(now / GENRE_CACHE_TTL_MS);
 
   const task = (async (): Promise<NormalizedTitle[]> => {
     if (!hasLiveTmdbKey()) {
+      const genreLabel = (slug && CINEMETA_GENRE_MAP[slug]) || slug || "";
+      if (genreLabel) {
+        const [movieRaw, seriesRaw] = await Promise.all([
+          fetchCinemetaCatalog({ type: "movie", catalog: "top", genre: genreLabel }),
+          fetchCinemetaCatalog({ type: "series", catalog: "top", genre: genreLabel }),
+        ]);
+        const live = dedupeTitles(
+          interleaveArrays(movieRaw, seriesRaw)
+            .filter((item) => Boolean(item.poster || item.background))
+            .map(cinemetaItemToNormalizedTitle)
+        );
+        if (live.length > 0) {
+          queueMicrotask(() => {
+            for (const item of live.slice(0, 24)) {
+              upsertCachedTitle(item, { markHydrated: true });
+            }
+          });
+          const rotated = rotateAndMixList(live, rotationSeed, 24);
+          genreTitlesCache.set(cacheKey, {
+            expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
+            data: rotated,
+          });
+          return rotated;
+        }
+      }
+
       const filtered = SEED_CATALOG.filter(
         (item) =>
           (slug && item.bucket.includes(slug as (typeof item.bucket)[number])) ||
@@ -1137,23 +1428,38 @@ export async function getGenreTitles(
       return result;
     }
 
+    const discoverPage = String((rotationSeed % 2) + 1);
     const [movieRaw, tvRaw] = await Promise.all([
       fetchRawTmdb(
         "discover/movie",
-        { with_genres: String(movieGenreId), sort_by: "popularity.desc" },
-        3600
+        {
+          with_genres: String(movieGenreId),
+          sort_by: "popularity.desc",
+          page: discoverPage,
+        },
+        300
       ) as Promise<{ results: RawTmdbItem[] }>,
       fetchRawTmdb(
         "discover/tv",
-        { with_genres: String(tvGenreId), sort_by: "popularity.desc" },
-        3600
+        {
+          with_genres: String(tvGenreId),
+          sort_by: "popularity.desc",
+          page: discoverPage,
+        },
+        300
       ) as Promise<{ results: RawTmdbItem[] }>,
     ]);
 
-    const result = interleaveArrays(
-      (movieRaw.results ?? []).map((i) => normalizeTmdbItem(i, "movie")),
-      (tvRaw.results ?? []).map((i) => normalizeTmdbItem(i, "tv"))
-    ).slice(0, 24);
+    const result = rotateAndMixList(
+      dedupeTitles(
+        interleaveArrays(
+          (movieRaw.results ?? []).map((i) => normalizeTmdbItem(i, "movie")),
+          (tvRaw.results ?? []).map((i) => normalizeTmdbItem(i, "tv"))
+        )
+      ),
+      rotationSeed,
+      24
+    );
     genreTitlesCache.set(cacheKey, {
       expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
       data: result,
@@ -1162,6 +1468,10 @@ export async function getGenreTitles(
   })().finally(() => {
     genreTitlesInflight.delete(cacheKey);
   });
+
+  if (forceRefresh) {
+    return task;
+  }
 
   genreTitlesInflight.set(cacheKey, task);
   return task;
