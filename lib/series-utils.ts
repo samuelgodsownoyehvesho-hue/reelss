@@ -142,6 +142,59 @@ export function estimateDataSaver360Label(
   return `Est. ~${mb} MB · Data Saver <= 200 MB`;
 }
 
+export function buildSafeMediaDownloadFilename(options: {
+  title: string;
+  tag?: string;
+  ext: "mp4" | "mkv" | "zip";
+  type?: "movie" | "tv";
+  se?: number;
+  ep?: number;
+}): string {
+  const epTag =
+    options.type === "tv" && options.se && options.se > 0 && options.ep && options.ep > 0
+      ? ` ${formatSeriesEpisodeCode(options.se, options.ep)}`
+      : "";
+  const tagPart = options.tag ? ` ${options.tag}` : "";
+  const raw = `${options.title}${epTag}${tagPart}`.replace(/\.(mp4|mkv|zip|webm)$/i, "");
+  const cleaned = raw
+    .replace(/\.\.+/g, " ")
+    .replace(/[^A-Za-z0-9 ._-]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s_-]+/, "")
+    .trim()
+    .slice(0, 116)
+    .trim();
+  return `${cleaned || "moviebox-video"}.${options.ext}`;
+}
+
+export function pickDataSaverSourceLink(
+  links: MovieboxLinkItem[]
+): MovieboxLinkItem | null {
+  if (!Array.isArray(links) || links.length === 0) return null;
+  const small360 = links
+    .filter(
+      (l) =>
+        l.resolution > 0 &&
+        l.resolution <= 360 &&
+        l.size > 0 &&
+        l.size <= STRICT_DATA_SAVER_MAX_BYTES
+    )
+    .sort((a, b) => b.resolution - a.resolution || a.size - b.size)[0];
+  if (small360) return small360;
+
+  const rank = (l: MovieboxLinkItem): number => {
+    let score = 0;
+    if (l.direct) score += 1000;
+    if (l.resolution === 480) score += 500;
+    else if (l.resolution === 720) score += 400;
+    else if (l.resolution === 360) score += 300;
+    else if (l.resolution === 1080) score += 200;
+    else if (l.resolution > 0) score += 100 - Math.abs(480 - l.resolution) / 20;
+    return score;
+  };
+  return [...links].sort((a, b) => rank(b) - rank(a))[0] ?? null;
+}
+
 export function buildDataSaver360Href(options: {
   format: "mp4" | "mkv";
   type: "movie" | "tv";
@@ -152,6 +205,9 @@ export function buildDataSaver360Href(options: {
   ep?: number;
   absEp?: number;
   durationSeconds?: number | null;
+  u?: string;
+  c?: string;
+  size?: number;
 }): string {
   const params = new URLSearchParams({
     format: options.format,
@@ -169,6 +225,11 @@ export function buildDataSaver360Href(options: {
   }
   if (options.durationSeconds && options.durationSeconds > 0) {
     params.set("duration", String(Math.round(options.durationSeconds)));
+  }
+  if (options.u) params.set("u", options.u);
+  if (options.c) params.set("c", options.c);
+  if (options.size && options.size > 0) {
+    params.set("size", String(Math.round(options.size)));
   }
   return `/api/datasaver?${params.toString()}`;
 }

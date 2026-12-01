@@ -51,11 +51,11 @@ function resolveStaticFfmpegViaRequire(): string | null {
 function resolveCandidatePaths(): string[] {
   const candidates: Array<string | null | undefined> = [
     process.env.FFMPEG_PATH?.trim(),
-    resolveStaticFfmpegViaRequire(),
-    path.join(process.cwd(), "node_modules", "ffmpeg-static", "ffmpeg"),
     "/usr/bin/ffmpeg",
     "/usr/local/bin/ffmpeg",
     "ffmpeg",
+    resolveStaticFfmpegViaRequire(),
+    path.join(process.cwd(), "node_modules", "ffmpeg-static", "ffmpeg"),
   ];
 
   const seen = new Set<string>();
@@ -66,6 +66,11 @@ function resolveCandidatePaths(): string[] {
     out.push(cand);
   }
   return out;
+}
+
+export function isStaticFfmpegBinary(binPath: string | null | undefined): boolean {
+  if (!binPath) return false;
+  return binPath.includes("ffmpeg-static");
 }
 
 function testFfmpegBinary(binPath: string): { ok: true; version: string } | { ok: false; error: string } {
@@ -252,7 +257,7 @@ export function buildFfmpegDataSaverArgs(options: {
   args.push("-i", options.inputUrl);
 
   if (options.plan.strategy === "remux") {
-    args.push("-threads", "2", "-c", "copy");
+    args.push("-threads", "0", "-c", "copy");
   } else {
     args.push(
       "-map",
@@ -264,7 +269,7 @@ export function buildFfmpegDataSaverArgs(options: {
       "-c:v",
       "libx264",
       "-preset",
-      "veryfast",
+      "ultrafast",
       "-tune",
       "zerolatency",
       "-g",
@@ -282,7 +287,7 @@ export function buildFfmpegDataSaverArgs(options: {
       "-bufsize",
       `${options.plan.bufsizeKbps}k`,
       "-threads",
-      "2",
+      "0",
       "-c:a",
       "aac",
       "-b:a",

@@ -3,13 +3,18 @@ import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { Readable } from "node:stream";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
 import next from "next";
+import { openMovieboxRelayResponse } from "./lib/moviebox-relay-core";
+import {
+  MAX_BUFFERED_CONTENT_LENGTH_BYTES,
+  resolveSafeStreamContentLength,
+} from "./lib/stream-headers";
 
 const require = createRequire(import.meta.url);
 
-const MAX_BUFFERED_CONTENT_LENGTH_BYTES = 4 * 1024 * 1024;
 const STREAMING_API_PREFIXES = [
   "/api/download",
   "/api/stream",
@@ -19,24 +24,6 @@ const STREAMING_API_PREFIXES = [
   "/api/file",
   "/api/batch-zip",
 ];
-
-function resolveSafeStreamContentLength(
-  rawLength: string | number | null | undefined,
-  maxFixedBytes: number = MAX_BUFFERED_CONTENT_LENGTH_BYTES
-): string | null {
-  if (rawLength === null || rawLength === undefined) return null;
-  const parsed =
-    typeof rawLength === "number"
-      ? rawLength
-      : typeof rawLength === "string" && /^\d+$/.test(rawLength.trim())
-        ? Number.parseInt(rawLength.trim(), 10)
-        : Number.NaN;
-
-  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > maxFixedBytes) {
-    return null;
-  }
-  return String(Math.floor(parsed));
-}
 
 function verifyFfmpegAtStartup(): {
   available: boolean;
@@ -58,11 +45,11 @@ function verifyFfmpegAtStartup(): {
     new Set(
       [
         process.env.FFMPEG_PATH?.trim(),
-        staticPath,
-        path.join(process.cwd(), "node_modules", "ffmpeg-static", "ffmpeg"),
         "/usr/bin/ffmpeg",
         "/usr/local/bin/ffmpeg",
         "ffmpeg",
+        staticPath,
+        path.join(process.cwd(), "node_modules", "ffmpeg-static", "ffmpeg"),
       ].filter((v): v is string => Boolean(v))
     )
   );
@@ -142,6 +129,143 @@ function shouldStripContentLength(
       MAX_BUFFERED_CONTENT_LENGTH_BYTES
     ) === null
   );
+}
+
+function applySafeStreamContentLength(
+  res: Response,
+  rawLength: string | number | null | undefined
+): void {
+  res.removeHeader("Content-Length");
+  const safeLen = resolveSafeStreamContentLength(rawLength);
+  if (safeLen) {
+    res.setHeader("Content-Length", safeLen);
+  }
+}
+
+function pipeWebBodyToResponse(
+  body: ReadableStream<Uint8Array>,
+  res: Response,
+  onCleanup?: () => void
+): void {
+  const readable = Readable.fromWeb(
+    body as unknown as import("node:stream/web").ReadableStream
+  );
+  let cleaned = false;
+  const finishCleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      onCleanup?.();
+    } catch {
+      // ignore cleanup failures
+    }
+  };
+  readable.on("error", () => {
+    if (!res.headersSent) {
+      res.status(502).json({ error: "Upstream stream failed", code: 502 });
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+    finishCleanup();
+  });
+  res.on("close", () => {
+    if (!res.writableFinished && !readable.destroyed) {
+      readable.destroy();
+    }
+    finishCleanup();
+  });
+  res.on("finish", finishCleanup);
+  if (!res.headersSent && typeof res.flushHeaders === "function") {
+    res.flushHeaders();
+  }
+  readable.pipe(res);
+}
+
+async function handleDirectRelayRoute(
+  req: Request,
+  res: Response,
+  mode: "stream" | "download"
+): Promise<void> {
+  const upstreamAbort = new AbortController();
+  const onDisconnect = () => {
+    if (!res.writableFinished) {
+      upstreamAbort.abort();
+    }
+  };
+  res.on("close", onDisconnect);
+  const unwatch = () => {
+    res.off("close", onDisconnect);
+  };
+
+  try {
+    const parsedUrl = new URL(req.originalUrl, "http://localhost");
+    const opened = await openMovieboxRelayResponse({
+      searchParams: parsedUrl.searchParams,
+      method: req.method,
+      rangeHeader: req.header("range") || null,
+      mode,
+      signal: upstreamAbort.signal,
+    });
+
+    if (!opened.ok) {
+      unwatch();
+      upstreamAbort.abort();
+      if (!res.headersSent) {
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        res.setHeader("Cache-Control", "no-store");
+        res.status(opened.status).json({
+          error: opened.error,
+          code: opened.status,
+        });
+      }
+      return;
+    }
+
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Content-Type", opened.contentType);
+    if (opened.disposition) {
+      res.setHeader("Content-Disposition", opened.disposition);
+    }
+    res.setHeader("Cache-Control", "no-store, no-transform");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Accept-Ranges", opened.acceptRanges);
+    if (opened.contentRange) {
+      res.setHeader("Content-Range", opened.contentRange);
+    }
+
+    if (opened.isHead) {
+      void opened.upstreamRes.body?.cancel().catch(() => {});
+      unwatch();
+      res.status(200);
+      if (opened.safeContentLength) {
+        res.setHeader("Content-Length", opened.safeContentLength);
+      }
+      res.end();
+      return;
+    }
+
+    res.status(opened.status);
+    if (opened.status === 206) {
+      applySafeStreamContentLength(res, opened.safeContentLength);
+    } else {
+      res.removeHeader("Content-Length");
+    }
+
+    pipeWebBodyToResponse(opened.upstreamRes.body!, res, unwatch);
+  } catch {
+    unwatch();
+    upstreamAbort.abort();
+    if (!res.headersSent) {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.status(502).json({
+        error: "Upstream media relay failed",
+        code: 502,
+      });
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  }
 }
 
 async function startServer() {
@@ -354,6 +478,10 @@ async function startServer() {
       reasonOrHeaders?: string | http.OutgoingHttpHeaders | http.OutgoingHttpHeader[],
       maybeHeaders?: http.OutgoingHttpHeaders | http.OutgoingHttpHeader[]
     ) => {
+      const shouldFlushNow =
+        req.method.toUpperCase() === "GET" &&
+        (statusCode === 200 || statusCode === 206);
+
       if (
         typeof reasonOrHeaders === "object" &&
         reasonOrHeaders !== null &&
@@ -362,7 +490,17 @@ async function startServer() {
         const cleanedHeaders: http.OutgoingHttpHeaders = { ...reasonOrHeaders };
         prepareFinalHeaders(statusCode, cleanedHeaders);
         headersFlushed = true;
-        return origWriteHead(statusCode, cleanedHeaders);
+        const ret = origWriteHead(statusCode, cleanedHeaders);
+        const ct = String(
+          cleanedHeaders["content-type"] ??
+            cleanedHeaders["Content-Type"] ??
+            res.getHeader("content-type") ??
+            ""
+        ).toLowerCase();
+        if (shouldFlushNow && !ct.includes("application/json")) {
+          origFlushHeaders();
+        }
+        return ret;
       }
 
       if (
@@ -374,16 +512,31 @@ async function startServer() {
         const cleanedHeaders: http.OutgoingHttpHeaders = { ...maybeHeaders };
         prepareFinalHeaders(statusCode, cleanedHeaders);
         headersFlushed = true;
-        return origWriteHead(statusCode, reasonOrHeaders, cleanedHeaders);
+        const ret = origWriteHead(statusCode, reasonOrHeaders, cleanedHeaders);
+        const ct = String(
+          cleanedHeaders["content-type"] ??
+            cleanedHeaders["Content-Type"] ??
+            res.getHeader("content-type") ??
+            ""
+        ).toLowerCase();
+        if (shouldFlushNow && !ct.includes("application/json")) {
+          origFlushHeaders();
+        }
+        return ret;
       }
 
       prepareFinalHeaders(statusCode);
       headersFlushed = true;
-      return origWriteHead(
+      const ret = origWriteHead(
         statusCode,
         reasonOrHeaders as string,
         maybeHeaders as http.OutgoingHttpHeaders
       );
+      const ct = String(res.getHeader("content-type") ?? "").toLowerCase();
+      if (shouldFlushNow && !ct.includes("application/json")) {
+        origFlushHeaders();
+      }
+      return ret;
     }) as typeof res.writeHead;
 
     res.write = ((
@@ -418,6 +571,20 @@ async function startServer() {
     }) as typeof res.end;
 
     nextFn();
+  });
+
+  // Direct Express streaming routes bypass NextResponse body buffering on Cloud Run
+  app.head("/api/download", (req: Request, res: Response) => {
+    void handleDirectRelayRoute(req, res, "download");
+  });
+  app.get("/api/download", (req: Request, res: Response) => {
+    void handleDirectRelayRoute(req, res, "download");
+  });
+  app.head("/api/stream", (req: Request, res: Response) => {
+    void handleDirectRelayRoute(req, res, "stream");
+  });
+  app.get("/api/stream", (req: Request, res: Response) => {
+    void handleDirectRelayRoute(req, res, "stream");
   });
 
   app.use((req: Request, res: Response) => {

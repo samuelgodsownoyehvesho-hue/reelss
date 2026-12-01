@@ -13,6 +13,7 @@ import {
 import type { MovieboxLinkItem } from "@/lib/moviebox";
 import {
   buildDataSaver360Href,
+  buildSafeMediaDownloadFilename,
   formatByteSizeLabel,
   formatSeriesEpisodeCode,
   selectBatchLinkByPreference,
@@ -20,6 +21,7 @@ import {
   type SeriesEpisodeInfo,
   type SeriesSeasonInfo,
 } from "@/lib/series-utils";
+import { preflightAndTriggerDownload } from "@/lib/client-download";
 
 const EPISODE_PAGE_SIZE = 50;
 
@@ -65,6 +67,8 @@ export function SeriesBatchPanel({
   );
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchSummary, setBatchSummary] = useState<string | null>(null);
+  const [zipVerifying, setZipVerifying] = useState(false);
+  const [zipError, setZipError] = useState<string | null>(null);
   const abortBatchRef = useRef<AbortController | null>(null);
 
   // Sync initial viewTab when seasons first populate if current tab isn't present
@@ -162,16 +166,39 @@ export function SeriesBatchPanel({
     setBatchSummary(null);
   };
 
-  const triggerNativeAnchorDownload = useCallback((url: string, filename: string) => {
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = filename;
-    anchor.rel = "noopener noreferrer";
-    anchor.style.display = "none";
-    document.body.appendChild(anchor);
-    anchor.click();
-    document.body.removeChild(anchor);
-  }, []);
+  const handlePreflightAnchorDownload = useCallback(
+    async (
+      key: string,
+      url: string,
+      filename: string,
+      se: number,
+      ep: number,
+      fallbackRefresh?: () => Promise<string | null>
+    ) => {
+      setEpStates((prev) => ({
+        ...prev,
+        [key]: { ...prev[key], status: "downloading", error: undefined },
+      }));
+      const result = await preflightAndTriggerDownload({
+        url,
+        filename,
+        onRefreshUrl: fallbackRefresh,
+      });
+      if (!result.ok) {
+        setEpStates((prev) => ({
+          ...prev,
+          [key]: { status: "error", error: result.error },
+        }));
+      } else {
+        setEpStates((prev) => ({
+          ...prev,
+          [key]: { ...prev[key], status: "done" },
+        }));
+      }
+      return result.ok;
+    },
+    []
+  );
 
   const resolveSingleEpisode = useCallback(async (
     se: number,
@@ -261,11 +288,22 @@ export function SeriesBatchPanel({
       }
 
       if (autoDownload) {
-        const code = formatSeriesEpisodeCode(se, ep);
-        triggerNativeAnchorDownload(
-          resolvedLink.downloadUrl,
-          `${title} ${code} ${resolvedLink.quality}.mp4`
-        );
+        const epFilename = buildSafeMediaDownloadFilename({
+          title,
+          tag: resolvedLink.quality,
+          ext: "mp4",
+          type: "tv",
+          se,
+          ep,
+        });
+        const probe = await preflightAndTriggerDownload({
+          url: resolvedLink.downloadUrl,
+          filename: epFilename,
+          signal,
+        });
+        if (!probe.ok) {
+          throw new Error(probe.error);
+        }
       }
 
       setEpStates((prev) => ({
@@ -287,7 +325,7 @@ export function SeriesBatchPanel({
       }));
       return null;
     }
-  }, [id, pref, seasonOffsetMap, title, triggerNativeAnchorDownload, year]);
+  }, [id, pref, seasonOffsetMap, title, year]);
 
   const handleBatchMp4Download = async () => {
     if (selectedEpisodesList.length === 0 || batchRunning) return;
@@ -345,14 +383,27 @@ export function SeriesBatchPanel({
         [item.key]: { status: "downloading", link: item.link },
       }));
 
-      triggerNativeAnchorDownload(
-        item.link.downloadUrl,
-        `${title} ${item.code} ${item.link.quality}.mp4`
-      );
+      const [sePart, epPart] = item.key.split(":").map(Number);
+      const epFilename = buildSafeMediaDownloadFilename({
+        title,
+        tag: item.link.quality,
+        ext: "mp4",
+        type: "tv",
+        se: sePart,
+        ep: epPart,
+      });
+
+      const dlRes = await preflightAndTriggerDownload({
+        url: item.link.downloadUrl,
+        filename: epFilename,
+        signal: controller.signal,
+      });
 
       setEpStates((prev) => ({
         ...prev,
-        [item.key]: { status: "done", link: item.link },
+        [item.key]: dlRes.ok
+          ? { status: "done", link: item.link }
+          : { status: "error", link: item.link, error: dlRes.error },
       }));
 
       if (i + 1 < resolvedItems.length) {
@@ -411,6 +462,33 @@ export function SeriesBatchPanel({
     pref,
     year,
   ]);
+
+  const batchZipFilename = useMemo(() => {
+    const archiveLabel =
+      effectiveViewTab !== "all" && allVisibleSelected && selectedEpisodesList.length === visibleEpisodes.length
+        ? `${title} Season ${effectiveViewTab}`
+        : `${title} (${selectedEpisodesList.length} Episodes)`;
+    return buildSafeMediaDownloadFilename({
+      title: archiveLabel,
+      ext: "zip",
+    });
+  }, [effectiveViewTab, allVisibleSelected, selectedEpisodesList.length, visibleEpisodes.length, title]);
+
+  const handleBatchZipClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!batchZipHref) return;
+    e.preventDefault();
+    if (zipVerifying) return;
+    setZipError(null);
+    setZipVerifying(true);
+    const result = await preflightAndTriggerDownload({
+      url: batchZipHref,
+      filename: batchZipFilename,
+    });
+    setZipVerifying(false);
+    if (!result.ok) {
+      setZipError(result.error);
+    }
+  };
 
   return (
     <section
@@ -590,11 +668,20 @@ export function SeriesBatchPanel({
             {batchZipHref ? (
               <a
                 href={batchZipHref}
-                download
+                download={batchZipFilename}
+                onClick={(e) => void handleBatchZipClick(e)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/20 whitespace-nowrap shrink-0 transition-colors"
               >
-                <FileArchive className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Download .zip ({selectedEpisodesList.length})</span>
+                {zipVerifying ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <FileArchive className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {zipVerifying
+                    ? "Checking .zip..."
+                    : `Download .zip (${selectedEpisodesList.length})`}
+                </span>
               </a>
             ) : selectedEpisodesList.length > 25 ? (
               <span className="text-[11px] text-white/50">
@@ -602,6 +689,15 @@ export function SeriesBatchPanel({
               </span>
             ) : null}
           </div>
+        </div>
+      )}
+
+      {zipError && (
+        <div
+          role="alert"
+          className="px-6 py-2 bg-amber-500/10 border-b border-white/10 text-xs font-medium text-amber-300"
+        >
+          {zipError}
         </div>
       )}
 
@@ -648,6 +744,7 @@ export function SeriesBatchPanel({
                 onToggle={toggleEpisode}
                 onSelectEpisode={onSelectEpisode}
                 onResolveEpisode={resolveSingleEpisode}
+                onPreflightDownload={handlePreflightAnchorDownload}
               />
             );
           })}
@@ -706,6 +803,14 @@ interface SeriesEpisodeRowProps {
     signal?: AbortSignal,
     autoDownload?: boolean
   ) => Promise<MovieboxLinkItem | null>;
+  onPreflightDownload: (
+    key: string,
+    url: string,
+    filename: string,
+    se: number,
+    ep: number,
+    fallbackRefresh?: () => Promise<string | null>
+  ) => Promise<boolean>;
 }
 
 const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
@@ -720,8 +825,10 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
   onToggle,
   onSelectEpisode,
   onResolveEpisode,
+  onPreflightDownload,
 }: SeriesEpisodeRowProps) {
   const code = formatSeriesEpisodeCode(ep.season, ep.episode);
+  const key = episodeKey(ep.season, ep.episode);
 
   const dataSaverEpMp4 = useMemo(
     () =>
@@ -753,6 +860,45 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
         durationSeconds: ep.runtime ? ep.runtime * 60 : null,
       }),
     [id, title, year, ep.season, ep.episode, absEp, ep.runtime]
+  );
+
+  const dsMp4Filename = useMemo(
+    () =>
+      buildSafeMediaDownloadFilename({
+        title,
+        tag: "360p DataSaver",
+        ext: "mp4",
+        type: "tv",
+        se: ep.season,
+        ep: ep.episode,
+      }),
+    [title, ep.season, ep.episode]
+  );
+
+  const dsMkvFilename = useMemo(
+    () =>
+      buildSafeMediaDownloadFilename({
+        title,
+        tag: "360p DataSaver",
+        ext: "mkv",
+        type: "tv",
+        se: ep.season,
+        ep: ep.episode,
+      }),
+    [title, ep.season, ep.episode]
+  );
+
+  const resolvedMp4Filename = useMemo(
+    () =>
+      buildSafeMediaDownloadFilename({
+        title,
+        tag: state?.link?.quality || "MP4",
+        ext: "mp4",
+        type: "tv",
+        se: ep.season,
+        ep: ep.episode,
+      }),
+    [title, state?.link?.quality, ep.season, ep.episode]
   );
 
   return (
@@ -821,18 +967,48 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
           <>
             <a
               href={state.link.downloadUrl}
-              download
+              download={resolvedMp4Filename}
+              onClick={(e) => {
+                e.preventDefault();
+                void onPreflightDownload(
+                  key,
+                  state.link!.downloadUrl,
+                  resolvedMp4Filename,
+                  ep.season,
+                  ep.episode,
+                  async () => {
+                    const fresh = await onResolveEpisode(ep.season, ep.episode, undefined, false);
+                    return fresh?.downloadUrl ?? null;
+                  }
+                );
+              }}
               aria-label={`Download ${code} ${state.link.quality} MP4 (${state.link.sizeLabel})`}
               className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#E50914] px-3 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
             >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              {state.status === "downloading" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
               <span>
-                {state.link.quality} ({state.link.sizeLabel})
+                {state.status === "downloading"
+                  ? "Checking..."
+                  : `${state.link.quality} (${state.link.sizeLabel})`}
               </span>
             </a>
             <a
               href={dataSaverEpMkv}
-              download
+              download={dsMkvFilename}
+              onClick={(e) => {
+                e.preventDefault();
+                void onPreflightDownload(
+                  key,
+                  dataSaverEpMkv,
+                  dsMkvFilename,
+                  ep.season,
+                  ep.episode
+                );
+              }}
               aria-label={`Download ${code} 360p Data Saver MKV (<= 200 MB)`}
               className="inline-flex h-8 items-center rounded-md bg-white/10 px-2.5 text-xs font-semibold text-white/85 hover:bg-white/20 whitespace-nowrap shrink-0"
             >
@@ -843,17 +1019,19 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
           <>
             <button
               type="button"
-              disabled={state?.status === "resolving"}
+              disabled={state?.status === "resolving" || state?.status === "downloading"}
               onClick={() =>
                 void onResolveEpisode(ep.season, ep.episode, undefined, true)
               }
               aria-label={`Download ${code} MP4`}
               className="inline-flex h-8 items-center gap-1.5 rounded-md bg-white/10 px-3 text-xs font-semibold text-white hover:bg-[#E50914] disabled:opacity-60 whitespace-nowrap shrink-0 transition-colors"
             >
-              {state?.status === "resolving" ? (
+              {state?.status === "resolving" || state?.status === "downloading" ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  <span>Resolving...</span>
+                  <span>
+                    {state.status === "downloading" ? "Checking..." : "Resolving..."}
+                  </span>
                 </>
               ) : (
                 <>
@@ -864,7 +1042,17 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
             </button>
             <a
               href={dataSaverEpMp4}
-              download
+              download={dsMp4Filename}
+              onClick={(e) => {
+                e.preventDefault();
+                void onPreflightDownload(
+                  key,
+                  dataSaverEpMp4,
+                  dsMp4Filename,
+                  ep.season,
+                  ep.episode
+                );
+              }}
               aria-label={`Download ${code} 360p Data Saver MP4 (<= 200 MB)`}
               title="Data Saver 360p MP4 (<= 200 MB max)"
               className="inline-flex h-8 items-center rounded-md bg-[#262626] px-2.5 text-xs font-semibold text-emerald-300 hover:bg-[#333] whitespace-nowrap shrink-0"

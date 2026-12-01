@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildFfmpegDataSaverArgs,
   computeDataSaver360Plan,
+  isStaticFfmpegBinary,
   selectSourceForDataSaver360,
   STRICT_DATA_SAVER_MAX_BYTES,
   verifyFfmpegStartup,
@@ -17,11 +18,13 @@ import {
   shouldIncludeContentLength,
 } from "./stream-headers";
 
-test("verifyFfmpegStartup locates and verifies executable FFmpeg binary (ffmpeg-static / FFMPEG_PATH)", () => {
+test("verifyFfmpegStartup locates and verifies executable FFmpeg binary (system / ffmpeg-static / FFMPEG_PATH)", () => {
   const status = verifyFfmpegStartup(true);
   assert.equal(status.available, true);
   assert.ok(status.path && status.path.length > 0);
   assert.ok(status.version && status.version.toLowerCase().includes("ffmpeg"));
+  assert.equal(isStaticFfmpegBinary("/usr/bin/ffmpeg"), false);
+  assert.equal(isStaticFfmpegBinary("/app/node_modules/ffmpeg-static/ffmpeg"), true);
 });
 
 test("computeDataSaver360Plan uses passthrough/remux if upstream 360p <= 200 MB, otherwise strict <= 200 MB VBV transcode", () => {
@@ -72,7 +75,7 @@ test("computeDataSaver360Plan uses passthrough/remux if upstream 360p <= 200 MB,
   }
 });
 
-test("buildFfmpegDataSaverArgs configures 360p scaling, libx264 veryfast, AAC, and fragmented MP4 / MKV", () => {
+test("buildFfmpegDataSaverArgs configures 360p scaling, libx264 ultrafast, AAC, and fragmented MP4 / MKV", () => {
   const mp4Plan = computeDataSaver360Plan({
     durationSeconds: 7200,
     format: "mp4",
@@ -85,7 +88,7 @@ test("buildFfmpegDataSaverArgs configures 360p scaling, libx264 veryfast, AAC, a
   });
   assert.ok(mp4Args.includes("scale=-2:360:flags=fast_bilinear"));
   assert.ok(mp4Args.includes("frag_keyframe+empty_moov+default_base_moof"));
-  assert.ok(mp4Args.includes("veryfast"));
+  assert.ok(mp4Args.includes("ultrafast"));
   assert.ok(mp4Args.includes("zerolatency"));
   assert.ok(mp4Args.includes("-threads"));
   assert.equal(mp4Args[mp4Args.length - 1], "pipe:1");

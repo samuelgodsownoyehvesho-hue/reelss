@@ -31,7 +31,7 @@ export function checkRateLimit(req: NextRequest): { allowed: boolean; retryAfter
   // Filter timestamps within last 60 seconds
   store.timestamps = store.timestamps.filter((t) => now - t < 60000);
 
-  if (store.timestamps.length >= 80) {
+  if (store.timestamps.length >= 240) {
     const oldest = store.timestamps[0];
     const retryAfterSeconds = Math.ceil((60000 - (now - oldest)) / 1000);
     return { allowed: false, retryAfterSeconds: Math.max(1, retryAfterSeconds) };

@@ -307,7 +307,7 @@ async function bootstrapSession(forceNewIdentity = false): Promise<SessionState 
           deviceId,
           gaid,
         }),
-        signal: AbortSignal.timeout(4500),
+        signal: AbortSignal.timeout(10_000),
       });
 
       const xUser = res.headers.get("x-user");
@@ -585,6 +585,7 @@ export function normalizeMovieboxLinks(
     const streamParams = new URLSearchParams({ u: resolvedUrl });
     if (signCookie) streamParams.set("c", signCookie);
     if (options.subjectId) streamParams.set("mid", options.subjectId);
+    if (options.title) streamParams.set("mtitle", options.title.slice(0, 80));
     streamParams.set("mq", String(resolution));
     const actualSe = options.movieboxSe ?? options.se;
     const actualEp = options.movieboxEp ?? options.ep;
@@ -599,6 +600,7 @@ export function normalizeMovieboxLinks(
     });
     if (signCookie) downloadParams.set("c", signCookie);
     if (options.subjectId) downloadParams.set("mid", options.subjectId);
+    if (options.title) downloadParams.set("mtitle", options.title.slice(0, 80));
     downloadParams.set("mq", String(resolution));
     if (actualSe && actualSe > 0 && actualEp && actualEp > 0) {
       downloadParams.set("mse", String(actualSe));
@@ -820,7 +822,7 @@ async function searchMovieboxViaH5(
   perPage: number
 ): Promise<MovieboxSearchItem[]> {
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 5000);
+  const timer = setTimeout(() => abort.abort(), 9000);
   try {
     const items = await Promise.any(
       H5_PUBLIC_MIRRORS.map((m) =>
@@ -1230,8 +1232,7 @@ async function resolveSubjectResources(
         subjectId,
         detailPath,
         se,
-        ep,
-        cachedSession?.token
+        ep
       )
     : Promise.resolve([] as RawMovieboxResourceCandidateWithDuration[]);
 

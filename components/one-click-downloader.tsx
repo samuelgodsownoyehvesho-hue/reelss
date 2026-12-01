@@ -3,17 +3,20 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
-import { Download, Play } from "lucide-react";
-import type { MovieboxLinkItem } from "@/lib/moviebox";
+import { Download, Loader2, Play } from "lucide-react";
+import type { MovieboxLinkItem, MovieboxResolvePayload } from "@/lib/moviebox";
 import {
   buildDataSaver360Href,
+  buildSafeMediaDownloadFilename,
   computeEpisodeAbsoluteNumber,
   estimateDataSaver360Label,
   formatSeriesEpisodeCode,
+  pickDataSaverSourceLink,
   STRICT_DATA_SAVER_MAX_BYTES,
   type CompleteSeriesPayload,
   type SeriesSeasonInfo,
 } from "@/lib/series-utils";
+import { preflightAndTriggerDownload } from "@/lib/client-download";
 import { MovieboxMp4Section } from "@/components/moviebox-mp4-section";
 import { SeriesBatchPanel } from "@/components/series-batch-panel";
 
@@ -45,8 +48,11 @@ export function OneClickDownloader({
   const [selectedEpisode, setSelectedEpisode] = useState<number>(1);
 
   const [links, setLinks] = useState<MovieboxLinkItem[]>([]);
+  const [resolvedSubjectId, setResolvedSubjectId] = useState<string | null>(null);
   const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
   const [durationSeconds, setDurationSeconds] = useState<number | null>(null);
+  const [sidebarVerifying, setSidebarVerifying] = useState<string | null>(null);
+  const [sidebarError, setSidebarError] = useState<string | null>(null);
 
   // Load complete seasons & episodes for any TV series (MovieBox, TMDB, or IMDb)
   useEffect(() => {
@@ -140,6 +146,10 @@ export function OneClickDownloader({
     return computeEpisodeAbsoluteNumber(seasons, selectedSeason, selectedEpisode);
   }, [type, seasons, selectedSeason, selectedEpisode]);
 
+  const bestDataSaverSource = useMemo(() => {
+    return pickDataSaverSourceLink(links);
+  }, [links]);
+
   const sidebarDataSaverLabel = useMemo(() => {
     const s360 = links.find(
       (l) =>
@@ -156,15 +166,29 @@ export function OneClickDownloader({
       buildDataSaver360Href({
         format: "mp4",
         type,
-        id,
+        id: resolvedSubjectId || id,
         title,
         year,
         se: selectedSeason,
         ep: selectedEpisode,
         absEp: activeAbsEp,
         durationSeconds,
+        u: bestDataSaverSource?.url,
+        c: bestDataSaverSource?.signCookie || undefined,
+        size: bestDataSaverSource?.size || undefined,
       }),
-    [type, id, title, year, selectedSeason, selectedEpisode, activeAbsEp, durationSeconds]
+    [
+      type,
+      resolvedSubjectId,
+      id,
+      title,
+      year,
+      selectedSeason,
+      selectedEpisode,
+      activeAbsEp,
+      durationSeconds,
+      bestDataSaverSource,
+    ]
   );
 
   const sidebarDataSaverMkv = useMemo(
@@ -172,16 +196,151 @@ export function OneClickDownloader({
       buildDataSaver360Href({
         format: "mkv",
         type,
-        id,
+        id: resolvedSubjectId || id,
         title,
         year,
         se: selectedSeason,
         ep: selectedEpisode,
         absEp: activeAbsEp,
         durationSeconds,
+        u: bestDataSaverSource?.url,
+        c: bestDataSaverSource?.signCookie || undefined,
+        size: bestDataSaverSource?.size || undefined,
       }),
-    [type, id, title, year, selectedSeason, selectedEpisode, activeAbsEp, durationSeconds]
+    [
+      type,
+      resolvedSubjectId,
+      id,
+      title,
+      year,
+      selectedSeason,
+      selectedEpisode,
+      activeAbsEp,
+      durationSeconds,
+      bestDataSaverSource,
+    ]
   );
+
+  const activeLinkFilename = useMemo(
+    () =>
+      buildSafeMediaDownloadFilename({
+        title,
+        tag: activeLink?.quality || "MP4",
+        ext: "mp4",
+        type,
+        se: selectedSeason,
+        ep: selectedEpisode,
+      }),
+    [title, activeLink?.quality, type, selectedSeason, selectedEpisode]
+  );
+
+  const sidebarDsMp4Filename = useMemo(
+    () =>
+      buildSafeMediaDownloadFilename({
+        title,
+        tag: "360p DataSaver",
+        ext: "mp4",
+        type,
+        se: selectedSeason,
+        ep: selectedEpisode,
+      }),
+    [title, type, selectedSeason, selectedEpisode]
+  );
+
+  const sidebarDsMkvFilename = useMemo(
+    () =>
+      buildSafeMediaDownloadFilename({
+        title,
+        tag: "360p DataSaver",
+        ext: "mkv",
+        type,
+        se: selectedSeason,
+        ep: selectedEpisode,
+      }),
+    [title, type, selectedSeason, selectedEpisode]
+  );
+
+  const refreshSidebarLinks = useCallback(async () => {
+    const params = new URLSearchParams({
+      type,
+      id: String(id),
+      refresh: "1",
+    });
+    if (title) params.set("title", title);
+    if (year) params.set("year", year);
+    if (type === "tv") {
+      params.set("se", String(selectedSeason));
+      params.set("ep", String(selectedEpisode));
+      if (activeAbsEp && activeAbsEp > 0) {
+        params.set("absEp", String(activeAbsEp));
+      }
+    }
+    const res = await fetch(`/api/moviebox?${params.toString()}`, {
+      cache: "no-store",
+    });
+    const json = (await res.json().catch(() => null)) as MovieboxResolvePayload | null;
+    if (!res.ok || !json) return null;
+    if (json.links?.length) {
+      setLinks(json.links);
+    }
+    if (json.subjectId) {
+      setResolvedSubjectId(json.subjectId);
+    }
+    if (typeof json.durationSeconds === "number" && json.durationSeconds > 0) {
+      setDurationSeconds(json.durationSeconds);
+    }
+    return json;
+  }, [type, id, title, year, selectedSeason, selectedEpisode, activeAbsEp]);
+
+  const handleSidebarDownloadClick = async (
+    e: React.MouseEvent<HTMLAnchorElement>,
+    key: string,
+    href: string,
+    filename: string,
+    kind: "direct" | "ds-mp4" | "ds-mkv"
+  ) => {
+    e.preventDefault();
+    if (sidebarVerifying === key) return;
+    setSidebarError(null);
+    setSidebarVerifying(key);
+
+    const result = await preflightAndTriggerDownload({
+      url: href,
+      filename,
+      onRefreshUrl: async () => {
+        const fresh = await refreshSidebarLinks();
+        if (!fresh?.links?.length) return null;
+        if (kind === "direct") {
+          const matched =
+            fresh.links.find(
+              (l) => l.direct && activeLink && l.resolution === activeLink.resolution
+            ) || fresh.links.find((l) => l.direct);
+          return matched?.downloadUrl || null;
+        }
+        const dsSrc = pickDataSaverSourceLink(fresh.links);
+        if (!dsSrc) return null;
+        return buildDataSaver360Href({
+          format: kind === "ds-mkv" ? "mkv" : "mp4",
+          type,
+          id: fresh.subjectId || id,
+          title,
+          year,
+          se: selectedSeason,
+          ep: selectedEpisode,
+          absEp: activeAbsEp,
+          durationSeconds: fresh.durationSeconds ?? durationSeconds,
+          u: dsSrc.url,
+          c: dsSrc.signCookie || undefined,
+          size: dsSrc.size || undefined,
+        });
+      },
+    });
+
+    setSidebarVerifying(null);
+    if (!result.ok) {
+      setSidebarError(result.error);
+    }
+  };
 
   return (
     <div className="min-h-dvh bg-[#141414] text-white pb-24">
@@ -354,6 +513,7 @@ export function OneClickDownloader({
               onSelectLink={handleSelectLink}
               onLinksChange={handleLinksChange}
               onDurationChange={setDurationSeconds}
+              onSubjectIdChange={setResolvedSubjectId}
             />
           </div>
 
@@ -405,12 +565,27 @@ export function OneClickDownloader({
                 {activeLink?.direct ? (
                   <a
                     href={activeLink.downloadUrl}
-                    download
+                    download={activeLinkFilename}
+                    onClick={(e) =>
+                      void handleSidebarDownloadClick(
+                        e,
+                        "sidebar-direct",
+                        activeLink.downloadUrl,
+                        activeLinkFilename,
+                        "direct"
+                      )
+                    }
                     className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#E50914] py-3.5 px-4 text-sm font-bold text-white shadow-xl shadow-red-950/40 hover:bg-[#c80812] transition-colors"
                   >
-                    <Download className="h-4 w-4" aria-hidden="true" />
+                    {sidebarVerifying === "sidebar-direct" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Download className="h-4 w-4" aria-hidden="true" />
+                    )}
                     <span>
-                      Download {activeLink.quality} MP4 ({activeLink.sizeLabel})
+                      {sidebarVerifying === "sidebar-direct"
+                        ? "Checking stream..."
+                        : `Download ${activeLink.quality} MP4 (${activeLink.sizeLabel})`}
                     </span>
                   </a>
                 ) : (
@@ -428,22 +603,58 @@ export function OneClickDownloader({
                   <div className="grid grid-cols-2 gap-2">
                     <a
                       href={sidebarDataSaverMp4}
-                      download
+                      download={sidebarDsMp4Filename}
+                      onClick={(e) =>
+                        void handleSidebarDownloadClick(
+                          e,
+                          "sidebar-ds-mp4",
+                          sidebarDataSaverMp4,
+                          sidebarDsMp4Filename,
+                          "ds-mp4"
+                        )
+                      }
                       className="flex items-center justify-center gap-1.5 rounded-lg bg-[#262626] py-2 px-3 text-xs font-bold text-white hover:bg-[#333] ring-1 ring-white/10 transition-colors"
                     >
-                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>360p .MP4</span>
+                      {sidebarVerifying === "sidebar-ds-mp4" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {sidebarVerifying === "sidebar-ds-mp4" ? "Checking..." : "360p .MP4"}
+                      </span>
                     </a>
                     <a
                       href={sidebarDataSaverMkv}
-                      download
+                      download={sidebarDsMkvFilename}
+                      onClick={(e) =>
+                        void handleSidebarDownloadClick(
+                          e,
+                          "sidebar-ds-mkv",
+                          sidebarDataSaverMkv,
+                          sidebarDsMkvFilename,
+                          "ds-mkv"
+                        )
+                      }
                       className="flex items-center justify-center gap-1.5 rounded-lg bg-[#262626] py-2 px-3 text-xs font-bold text-white hover:bg-[#333] ring-1 ring-white/10 transition-colors"
                     >
-                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>360p .MKV</span>
+                      {sidebarVerifying === "sidebar-ds-mkv" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {sidebarVerifying === "sidebar-ds-mkv" ? "Checking..." : "360p .MKV"}
+                      </span>
                     </a>
                   </div>
                 </div>
+
+                {sidebarError && (
+                  <p role="alert" className="text-xs text-amber-300 text-center">
+                    {sidebarError}
+                  </p>
+                )}
 
                 <p className="text-[11px] text-center text-white/45">
                   Smallest H.264 MP4 is selected automatically for fast one-click download.

@@ -5,9 +5,12 @@ import { Download, Loader2, Play, RotateCw, Wrench, X } from "lucide-react";
 import type { MovieboxLinkItem, MovieboxResolvePayload } from "@/lib/moviebox";
 import {
   buildDataSaver360Href,
+  buildSafeMediaDownloadFilename,
   estimateDataSaver360Label,
+  pickDataSaverSourceLink,
   STRICT_DATA_SAVER_MAX_BYTES,
 } from "@/lib/series-utils";
+import { preflightAndTriggerDownload } from "@/lib/client-download";
 
 interface MovieboxMp4SectionProps {
   type: "movie" | "tv";
@@ -21,6 +24,7 @@ interface MovieboxMp4SectionProps {
   onSelectLink: (link: MovieboxLinkItem) => void;
   onLinksChange: (links: MovieboxLinkItem[]) => void;
   onDurationChange?: (durationSeconds: number | null) => void;
+  onSubjectIdChange?: (subjectId: string | null) => void;
 }
 
 interface MuxState {
@@ -42,6 +46,7 @@ export function MovieboxMp4Section({
   onSelectLink,
   onLinksChange,
   onDurationChange,
+  onSubjectIdChange,
 }: MovieboxMp4SectionProps) {
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -53,36 +58,35 @@ export function MovieboxMp4Section({
   const [refreshToken, setRefreshToken] = useState(0);
   const [activeStream, setActiveStream] = useState<MovieboxLinkItem | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
+  const [dataSaverError, setDataSaverError] = useState<string | null>(null);
+  const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
   const [muxStates, setMuxStates] = useState<Record<string, MuxState>>({});
 
-  const loadLinks = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    setErrorMsg(null);
-    setRowErrors({});
-    const params = new URLSearchParams({
-      type,
-      id: String(id),
-    });
-    if (title) params.set("title", title);
-    if (year) params.set("year", year);
-    if (type === "tv") {
-      params.set("se", String(season));
-      params.set("ep", String(episode));
-      if (absEp && absEp > 0) {
-        params.set("absEp", String(absEp));
+  const fetchMovieboxLinksList = useCallback(
+    async (forceRefresh: boolean, signal?: AbortSignal) => {
+      const params = new URLSearchParams({
+        type,
+        id: String(id),
+      });
+      if (title) params.set("title", title);
+      if (year) params.set("year", year);
+      if (type === "tv") {
+        params.set("se", String(season));
+        params.set("ep", String(episode));
+        if (absEp && absEp > 0) {
+          params.set("absEp", String(absEp));
+        }
       }
-    }
-    if (allow4k) {
-      params.set("allow4k", "1");
-    }
-    if (refreshToken > 0) {
-      params.set("refresh", "1");
-    }
+      if (allow4k) {
+        params.set("allow4k", "1");
+      }
+      if (forceRefresh) {
+        params.set("refresh", "1");
+      }
 
-    try {
       const res = await fetch(`/api/moviebox?${params.toString()}`, {
         signal,
-        cache: refreshToken > 0 ? "no-store" : "default",
+        cache: forceRefresh ? "no-store" : "default",
       });
       const json = (await res.json().catch(() => null)) as
         | (MovieboxResolvePayload & { error?: string })
@@ -90,32 +94,58 @@ export function MovieboxMp4Section({
       if (!res.ok) {
         throw new Error(json?.error || `HTTP ${res.status}`);
       }
-      if (signal?.aborted) return;
-      const list = json?.links ?? [];
-      const dur =
-        typeof json?.durationSeconds === "number" && json.durationSeconds > 0
-          ? json.durationSeconds
-          : null;
-      setSubjectId(json?.subjectId ?? null);
-      setDurationSeconds(dur);
-      onDurationChange?.(dur);
-      setLinks(list);
-      onLinksChange(list);
-      setLoading(false);
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === "AbortError") {
-        return;
+      return json;
+    },
+    [type, id, title, year, season, episode, absEp, allow4k]
+  );
+
+  const loadLinks = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      setErrorMsg(null);
+      setRowErrors({});
+      setDataSaverError(null);
+
+      try {
+        const json = await fetchMovieboxLinksList(refreshToken > 0, signal);
+        if (signal?.aborted) return;
+        const list = json?.links ?? [];
+        const dur =
+          typeof json?.durationSeconds === "number" && json.durationSeconds > 0
+            ? json.durationSeconds
+            : null;
+        const resolvedSubId = json?.subjectId ?? null;
+        setSubjectId(resolvedSubId);
+        onSubjectIdChange?.(resolvedSubId);
+        setDurationSeconds(dur);
+        onDurationChange?.(dur);
+        setLinks(list);
+        onLinksChange(list);
+        setLoading(false);
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
+        setLinks([]);
+        setSubjectId(null);
+        onSubjectIdChange?.(null);
+        setDurationSeconds(null);
+        onDurationChange?.(null);
+        onLinksChange([]);
+        setErrorMsg(
+          err instanceof Error ? err.message : "Failed to resolve MovieBox streams"
+        );
+        setLoading(false);
       }
-      setLinks([]);
-      setDurationSeconds(null);
-      onDurationChange?.(null);
-      onLinksChange([]);
-      setErrorMsg(
-        err instanceof Error ? err.message : "Failed to resolve MovieBox streams"
-      );
-      setLoading(false);
-    }
-  }, [type, id, title, year, season, episode, absEp, allow4k, refreshToken, onLinksChange, onDurationChange]);
+    },
+    [
+      fetchMovieboxLinksList,
+      refreshToken,
+      onLinksChange,
+      onDurationChange,
+      onSubjectIdChange,
+    ]
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -162,6 +192,36 @@ export function MovieboxMp4Section({
     return estimateDataSaver360Label(durationSeconds, direct360Under200Size);
   }, [durationSeconds, direct360Under200Size]);
 
+  const bestDataSaverSource = useMemo(() => {
+    return pickDataSaverSourceLink(links);
+  }, [links]);
+
+  const dataSaverMp4Filename = useMemo(
+    () =>
+      buildSafeMediaDownloadFilename({
+        title,
+        tag: "360p DataSaver",
+        ext: "mp4",
+        type,
+        se: season,
+        ep: episode,
+      }),
+    [title, type, season, episode]
+  );
+
+  const dataSaverMkvFilename = useMemo(
+    () =>
+      buildSafeMediaDownloadFilename({
+        title,
+        tag: "360p DataSaver",
+        ext: "mkv",
+        type,
+        se: season,
+        ep: episode,
+      }),
+    [title, type, season, episode]
+  );
+
   const dataSaverMp4Href = useMemo(() => {
     return buildDataSaver360Href({
       format: "mp4",
@@ -173,8 +233,22 @@ export function MovieboxMp4Section({
       ep: episode,
       absEp,
       durationSeconds,
+      u: bestDataSaverSource?.url,
+      c: bestDataSaverSource?.signCookie || undefined,
+      size: bestDataSaverSource?.size || undefined,
     });
-  }, [type, subjectId, id, title, year, season, episode, absEp, durationSeconds]);
+  }, [
+    type,
+    subjectId,
+    id,
+    title,
+    year,
+    season,
+    episode,
+    absEp,
+    durationSeconds,
+    bestDataSaverSource,
+  ]);
 
   const dataSaverMkvHref = useMemo(() => {
     return buildDataSaver360Href({
@@ -187,8 +261,166 @@ export function MovieboxMp4Section({
       ep: episode,
       absEp,
       durationSeconds,
+      u: bestDataSaverSource?.url,
+      c: bestDataSaverSource?.signCookie || undefined,
+      size: bestDataSaverSource?.size || undefined,
     });
-  }, [type, subjectId, id, title, year, season, episode, absEp, durationSeconds]);
+  }, [
+    type,
+    subjectId,
+    id,
+    title,
+    year,
+    season,
+    episode,
+    absEp,
+    durationSeconds,
+    bestDataSaverSource,
+  ]);
+
+  const refreshAndBuildHref = useCallback(
+    async (
+      matcher: (
+        freshLinks: MovieboxLinkItem[],
+        freshSubjectId: string | null,
+        freshDuration: number | null
+      ) => string | null
+    ): Promise<string | null> => {
+      try {
+        const json = await fetchMovieboxLinksList(true);
+        if (!json) return null;
+        const freshLinks = json.links ?? [];
+        const freshSubId = json.subjectId ?? null;
+        const freshDur =
+          typeof json.durationSeconds === "number" && json.durationSeconds > 0
+            ? json.durationSeconds
+            : null;
+        if (freshLinks.length > 0) {
+          setLinks(freshLinks);
+          onLinksChange(freshLinks);
+          setSubjectId(freshSubId);
+          onSubjectIdChange?.(freshSubId);
+          setDurationSeconds(freshDur);
+          onDurationChange?.(freshDur);
+        }
+        return matcher(freshLinks, freshSubId, freshDur);
+      } catch {
+        return null;
+      }
+    },
+    [fetchMovieboxLinksList, onDurationChange, onLinksChange, onSubjectIdChange]
+  );
+
+  const handleDataSaverClick = async (
+    e: React.MouseEvent<HTMLAnchorElement>,
+    format: "mp4" | "mkv"
+  ) => {
+    e.preventDefault();
+    const key = format === "mp4" ? "ds-mp4" : "ds-mkv";
+    if (verifyingKey === key) return;
+    setDataSaverError(null);
+    setVerifyingKey(key);
+
+    const href = format === "mp4" ? dataSaverMp4Href : dataSaverMkvHref;
+    const filename =
+      format === "mp4" ? dataSaverMp4Filename : dataSaverMkvFilename;
+
+    const result = await preflightAndTriggerDownload({
+      url: href,
+      filename,
+      onRefreshUrl: () =>
+        refreshAndBuildHref((freshLinks, freshSubId, freshDur) => {
+          const freshSrc = pickDataSaverSourceLink(freshLinks);
+          if (!freshSrc) return null;
+          return buildDataSaver360Href({
+            format,
+            type,
+            id: freshSubId || id,
+            title,
+            year,
+            se: season,
+            ep: episode,
+            absEp,
+            durationSeconds: freshDur ?? durationSeconds,
+            u: freshSrc.url,
+            c: freshSrc.signCookie || undefined,
+            size: freshSrc.size || undefined,
+          });
+        }),
+    });
+
+    setVerifyingKey(null);
+    if (!result.ok) {
+      setDataSaverError(result.error);
+    }
+  };
+
+  const handleRowDownloadClick = async (
+    e: React.MouseEvent<HTMLAnchorElement>,
+    link: MovieboxLinkItem,
+    ext: "mp4" | "mkv",
+    href: string,
+    filename: string,
+    key: string
+  ) => {
+    e.preventDefault();
+    if (verifyingKey === key) return;
+    setRowErrors((prev) => {
+      const next = { ...prev };
+      delete next[link.id];
+      return next;
+    });
+    setVerifyingKey(key);
+
+    const result = await preflightAndTriggerDownload({
+      url: href,
+      filename,
+      onRefreshUrl: () =>
+        refreshAndBuildHref((freshLinks) => {
+          const match =
+            freshLinks.find(
+              (l) => l.direct && l.resolution === link.resolution
+            ) || freshLinks.find((l) => l.direct);
+          if (!match) return null;
+          return ext === "mkv"
+            ? `${match.downloadUrl}${match.downloadUrl.includes("?") ? "&" : "?"}format=mkv`
+            : match.downloadUrl;
+        }),
+    });
+
+    setVerifyingKey(null);
+    if (!result.ok) {
+      setRowErrors((prev) => ({ ...prev, [link.id]: result.error }));
+    }
+  };
+
+  const handleMuxDownloadClick = async (
+    e: React.MouseEvent<HTMLAnchorElement>,
+    link: MovieboxLinkItem,
+    href: string,
+    filename: string
+  ) => {
+    e.preventDefault();
+    const key = `mux-${link.id}`;
+    if (verifyingKey === key) return;
+    setVerifyingKey(key);
+    const result = await preflightAndTriggerDownload({
+      url: href,
+      filename,
+    });
+    setVerifyingKey(null);
+    if (!result.ok) {
+      setMuxStates((prev) => ({
+        ...prev,
+        [link.id]: {
+          status: "error",
+          progress: 0,
+          url: null,
+          error: result.error,
+        },
+      }));
+    }
+  };
 
   const handlePrepareMux = async (link: MovieboxLinkItem) => {
     setMuxStates((prev) => ({
@@ -399,26 +631,55 @@ export function MovieboxMp4Section({
             <>
               <a
                 href={dataSaverMp4Href}
-                download
+                download={dataSaverMp4Filename}
+                onClick={(e) => void handleDataSaverClick(e, "mp4")}
                 aria-label="Download 360p Data Saver MP4 (<= 200 MB)"
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E50914] px-3.5 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
               >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>360p .MP4</span>
+                {verifyingKey === "ds-mp4" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{verifyingKey === "ds-mp4" ? "Checking..." : "360p .MP4"}</span>
               </a>
               <a
                 href={dataSaverMkvHref}
-                download
+                download={dataSaverMkvFilename}
+                onClick={(e) => void handleDataSaverClick(e, "mkv")}
                 aria-label="Download 360p Data Saver MKV (<= 200 MB)"
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3.5 text-xs font-bold text-white hover:bg-[#3a3a3a] ring-1 ring-white/15 whitespace-nowrap shrink-0 transition-colors"
               >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>360p .MKV</span>
+                {verifyingKey === "ds-mkv" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{verifyingKey === "ds-mkv" ? "Checking..." : "360p .MKV"}</span>
               </a>
             </>
           )}
         </div>
       </div>
+
+      {dataSaverError && (
+        <div
+          role="alert"
+          className="rounded-lg bg-amber-500/10 px-3.5 py-2 text-xs text-amber-300 ring-1 ring-amber-500/30 flex items-center justify-between gap-3"
+        >
+          <span>{dataSaverError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setDataSaverError(null);
+              setRefreshToken((c) => c + 1);
+            }}
+            className="rounded bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30 shrink-0"
+          >
+            Refresh Links
+          </button>
+        </div>
+      )}
 
       {activeStream && (
         <div className="rounded-xl bg-black p-3 ring-1 ring-white/15 space-y-2">
@@ -479,6 +740,25 @@ export function MovieboxMp4Section({
             const rowErr = rowErrors[link.id];
             const mux = muxStates[link.id];
             const mkvHref = `${link.downloadUrl}${link.downloadUrl.includes("?") ? "&" : "?"}format=mkv`;
+            const rowMp4Filename = buildSafeMediaDownloadFilename({
+              title,
+              tag: link.quality,
+              ext: "mp4",
+              type,
+              se: season,
+              ep: episode,
+            });
+            const rowMkvFilename = buildSafeMediaDownloadFilename({
+              title,
+              tag: link.quality,
+              ext: "mkv",
+              type,
+              se: season,
+              ep: episode,
+            });
+            const mp4Key = `row-mp4-${link.id}`;
+            const mkvKey = `row-mkv-${link.id}`;
+            const muxKey = `mux-${link.id}`;
 
             return (
               <div
@@ -527,35 +807,93 @@ export function MovieboxMp4Section({
                     </button>
 
                     {rowErr ? (
-                      <span className="text-xs text-amber-300">{rowErr}</span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-amber-300 max-w-[220px]">
+                          {rowErr}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRowErrors((prev) => {
+                              const next = { ...prev };
+                              delete next[link.id];
+                              return next;
+                            });
+                            setRefreshToken((c) => c + 1);
+                          }}
+                          className="inline-flex h-8 items-center rounded-md bg-amber-500/20 px-2.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/30"
+                        >
+                          Retry
+                        </button>
+                      </div>
                     ) : link.direct ? (
                       <>
                         <a
                           href={link.downloadUrl}
-                          download
+                          download={rowMp4Filename}
+                          onClick={(e) =>
+                            void handleRowDownloadClick(
+                              e,
+                              link,
+                              "mp4",
+                              link.downloadUrl,
+                              rowMp4Filename,
+                              mp4Key
+                            )
+                          }
                           aria-label={`Download ${link.quality} MP4 (${link.sizeLabel})`}
                           className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#E50914] px-3.5 text-xs font-bold text-white hover:bg-[#c80812] whitespace-nowrap shrink-0 transition-colors"
                         >
-                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Download MP4</span>
+                          {verifyingKey === mp4Key ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>
+                            {verifyingKey === mp4Key ? "Checking..." : "Download MP4"}
+                          </span>
                         </a>
                         <a
                           href={mkvHref}
-                          download
+                          download={rowMkvFilename}
+                          onClick={(e) =>
+                            void handleRowDownloadClick(
+                              e,
+                              link,
+                              "mkv",
+                              mkvHref,
+                              rowMkvFilename,
+                              mkvKey
+                            )
+                          }
                           aria-label={`Download ${link.quality} MKV (${link.sizeLabel})`}
                           className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white/10 px-3 text-xs font-semibold text-white hover:bg-white/20 whitespace-nowrap shrink-0 transition-colors"
                         >
-                          <span>MKV</span>
+                          <span>{verifyingKey === mkvKey ? "..." : "MKV"}</span>
                         </a>
                       </>
                     ) : mux?.status === "done" && mux.url ? (
                       <a
                         href={mux.url}
-                        download
+                        download={rowMp4Filename}
+                        onClick={(e) =>
+                          void handleMuxDownloadClick(
+                            e,
+                            link,
+                            mux.url!,
+                            rowMp4Filename
+                          )
+                        }
                         className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-bold text-white hover:bg-emerald-500 whitespace-nowrap shrink-0 transition-colors"
                       >
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Save Prepared MP4</span>
+                        {verifyingKey === muxKey ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>
+                          {verifyingKey === muxKey ? "Checking..." : "Save Prepared MP4"}
+                        </span>
                       </a>
                     ) : mux?.status === "muxing" ? (
                       <span className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-3 text-xs font-semibold text-white/80 whitespace-nowrap shrink-0">
@@ -563,7 +901,16 @@ export function MovieboxMp4Section({
                         <span>Preparing {mux.progress}%</span>
                       </span>
                     ) : mux?.status === "error" ? (
-                      <span className="text-xs text-amber-300">{mux.error}</span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-amber-300">{mux.error}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handlePrepareMux(link)}
+                          className="inline-flex h-8 items-center rounded-md bg-amber-500/20 px-2.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/30"
+                        >
+                          Retry
+                        </button>
+                      </div>
                     ) : (
                       <button
                         type="button"

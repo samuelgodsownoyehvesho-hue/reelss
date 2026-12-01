@@ -37,6 +37,51 @@ const batchZipQuerySchema = z.object({
   name: z.string().trim().max(200).optional(),
 });
 
+export async function HEAD(req: NextRequest) {
+  const sp = req.nextUrl.searchParams;
+  const parsed = batchZipQuerySchema.safeParse({
+    id: sp.get("id") ?? "",
+    title: sp.get("title") ?? "Series",
+    year: sp.get("year") ?? undefined,
+    eps: sp.get("eps") ?? "",
+    pref: sp.get("pref") ?? undefined,
+    allow4k: sp.get("allow4k") ?? undefined,
+    name: sp.get("name") ?? undefined,
+  });
+
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Invalid batch zip parameters", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+
+  const episodes = parseEpisodeListParam(parsed.data.eps, 25);
+  if (episodes.length === 0) {
+    return NextResponse.json(
+      { error: "No valid episodes selected", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+
+  const zipFilename = sanitizeZipFilename(
+    parsed.data.name ||
+      `${parsed.data.title} Batch (${episodes.length} eps)`
+  );
+
+  return new NextResponse(null, {
+    status: 200,
+    headers: {
+      ...CORS_HEADERS,
+      "Content-Type": "application/zip",
+      "Content-Disposition": formatAttachmentContentDisposition(zipFilename),
+      "Cache-Control": "no-store, no-transform",
+      "X-Accel-Buffering": "no",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
 export async function GET(req: NextRequest) {
   const rateCheck = checkRateLimit(req);
   if (!rateCheck.allowed) {

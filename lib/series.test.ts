@@ -13,10 +13,16 @@ import {
 import type { MovieboxLinkItem } from "./moviebox";
 import {
   buildDataSaver360Href,
+  buildSafeMediaDownloadFilename,
   computeEpisodeAbsoluteNumber,
   estimateDataSaver360Bytes,
+  pickDataSaverSourceLink,
   STRICT_DATA_SAVER_MAX_BYTES,
 } from "./series-utils";
+import {
+  extractPreflightErrorMessage,
+  isValidMediaPreflightResponse,
+} from "./client-download";
 
 test("normalizeCinemetaVideos filters specials/zeros, deduplicates, and sorts episodes across seasons", () => {
   const episodes = normalizeCinemetaVideos([
@@ -150,8 +156,76 @@ test("computeEpisodeAbsoluteNumber, estimateDataSaver360Bytes, and buildDataSave
     ep: 4,
     absEp: 65,
     durationSeconds: 1440,
+    u: "https://bcdnxw.hakunaymatata.com/video/360.mp4",
+    c: "CloudFront-Policy=abc",
+    size: 120_000_000,
   });
   assert.ok(href.startsWith("/api/datasaver?"));
   assert.ok(href.includes("format=mkv"));
   assert.ok(href.includes("absEp=65"));
+  assert.ok(href.includes("size=120000000"));
+  assert.ok(href.includes("u=https%3A%2F%2Fbcdnxw.hakunaymatata.com"));
+});
+
+test("buildSafeMediaDownloadFilename, pickDataSaverSourceLink, and client download preflight validation", () => {
+  assert.equal(
+    buildSafeMediaDownloadFilename({
+      title: "Blade Runner: 2099?",
+      tag: "360p DataSaver",
+      ext: "mp4",
+      type: "tv",
+      se: 1,
+      ep: 4,
+    }),
+    "Blade Runner 2099 S01E04 360p DataSaver.mp4"
+  );
+  assert.equal(
+    buildSafeMediaDownloadFilename({
+      title: "../Street/Fighter",
+      tag: "480p",
+      ext: "mkv",
+      type: "movie",
+    }),
+    "Street Fighter 480p.mkv"
+  );
+
+  const picked = pickDataSaverSourceLink([
+    {
+      id: "1080",
+      quality: "1080p",
+      resolution: 1080,
+      codec: "H264",
+      url: "https://bcdnxw.hakunaymatata.com/1080.mp4",
+      size: 1_200_000_000,
+      sizeLabel: "1.1 GB",
+      direct: true,
+      signCookie: "",
+      streamUrl: "",
+      downloadUrl: "",
+    },
+    {
+      id: "480",
+      quality: "480p",
+      resolution: 480,
+      codec: "H264",
+      url: "https://bcdnxw.hakunaymatata.com/480.mp4",
+      size: 400_000_000,
+      sizeLabel: "381 MB",
+      direct: true,
+      signCookie: "",
+      streamUrl: "",
+      downloadUrl: "",
+    },
+  ]);
+  assert.equal(picked?.id, "480");
+
+  assert.equal(isValidMediaPreflightResponse(200, "video/mp4"), true);
+  assert.equal(isValidMediaPreflightResponse(200, "video/x-matroska"), true);
+  assert.equal(isValidMediaPreflightResponse(200, "application/zip"), true);
+  assert.equal(isValidMediaPreflightResponse(200, "application/json"), false);
+  assert.equal(isValidMediaPreflightResponse(200, "text/html; charset=utf-8"), false);
+  assert.equal(isValidMediaPreflightResponse(502, "video/mp4"), false);
+  assert.equal(isValidMediaPreflightResponse(404, "application/json"), false);
+  assert.match(extractPreflightErrorMessage(502), /HTTP 502/i);
+  assert.match(extractPreflightErrorMessage(404), /No playable stream/i);
 });
