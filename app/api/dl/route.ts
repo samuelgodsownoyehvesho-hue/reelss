@@ -301,6 +301,19 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  // Hand off non-Moviebox CDNs (e.g. Braflix / direct CDN) straight to the browser
+  // to eliminate host proxying, function timeouts, and payload caps:
+  const isMoviebox = isMovieboxCdnHost(targetCheck.url.hostname);
+  if (!isMoviebox || req.nextUrl.searchParams.get("redirect") === "1") {
+    return new NextResponse(null, {
+      status: 302,
+      headers: {
+        Location: targetCheck.url.toString(),
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
   const clientIp = extractClientIp(req);
   const slot = acquireIpStreamSlot(clientIp, 3);
   if (!slot.acquired) {

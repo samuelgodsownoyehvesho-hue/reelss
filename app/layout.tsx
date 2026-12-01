@@ -1,12 +1,19 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import { Playfair_Display, Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
 import { WatchlistProvider } from "@/components/watchlist-provider";
 
-const inter = Inter({
+const plusJakartaSans = Plus_Jakarta_Sans({
   subsets: ["latin"],
   display: "swap",
-  variable: "--font-inter",
+  variable: "--font-sans",
+});
+
+const playfairDisplay = Playfair_Display({
+  subsets: ["latin"],
+  weight: ["500", "600", "700"],
+  display: "swap",
+  variable: "--font-display",
 });
 
 const appUrl = process.env.APP_URL?.trim() || "http://localhost:3000";
@@ -18,12 +25,12 @@ export const metadata: Metadata = {
     template: "%s — Reel",
   },
   description:
-    "Cinema-grade movie and TV streaming front-end with multi-host embed failover, watchlist tracking, and torrent/cobalt download links.",
+    "Cinema-grade movie and TV streaming front-end with multi-host embed failover, watchlist tracking, and holiday film screenings.",
   manifest: "/manifest.json",
   openGraph: {
     title: "Reel",
     description:
-      "Cinema-grade movie and TV streaming front-end with multi-host embed failover, watchlist tracking, and torrent/cobalt download links.",
+      "Cinema-grade movie and TV streaming front-end with multi-host embed failover, watchlist tracking, and holiday film screenings.",
     type: "website",
     siteName: "Reel",
   },
@@ -31,7 +38,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "Reel",
     description:
-      "Cinema-grade movie and TV streaming front-end with multi-host embed failover, watchlist tracking, and torrent/cobalt download links.",
+      "Cinema-grade movie and TV streaming front-end with multi-host embed failover, watchlist tracking, and holiday film screenings.",
   },
 };
 
@@ -41,7 +48,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`${inter.variable} dark`}>
+    <html
+      lang="en"
+      className={`${plusJakartaSans.variable} ${playfairDisplay.variable} dark`}
+    >
       <body className="min-h-dvh bg-[#141414] text-white antialiased selection:bg-[#E50914] selection:text-white">
         <WatchlistProvider>{children}</WatchlistProvider>
       </body>

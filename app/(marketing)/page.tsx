@@ -6,6 +6,7 @@ import { ContinueWatchingRow } from "@/components/continue-watching-row";
 import { PlayableFilterBar } from "@/components/playable-filter-bar";
 import { Row } from "@/components/row";
 import { TopTenRow } from "@/components/top-ten-row";
+import { ChristmasShowcase } from "@/components/christmas-showcase";
 
 export const dynamic = "force-dynamic";
 
@@ -56,11 +57,15 @@ export default async function HomePage({ searchParams }: HomePageProps) {
   const trending = filterByPlayable(catalog.trending);
   const newReleases = filterByPlayable(catalog.newReleases);
   const topTen = filterByPlayable(catalog.topTen);
+  const christmasMovies = playableOnly
+    ? catalog.christmas.filter((item) => playableKeys.has(`${item.type}:${item.id}`))
+    : catalog.christmas;
   const genreRows = catalog.genreRows
     .map((g) => ({ ...g, items: filterByPlayable(g.items) }))
     .filter((g) => g.items.length > 0);
 
   const hasAnyVisible =
+    christmasMovies.length > 0 ||
     trending.length > 0 ||
     newReleases.length > 0 ||
     topTen.length > 0 ||
@@ -100,6 +105,10 @@ export default async function HomePage({ searchParams }: HomePageProps) {
           </section>
         ) : (
           <>
+            {christmasMovies.length > 0 && (
+              <ChristmasShowcase movies={christmasMovies} />
+            )}
+
             <Row
               title="Trending Now"
               items={trending}

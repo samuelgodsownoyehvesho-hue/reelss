@@ -75,13 +75,16 @@ export function Nav() {
   const navLinks = [
     { href: "/", label: "Browse" },
     { href: "/genre/tv", label: "TV" },
+    { href: "/genre/christmas", label: "Holiday" },
     { href: "/my-list", label: "My List" },
   ];
 
   return (
     <header
       className={`fixed top-0 left-0 right-0 z-40 transition-colors duration-200 ${
-        scrolled ? "bg-[#141414]" : "bg-transparent"
+        scrolled
+          ? "border-b border-[#D8B979]/15 bg-[#141414]/95 backdrop-blur-sm"
+          : "bg-transparent"
       }`}
     >
       {/* 200px linear fade scrim behind transparent navbar for contrast over bright hero stills */}
@@ -269,18 +272,28 @@ export function Nav() {
                     Genres
                   </p>
                   <div className="grid grid-cols-2 gap-2 pt-1">
-                    {["action", "comedy", "sci-fi", "horror", "drama", "animation"].map(
-                      (slug) => (
-                        <Link
-                          key={slug}
-                          href={`/genre/${slug}`}
-                          onClick={() => setMobileMenuOpen(false)}
-                          className="flex h-11 items-center rounded-[4px] px-3 text-sm capitalize text-[#b3b3b3] hover:bg-[#2a2a2a] hover:text-white"
-                        >
-                          {slug}
-                        </Link>
-                      )
-                    )}
+                    {[
+                      "christmas",
+                      "action",
+                      "comedy",
+                      "sci-fi",
+                      "horror",
+                      "drama",
+                      "animation",
+                    ].map((slug) => (
+                      <Link
+                        key={slug}
+                        href={`/genre/${slug}`}
+                        onClick={() => setMobileMenuOpen(false)}
+                        className={`flex h-11 items-center rounded-[4px] px-3 text-sm capitalize hover:bg-[#2a2a2a] hover:text-white ${
+                          slug === "christmas"
+                            ? "font-medium text-[#D8B979]"
+                            : "text-[#b3b3b3]"
+                        }`}
+                      >
+                        {slug === "christmas" ? "Holiday" : slug}
+                      </Link>
+                    ))}
                   </div>
                 </nav>
               </Dialog.Content>

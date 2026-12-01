@@ -7,6 +7,7 @@ import { Check, Info, Play, Plus } from "lucide-react";
 import { resolveTmdbImage } from "@/lib/images";
 import { formatRuntime, formatStarRating } from "@/lib/format";
 import type { NormalizedTitle } from "@/lib/seed-catalog";
+import { SnowfallOverlay } from "./snowfall-overlay";
 import { useWatchlist } from "./watchlist-provider";
 
 interface BillboardProps {
@@ -92,6 +93,11 @@ export function Billboard({ titles }: BillboardProps) {
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 z-10 bg-gradient-to-r from-[#141414]/90 via-[#141414]/45 to-transparent"
+      />
+      <SnowfallOverlay density={26} className="z-10 opacity-75" />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-px bg-gradient-to-r from-transparent via-[#D8B979]/25 to-transparent"
       />
 
       <div className="relative z-20 flex h-full flex-col justify-end px-[4vw] pb-16 sm:pb-24">

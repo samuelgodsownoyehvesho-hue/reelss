@@ -183,9 +183,12 @@ async function fetchRelayUpstream(options: {
   signCookie?: string;
   signal: AbortSignal;
 }): Promise<Response> {
-  const profiles = options.signCookie
-    ? [EXO_PROFILE, MIRROR_PROFILES[0], MIRROR_PROFILES[1]]
-    : [MIRROR_PROFILES[0], MIRROR_PROFILES[1], MIRROR_PROFILES[2], EXO_PROFILE];
+  const profiles = [
+    MIRROR_PROFILES[0],
+    MIRROR_PROFILES[1],
+    MIRROR_PROFILES[2],
+    ...(options.signCookie ? [EXO_PROFILE] : []),
+  ];
 
   let lastRes: Response | null = null;
 
@@ -354,8 +357,8 @@ export async function openMovieboxRelayResponse(options: {
   try {
     let upstreamRes = await fetchRelayUpstream({
       url: check.url,
-      method: isHead ? "HEAD" : "GET",
-      range: clientRange,
+      method: "GET",
+      range: isHead ? "bytes=0-0" : clientRange,
       signCookie: signCookie || undefined,
       signal: options.signal,
     });
@@ -430,7 +433,7 @@ export async function openMovieboxRelayResponse(options: {
 
         let candidateRes = await fetchRelayUpstream({
           url: freshCheck.url,
-          method: isHead ? "HEAD" : "GET",
+          method: "GET",
           range: isHead ? "bytes=0-0" : clientRange,
           signCookie: candidate.signCookie || undefined,
           signal: options.signal,

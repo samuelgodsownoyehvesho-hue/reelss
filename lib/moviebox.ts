@@ -112,6 +112,9 @@ const absEpMapCache = new Map<
 function getSigningKeyBytes(): Buffer {
   const envSecret = process.env.MB_SECRET?.trim().replace(/^["']|["']$/g, "");
   if (envSecret) {
+    if (/^[0-9a-fA-F]+$/.test(envSecret) && envSecret.length % 2 === 0) {
+      return Buffer.from(envSecret, "hex");
+    }
     return Buffer.from(envSecret, "base64");
   }
   // Server-only fallback when MB_SECRET env var has not been configured yet

@@ -21,6 +21,13 @@ import {
 } from "./cinemeta";
 import { fetchBraflixMeta } from "./file-resolver";
 
+import {
+  CHRISTMAS_MOVIES,
+  findChristmasMovie,
+  pickRotatingChristmasPicks,
+  type ChristmasMovieEntry,
+} from "./christmas";
+
 const TMDB_BASE = "https://api.themoviedb.org/3";
 
 export interface HomeCatalogData {
@@ -28,6 +35,7 @@ export interface HomeCatalogData {
   trending: NormalizedTitle[];
   newReleases: NormalizedTitle[];
   topTen: NormalizedTitle[];
+  christmas: ChristmasMovieEntry[];
   genreRows: Array<{ slug: string; name: string; items: NormalizedTitle[] }>;
 }
 
@@ -916,11 +924,18 @@ export async function getHomeCatalog(
         };
       });
 
+      const christmas = pickRotatingChristmasPicks(
+        CHRISTMAS_MOVIES,
+        rotationSeed + 89,
+        CHRISTMAS_MOVIES.length
+      );
+
       const itemsToPersist = dedupeTitles([
         ...billboard,
         ...trending,
         ...newReleases,
         ...topTen,
+        ...christmas,
         ...genreRows.flatMap((g) => g.items.slice(0, 8)),
       ]);
       if (itemsToPersist.length > 0) {
@@ -936,6 +951,7 @@ export async function getHomeCatalog(
         trending,
         newReleases,
         topTen,
+        christmas,
         genreRows,
       };
       homeCatalogCache = { expiresAt: Date.now() + HOME_CACHE_TTL_MS, data };
@@ -1026,9 +1042,15 @@ export async function getHomeCatalog(
       ),
     }));
 
+    const christmas = pickRotatingChristmasPicks(
+      CHRISTMAS_MOVIES,
+      rotationSeed + 89,
+      CHRISTMAS_MOVIES.length
+    );
+
     // Defer SQLite cache writes so the initial page render returns immediately
     queueMicrotask(() => {
-      for (const item of [...trending, ...newReleases]) {
+      for (const item of [...trending, ...newReleases, ...christmas]) {
         upsertCachedTitle(item, { markHydrated: true });
       }
     });
@@ -1038,6 +1060,7 @@ export async function getHomeCatalog(
       trending,
       newReleases,
       topTen,
+      christmas,
       genreRows,
     };
     homeCatalogCache = { expiresAt: Date.now() + HOME_CACHE_TTL_MS, data };
@@ -1105,6 +1128,25 @@ export async function getTitleDetail(
           seasons: seed.seasons ?? [],
           initialEpisodes: seed.episodesBySeason?.[firstSeason] ?? [],
         };
+        titleDetailCache.set(cacheKey, {
+          expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
+          data: result,
+        });
+        return result;
+      }
+
+      const xmasMatch = findChristmasMovie(type, tmdbId);
+      if (xmasMatch) {
+        const similarXmas = CHRISTMAS_MOVIES.filter((x) => x.id !== tmdbId).slice(0, 12);
+        const result: NormalizedTitleDetail = {
+          ...xmasMatch,
+          cast: [],
+          similar: similarXmas,
+          videos: [],
+          seasons: [],
+          initialEpisodes: [],
+        };
+        queueMicrotask(() => upsertCachedTitle(xmasMatch, { markHydrated: true }));
         titleDetailCache.set(cacheKey, {
           expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
           data: result,
@@ -1385,6 +1427,24 @@ export async function getGenreTitles(
     : Math.floor(now / GENRE_CACHE_TTL_MS);
 
   const task = (async (): Promise<NormalizedTitle[]> => {
+    if (slug === "christmas") {
+      const picks = pickRotatingChristmasPicks(
+        CHRISTMAS_MOVIES,
+        rotationSeed + 89,
+        CHRISTMAS_MOVIES.length
+      );
+      queueMicrotask(() => {
+        for (const item of picks) {
+          upsertCachedTitle(item, { markHydrated: true });
+        }
+      });
+      genreTitlesCache.set(cacheKey, {
+        expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
+        data: picks,
+      });
+      return picks;
+    }
+
     if (!hasLiveTmdbKey()) {
       const genreLabel = (slug && CINEMETA_GENRE_MAP[slug]) || slug || "";
       if (genreLabel) {

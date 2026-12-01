@@ -3,7 +3,7 @@ import { HOME_GENRES } from "@/lib/format";
 
 export function Footer() {
   return (
-    <footer className="mt-16 border-t border-white/10 bg-[#141414] px-[4vw] py-12 text-sm text-[#b3b3b3]">
+    <footer className="mt-16 border-t border-[#D8B979]/20 bg-[#141414] px-[4vw] py-12 text-sm text-[#b3b3b3]">
       <div className="mx-auto max-w-6xl space-y-8">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <Link
@@ -78,6 +78,22 @@ export function Footer() {
               Collections
             </h3>
             <ul className="space-y-2">
+              <li>
+                <Link
+                  href="/genre/christmas"
+                  className="text-[#D8B979] hover:text-[#F4E7C8] transition-colors"
+                >
+                  Holiday &amp; Christmas
+                </Link>
+              </li>
+              <li>
+                <Link
+                  href="/genre/christmas#holiday-cards"
+                  className="hover:text-white transition-colors"
+                >
+                  Christmas Cards
+                </Link>
+              </li>
               {HOME_GENRES.slice(4).map((genre) => (
                 <li key={genre.slug}>
                   <Link

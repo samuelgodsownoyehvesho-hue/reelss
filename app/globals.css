@@ -7,6 +7,9 @@
   --text: #ffffff;
   --muted: #b3b3b3;
   --accent: #e50914;
+  --xmas-gold: #d8b979;
+  --xmas-pine: #162a21;
+  --xmas-crimson: #9e1b24;
   --radius-card: 4px;
   --radius-panel: 8px;
   --radius-dialog: 12px;
@@ -17,11 +20,15 @@ html,
 body {
   background-color: #141414;
   color: #ffffff;
-  font-family: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-family: var(--font-sans), ui-sans-serif, system-ui, -apple-system, sans-serif;
   font-size: 16px;
   line-height: 1.5;
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: var(--font-display), Georgia, "Times New Roman", serif;
 }
 
 .no-scrollbar {
@@ -38,6 +45,31 @@ body {
   -webkit-text-stroke: 3px #000000;
   paint-order: stroke fill;
   text-shadow: 0 2px 16px rgba(0, 0, 0, 0.75);
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #141414 !important;
+  }
+
+  body * {
+    visibility: hidden;
+  }
+
+  #printable-holiday-card,
+  #printable-holiday-card * {
+    visibility: visible;
+  }
+
+  #printable-holiday-card {
+    position: fixed;
+    inset: 24px;
+    margin: auto;
+    max-width: 720px;
+    height: fit-content;
+    box-shadow: none !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

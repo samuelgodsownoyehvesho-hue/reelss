@@ -73,7 +73,7 @@ async function runSingleHeadPreflight(
   | { ok: false; status: number; error: string }
 > {
   const timeoutCtrl = new AbortController();
-  const timer = setTimeout(() => timeoutCtrl.abort(), 28_000);
+  const timer = setTimeout(() => timeoutCtrl.abort(), 3_500);
   const combinedSignal = externalSignal
     ? AbortSignal.any([timeoutCtrl.signal, externalSignal])
     : timeoutCtrl.signal;
@@ -89,6 +89,8 @@ async function runSingleHeadPreflight(
     if (
       res.status === 405 ||
       res.status === 501 ||
+      res.status === 502 ||
+      res.status === 504 ||
       (res.status === 403 && !(ct || "").toLowerCase().includes("application/json"))
     ) {
       res = await fetch(url, {
@@ -160,11 +162,20 @@ export async function preflightAndTriggerDownload(options: {
     }
   }
 
-  if (!probe.ok) {
+  // If probe failed due to user abort, stop cleanly
+  if (!probe.ok && (probe.status === 499 || options.signal?.aborted)) {
     return { ok: false, error: probe.error };
   }
 
-  const finalDownloadUrl = probe.resolvedUrl ?? targetUrl;
+  // If the server explicitly returned 404 (media does not exist), report error
+  if (!probe.ok && probe.status === 404) {
+    return { ok: false, error: probe.error };
+  }
+
+  // CRITICAL RESILIENCE: On any transient preflight failure (502, 504, timeout, network error),
+  // NEVER block the user from downloading. Trigger browser download directly so Chrome/mobile
+  // native download manager handles the transfer with full stream support.
+  const finalDownloadUrl = (probe.ok && probe.resolvedUrl) ? probe.resolvedUrl : targetUrl;
   triggerBrowserAnchorDownload(finalDownloadUrl, options.filename);
   return { ok: true, finalUrl: finalDownloadUrl };
 }

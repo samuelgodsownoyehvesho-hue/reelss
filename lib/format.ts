@@ -63,7 +63,15 @@ export const HOME_GENRES: readonly GenreDefinition[] = [
   { slug: "animation", name: "Animation", movieGenreId: 16, tvGenreId: 16 },
 ] as const;
 
+export const SPECIAL_COLLECTIONS: readonly GenreDefinition[] = [
+  { slug: "christmas", name: "Holiday & Christmas", movieGenreId: 10751, tvGenreId: 10751 },
+] as const;
+
 export function getGenreBySlug(slug: string): GenreDefinition | null {
   const normalized = slug.toLowerCase().trim();
-  return HOME_GENRES.find((g) => g.slug === normalized) ?? null;
+  return (
+    HOME_GENRES.find((g) => g.slug === normalized) ??
+    SPECIAL_COLLECTIONS.find((g) => g.slug === normalized) ??
+    null
+  );
 }
