@@ -27,6 +27,7 @@ import {
   applyChunkedStreamingHeaders,
   applySafeContentLengthHeader,
   sanitizeMediaFilename,
+  shouldIncludeContentLength,
 } from "@/lib/stream-headers";
 
 export const runtime = "nodejs";
@@ -142,19 +143,190 @@ async function resolveLinksWithRetry(
   return resolved;
 }
 
-function createPassthroughWebResponse(options: {
+function buildResolvedDatasaverUrl(options: {
+  format: DataSaverFormat;
+  type?: "movie" | "tv";
+  id?: string;
+  title: string;
+  year?: string;
+  se?: number;
+  ep?: number;
+  absEp?: number;
+  durationSeconds?: number | null;
+  explicitName?: string;
+  source: MovieboxLinkItem;
+}): string | null {
+  const params = new URLSearchParams({
+    format: options.format,
+    title: options.title,
+  });
+  if (options.type) params.set("type", options.type);
+  if (options.id) params.set("id", options.id);
+  if (options.year) params.set("year", options.year);
+  if (options.type === "tv") {
+    if (options.se && options.se > 0) params.set("se", String(options.se));
+    if (options.ep && options.ep > 0) params.set("ep", String(options.ep));
+    if (options.absEp && options.absEp > 0) {
+      params.set("absEp", String(options.absEp));
+    }
+  }
+  if (options.durationSeconds && options.durationSeconds > 0) {
+    params.set("duration", String(Math.round(options.durationSeconds)));
+  }
+  if (options.explicitName) params.set("name", options.explicitName);
+  if (options.source.url) params.set("u", options.source.url);
+  if (options.source.signCookie) params.set("c", options.source.signCookie);
+  if (options.source.size > 0) {
+    params.set("size", String(Math.round(options.source.size)));
+  }
+
+  const candidate = `/api/datasaver?${params.toString()}`;
+  return candidate.length <= 3500 ? candidate : null;
+}
+
+function buildOrderedDatasaverCandidates(
+  candidateLinks: MovieboxLinkItem[],
+  preferred: MovieboxLinkItem
+): MovieboxLinkItem[] {
+  const rank = (l: MovieboxLinkItem): number => {
+    let score = 0;
+    if (l.direct) score += 1000;
+    if (
+      l.resolution > 0 &&
+      l.resolution <= 360 &&
+      l.size > 0 &&
+      l.size <= STRICT_DATA_SAVER_MAX_BYTES
+    ) {
+      score += 800;
+    } else if (l.resolution === 480) {
+      score += 500;
+    } else if (l.resolution === 720) {
+      score += 400;
+    } else if (l.resolution === 360) {
+      score += 300;
+    } else if (l.resolution === 1080) {
+      score += 200;
+    }
+    return score;
+  };
+
+  const ordered = [
+    preferred,
+    ...[...candidateLinks].sort((a, b) => rank(b) - rank(a)),
+  ];
+  return ordered.filter(
+    (item, idx, arr) => arr.findIndex((other) => other.url === item.url) === idx
+  );
+}
+
+async function probeDatasaverCandidate(options: {
+  candidate: MovieboxLinkItem;
+  effectiveId?: string;
+  title: string;
+  type?: "movie" | "tv";
+  se?: number;
+  ep?: number;
+  signal: AbortSignal;
+}): Promise<{ ok: true; size: number } | { ok: false; status: number; error: string }> {
+  const check = await assertSafeMovieboxRelayUrl(options.candidate.url);
+  if (!check.ok) {
+    return { ok: false, status: check.status, error: check.reason };
+  }
+
+  const headParams = new URLSearchParams({ u: check.url.toString() });
+  if (options.candidate.signCookie) {
+    headParams.set("c", options.candidate.signCookie);
+  }
+  if (options.effectiveId) headParams.set("mid", options.effectiveId);
+  if (options.title) headParams.set("mtitle", options.title);
+  if (options.type) headParams.set("mtype", options.type);
+  if (options.se && options.se > 0) headParams.set("mse", String(options.se));
+  if (options.ep && options.ep > 0) headParams.set("mep", String(options.ep));
+
+  const probe = await openMovieboxRelayResponse({
+    searchParams: headParams,
+    method: "HEAD",
+    rangeHeader: null,
+    mode: "download",
+    signal: options.signal,
+  });
+
+  if (!probe.ok) {
+    return { ok: false, status: probe.status, error: probe.error };
+  }
+
+  void probe.upstreamRes.body?.cancel().catch(() => {});
+  const probeSize =
+    Number.parseInt(
+      probe.safeContentLength || probe.rawContentLength || "0",
+      10
+    ) ||
+    options.candidate.size ||
+    0;
+  return { ok: true, size: probeSize };
+}
+
+async function createPassthroughWebResponse(options: {
+  status?: 200 | 206;
   stream: ReadableStream<Uint8Array>;
   upstreamAbort: AbortController;
   reqSignal: AbortSignal;
   onAbort: () => void;
   safeName: string;
-}): NextResponse {
+  rawContentLength?: string | null;
+  contentRange?: string | null;
+  acceptRanges?: string;
+}): Promise<NextResponse> {
+  const status: 200 | 206 = options.status === 206 ? 206 : 200;
   const outHeaders = new Headers(CORS_HEADERS);
   applyChunkedStreamingHeaders(outHeaders, {
     contentType: "video/mp4",
     attachmentFilename: options.safeName,
-    acceptRanges: false,
+    acceptRanges: true,
   });
+  if (options.contentRange) {
+    outHeaders.set("Content-Range", options.contentRange);
+  }
+  outHeaders.set("Accept-Ranges", options.acceptRanges || "bytes");
+
+  const safeContentLength = shouldIncludeContentLength({
+    method: "GET",
+    status,
+    rawContentLength: options.rawContentLength ?? null,
+    contentRange: options.contentRange ?? null,
+  });
+  applySafeContentLengthHeader(outHeaders, safeContentLength);
+
+  // For small bounded 206 ranges <= 4 MiB, return Uint8Array so NextResponse preserves Content-Length cleanly
+  if (status === 206 && safeContentLength) {
+    const reader = options.stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          totalBytes += value.byteLength;
+        }
+      }
+    } finally {
+      options.reqSignal.removeEventListener("abort", options.onAbort);
+    }
+
+    const joined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of chunks) {
+      joined.set(part, offset);
+      offset += part.byteLength;
+    }
+    applySafeContentLengthHeader(outHeaders, String(joined.byteLength));
+    return new NextResponse(joined, {
+      status: 206,
+      headers: outHeaders,
+    });
+  }
 
   const reader = options.stream.getReader();
   const webStream = new ReadableStream<Uint8Array>({
@@ -181,7 +353,7 @@ function createPassthroughWebResponse(options: {
   });
 
   return new NextResponse(webStream, {
-    status: 200,
+    status,
     headers: outHeaders,
   });
 }
@@ -189,44 +361,53 @@ function createPassthroughWebResponse(options: {
 async function tryPassthroughSmallMp4(options: {
   candidateLinks: MovieboxLinkItem[];
   safeName: string;
+  rangeHeader?: string | null;
   reqSignal: AbortSignal;
 }): Promise<NextResponse | null> {
-  const smallMp4 = options.candidateLinks
+  const smallCandidates = options.candidateLinks
     .filter((l) => l.direct && l.size > 0 && l.size <= STRICT_DATA_SAVER_MAX_BYTES)
-    .sort((a, b) => a.size - b.size)[0];
-  if (!smallMp4) return null;
+    .sort((a, b) => a.size - b.size);
+  if (smallCandidates.length === 0) return null;
 
-  const smallCheck = await assertSafeMovieboxRelayUrl(smallMp4.url);
-  if (!smallCheck.ok) return null;
+  for (const smallMp4 of smallCandidates) {
+    const smallCheck = await assertSafeMovieboxRelayUrl(smallMp4.url);
+    if (!smallCheck.ok) continue;
 
-  const upstreamAbort = new AbortController();
-  const onAbort = () => upstreamAbort.abort();
-  options.reqSignal.addEventListener("abort", onAbort, { once: true });
+    const upstreamAbort = new AbortController();
+    const onAbort = () => upstreamAbort.abort();
+    options.reqSignal.addEventListener("abort", onAbort, { once: true });
 
-  try {
-    const upstream = await openMovieboxRelayUpstreamStream({
-      rawUrl: smallCheck.url.toString(),
-      signCookie: smallMp4.signCookie || undefined,
-      signal: upstreamAbort.signal,
-    });
-    if (!upstream.ok) {
+    try {
+      const upstream = await openMovieboxRelayUpstreamStream({
+        rawUrl: smallCheck.url.toString(),
+        signCookie: smallMp4.signCookie || undefined,
+        range: options.rangeHeader ?? null,
+        signal: upstreamAbort.signal,
+      });
+      if (!upstream.ok) {
+        options.reqSignal.removeEventListener("abort", onAbort);
+        upstreamAbort.abort();
+        continue;
+      }
+
+      return await createPassthroughWebResponse({
+        status: upstream.status,
+        stream: upstream.stream,
+        upstreamAbort,
+        reqSignal: options.reqSignal,
+        onAbort,
+        safeName: options.safeName,
+        rawContentLength: upstream.rawContentLength,
+        contentRange: upstream.contentRange,
+        acceptRanges: upstream.acceptRanges,
+      });
+    } catch {
       options.reqSignal.removeEventListener("abort", onAbort);
       upstreamAbort.abort();
-      return null;
     }
-
-    return createPassthroughWebResponse({
-      stream: upstream.stream,
-      upstreamAbort,
-      reqSignal: options.reqSignal,
-      onAbort,
-      safeName: options.safeName,
-    });
-  } catch {
-    options.reqSignal.removeEventListener("abort", onAbort);
-    upstreamAbort.abort();
-    return null;
   }
+
+  return null;
 }
 
 async function startFfmpegProcessAndWaitFirstChunk(options: {
@@ -437,6 +618,9 @@ export async function HEAD(req: NextRequest) {
   let resolvedTitle = parsed.data.title || "moviebox-video";
   let durationSeconds: number | null = parsed.data.duration ?? null;
   let candidateLinks: MovieboxLinkItem[] = [];
+  let alreadyProbedVerified = false;
+  let verifiedSource: MovieboxLinkItem | null = null;
+  let lastProbeError: { status: number; error: string } | null = null;
 
   if (parsed.data.u) {
     const check = await assertSafeMovieboxRelayUrl(parsed.data.u);
@@ -447,44 +631,46 @@ export async function HEAD(req: NextRequest) {
       );
     }
 
-    const headParams = new URLSearchParams({ u: check.url.toString() });
-    if (parsed.data.c) headParams.set("c", parsed.data.c);
-    if (effectiveId) headParams.set("mid", effectiveId);
-    if (parsed.data.title) headParams.set("mtitle", parsed.data.title);
-    if (parsed.data.type) headParams.set("mtype", parsed.data.type);
-    if (parsed.data.se && parsed.data.se > 0) headParams.set("mse", String(parsed.data.se));
-    if (parsed.data.ep && parsed.data.ep > 0) headParams.set("mep", String(parsed.data.ep));
+    const directCandidate: MovieboxLinkItem = {
+      id: "direct-u",
+      quality: "480p",
+      resolution:
+        parsed.data.size && parsed.data.size > 0 && parsed.data.size <= STRICT_DATA_SAVER_MAX_BYTES
+          ? 360
+          : 480,
+      codec: "H264",
+      url: check.url.toString(),
+      size: parsed.data.size || 0,
+      sizeLabel: "Unknown",
+      direct: /\.mp4(\?|$)/i.test(check.url.pathname),
+      signCookie: parsed.data.c || "",
+      streamUrl: "",
+      downloadUrl: "",
+    };
 
-    const probe = await openMovieboxRelayResponse({
-      searchParams: headParams,
-      method: "HEAD",
-      rangeHeader: null,
-      mode: "download",
+    const probe = await probeDatasaverCandidate({
+      candidate: directCandidate,
+      effectiveId,
+      title: resolvedTitle,
+      type: parsed.data.type,
+      se: parsed.data.se,
+      ep: parsed.data.ep,
       signal: req.signal,
     });
 
     if (probe.ok) {
-      void probe.upstreamRes.body?.cancel().catch(() => {});
-      const probeSize =
-        Number.parseInt(probe.safeContentLength || probe.rawContentLength || "0", 10) ||
-        parsed.data.size ||
-        0;
-      candidateLinks = [
-        {
-          id: "direct-u",
-          quality: "480p",
-          resolution: probeSize > 0 && probeSize <= STRICT_DATA_SAVER_MAX_BYTES ? 360 : 480,
-          codec: "H264",
-          url: check.url.toString(),
-          size: probeSize,
-          sizeLabel: "Unknown",
-          direct: /\.mp4(\?|$)/i.test(check.url.pathname),
-          signCookie: parsed.data.c || "",
-          streamUrl: "",
-          downloadUrl: "",
-        },
-      ];
+      alreadyProbedVerified = true;
+      verifiedSource = {
+        ...directCandidate,
+        size: probe.size || directCandidate.size,
+        resolution:
+          probe.size > 0 && probe.size <= STRICT_DATA_SAVER_MAX_BYTES
+            ? 360
+            : directCandidate.resolution,
+      };
+      candidateLinks = [verifiedSource];
     } else if (effectiveId) {
+      lastProbeError = { status: probe.status, error: probe.error };
       const fresh = await resolveLinksWithRetry(parsed.data, true);
       if (fresh && fresh.links.length > 0) {
         resolvedTitle = fresh.title || resolvedTitle;
@@ -515,12 +701,82 @@ export async function HEAD(req: NextRequest) {
     candidateLinks = resolved.links;
   }
 
-  const { source, direct360Stream } = selectSourceForDataSaver360(candidateLinks);
+  let { source, direct360Stream } = selectSourceForDataSaver360(candidateLinks);
   if (!source) {
     return NextResponse.json(
       { error: "No compatible video source found", code: 404 },
       { status: 404, headers: CORS_HEADERS }
     );
+  }
+
+  // Always verify upstream CDN URL is actually reachable on HEAD before returning 200 OK
+  // (prevents Chrome Download Manager from entering "Downloading... pending" on dead/expired CDN links).
+  if (!alreadyProbedVerified) {
+    const probeCandidates = async (links: MovieboxLinkItem[], preferred: MovieboxLinkItem) => {
+      const ordered = buildOrderedDatasaverCandidates(links, preferred).slice(0, 3);
+      for (const cand of ordered) {
+        const res = await probeDatasaverCandidate({
+          candidate: cand,
+          effectiveId,
+          title: resolvedTitle,
+          type: parsed.data.type,
+          se: parsed.data.se,
+          ep: parsed.data.ep,
+          signal: req.signal,
+        });
+        if (res.ok) {
+          return {
+            ...cand,
+            size: res.size || cand.size,
+          };
+        }
+        lastProbeError = { status: res.status, error: res.error };
+      }
+      return null;
+    };
+
+    verifiedSource = await probeCandidates(candidateLinks, source);
+    if (!verifiedSource && effectiveId && !req.signal.aborted) {
+      const fresh = await resolveLinksWithRetry(parsed.data, true);
+      if (fresh && fresh.links.length > 0) {
+        resolvedTitle = fresh.title || resolvedTitle;
+        durationSeconds = durationSeconds || fresh.durationSeconds;
+        candidateLinks = fresh.links;
+        const freshPicked = selectSourceForDataSaver360(candidateLinks);
+        if (freshPicked.source) {
+          verifiedSource = await probeCandidates(candidateLinks, freshPicked.source);
+        }
+      }
+    }
+
+    if (!verifiedSource) {
+      return NextResponse.json(
+        {
+          error:
+            lastProbeError?.error ||
+            "Upstream MovieBox stream timed out or is unavailable right now",
+          code: lastProbeError?.status || 502,
+        },
+        { status: lastProbeError?.status || 502, headers: CORS_HEADERS }
+      );
+    }
+
+    source = verifiedSource;
+    const isVerifiedMp4 = /\.mp4(\?|$)/i.test(source.url) || source.direct;
+    if (
+      source.resolution > 0 &&
+      source.resolution <= 360 &&
+      source.size > 0 &&
+      source.size <= STRICT_DATA_SAVER_MAX_BYTES
+    ) {
+      direct360Stream = {
+        size: source.size,
+        codec: source.codec,
+        isMp4: isVerifiedMp4,
+      };
+    } else {
+      direct360Stream = null;
+    }
   }
 
   const plan = computeDataSaver360Plan({
@@ -560,10 +816,27 @@ export async function HEAD(req: NextRequest) {
   applyChunkedStreamingHeaders(outHeaders, {
     contentType: format === "mkv" ? "video/x-matroska" : "video/mp4",
     attachmentFilename: safeName,
-    acceptRanges: false,
+    acceptRanges: plan.strategy === "passthrough",
   });
   if (plan.estimatedBytes > 0) {
     applySafeContentLengthHeader(outHeaders, String(plan.estimatedBytes));
+  }
+
+  const resolvedDownloadUrl = buildResolvedDatasaverUrl({
+    format,
+    type: parsed.data.type,
+    id: effectiveId,
+    title: resolvedTitle,
+    year: parsed.data.year,
+    se: parsed.data.se,
+    ep: parsed.data.ep,
+    absEp: parsed.data.absEp,
+    durationSeconds,
+    explicitName: parsed.data.name,
+    source,
+  });
+  if (resolvedDownloadUrl) {
+    outHeaders.set("X-Resolved-Download-Url", resolvedDownloadUrl);
   }
 
   return new NextResponse(null, { status: 200, headers: outHeaders });
@@ -594,6 +867,7 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  const clientRange = req.headers.get("range");
   const format: DataSaverFormat = parsed.data.format ?? "mp4";
   let resolvedTitle = parsed.data.title || "moviebox-video";
   let durationSeconds: number | null = parsed.data.duration ?? null;
@@ -675,13 +949,30 @@ export async function GET(req: NextRequest) {
     const onAbort = () => upstreamAbort.abort();
     req.signal.addEventListener("abort", onAbort, { once: true });
 
-    let upstream = await openMovieboxRelayUpstreamStream({
-      rawUrl: safeCheck.url.toString(),
-      signCookie: source.signCookie || undefined,
-      signal: upstreamAbort.signal,
-    }).catch(() => null);
+    let upstream: Awaited<ReturnType<typeof openMovieboxRelayUpstreamStream>> | null = null;
+    const initialCandidates = buildOrderedDatasaverCandidates(candidateLinks, source).filter(
+      (c) =>
+        c.url === source?.url ||
+        (c.direct && c.size > 0 && c.size <= STRICT_DATA_SAVER_MAX_BYTES)
+    );
 
-    // If resolved/cached URL expired, re-resolve fresh URL once before giving up
+    for (const cand of initialCandidates.slice(0, 3)) {
+      const check = await assertSafeMovieboxRelayUrl(cand.url);
+      if (!check.ok) continue;
+      upstream = await openMovieboxRelayUpstreamStream({
+        rawUrl: check.url.toString(),
+        signCookie: cand.signCookie || undefined,
+        range: clientRange,
+        signal: upstreamAbort.signal,
+      }).catch(() => null);
+      if (upstream && upstream.ok) {
+        source = cand;
+        safeCheck = check;
+        break;
+      }
+    }
+
+    // If resolved/cached URL failed, re-resolve fresh URLs once and test passthrough / fallback candidates
     if ((!upstream || !upstream.ok) && effectiveId && !req.signal.aborted) {
       const fresh = await resolveLinksWithRetry(parsed.data, true);
       if (fresh && fresh.links.length > 0) {
@@ -692,29 +983,46 @@ export async function GET(req: NextRequest) {
         if (freshPicked.source) {
           source = freshPicked.source;
           direct360Stream = freshPicked.direct360Stream;
-          const freshCheck = await assertSafeMovieboxRelayUrl(source.url);
-          if (freshCheck.ok) {
-            safeCheck = freshCheck;
-            safeName = buildDatasaverFilename({
-              explicitName: parsed.data.name,
-              title: resolvedTitle,
-              type: parsed.data.type,
-              se: parsed.data.se,
-              ep: parsed.data.ep,
-              format,
-            });
-            plan = computeDataSaver360Plan({
-              durationSeconds,
-              format,
-              direct360Stream,
-            });
-            if (plan.strategy === "passthrough") {
+          safeName = buildDatasaverFilename({
+            explicitName: parsed.data.name,
+            title: resolvedTitle,
+            type: parsed.data.type,
+            se: parsed.data.se,
+            ep: parsed.data.ep,
+            format,
+          });
+          plan = computeDataSaver360Plan({
+            durationSeconds,
+            format,
+            direct360Stream,
+          });
+          if (plan.strategy === "passthrough") {
+            const freshOrdered = buildOrderedDatasaverCandidates(
+              candidateLinks,
+              source
+            ).filter(
+              (c) =>
+                c.url === source?.url ||
+                (c.direct && c.size > 0 && c.size <= STRICT_DATA_SAVER_MAX_BYTES)
+            );
+            for (const cand of freshOrdered.slice(0, 3)) {
+              const freshCheck = await assertSafeMovieboxRelayUrl(cand.url);
+              if (!freshCheck.ok) continue;
               upstream = await openMovieboxRelayUpstreamStream({
-                rawUrl: safeCheck.url.toString(),
-                signCookie: source.signCookie || undefined,
+                rawUrl: freshCheck.url.toString(),
+                signCookie: cand.signCookie || undefined,
+                range: clientRange,
                 signal: upstreamAbort.signal,
               }).catch(() => null);
+              if (upstream && upstream.ok) {
+                source = cand;
+                safeCheck = freshCheck;
+                break;
+              }
             }
+          } else {
+            const freshCheck = await assertSafeMovieboxRelayUrl(source.url);
+            if (freshCheck.ok) safeCheck = freshCheck;
           }
         }
       }
@@ -739,12 +1047,16 @@ export async function GET(req: NextRequest) {
         );
       }
 
-      return createPassthroughWebResponse({
+      return await createPassthroughWebResponse({
+        status: upstream.status,
         stream: upstream.stream,
         upstreamAbort,
         reqSignal: req.signal,
         onAbort,
         safeName,
+        rawContentLength: upstream.rawContentLength,
+        contentRange: upstream.contentRange,
+        acceptRanges: upstream.acceptRanges,
       });
     } else {
       req.signal.removeEventListener("abort", onAbort);
@@ -759,6 +1071,7 @@ export async function GET(req: NextRequest) {
       const passthroughRes = await tryPassthroughSmallMp4({
         candidateLinks,
         safeName,
+        rangeHeader: clientRange,
         reqSignal: req.signal,
       });
       if (passthroughRes) return passthroughRes;
@@ -830,6 +1143,33 @@ export async function GET(req: NextRequest) {
     upstreamAbort,
   });
 
+  // Try alternate candidates from current list before full re-resolution
+  if (!ffSession.ok && candidateLinks.length > 1 && !req.signal.aborted) {
+    const altOrdered = buildOrderedDatasaverCandidates(candidateLinks, source).slice(1, 3);
+    for (const alt of altOrdered) {
+      const altCheck = await assertSafeMovieboxRelayUrl(alt.url);
+      if (!altCheck.ok) continue;
+      const altAbort = new AbortController();
+      const onAltAbort = () => altAbort.abort();
+      req.signal.addEventListener("abort", onAltAbort, { once: true });
+      ffSession = await startFfmpegProcessAndWaitFirstChunk({
+        ffmpegBin,
+        inputMode: "pipe",
+        sourceUrl: altCheck.url.toString(),
+        signCookie: alt.signCookie || undefined,
+        plan,
+        reqSignal: req.signal,
+        upstreamAbort: altAbort,
+      });
+      req.signal.removeEventListener("abort", onAltAbort);
+      if (ffSession.ok) {
+        source = alt;
+        safeCheck = altCheck;
+        break;
+      }
+    }
+  }
+
   // If source URL expired mid-pipe, re-resolve fresh URL once and retry pipe:0
   if (!ffSession.ok && effectiveId && !req.signal.aborted) {
     const fresh = await resolveLinksWithRetry(parsed.data, true);
@@ -841,35 +1181,44 @@ export async function GET(req: NextRequest) {
       if (freshPicked.source) {
         source = freshPicked.source;
         direct360Stream = freshPicked.direct360Stream;
-        const freshCheck = await assertSafeMovieboxRelayUrl(source.url);
-        if (freshCheck.ok) {
-          safeCheck = freshCheck;
-          safeName = buildDatasaverFilename({
-            explicitName: parsed.data.name,
-            title: resolvedTitle,
-            type: parsed.data.type,
-            se: parsed.data.se,
-            ep: parsed.data.ep,
-            format,
-          });
-          plan = computeDataSaver360Plan({
-            durationSeconds,
-            format,
-            direct360Stream,
-          });
+        safeName = buildDatasaverFilename({
+          explicitName: parsed.data.name,
+          title: resolvedTitle,
+          type: parsed.data.type,
+          se: parsed.data.se,
+          ep: parsed.data.ep,
+          format,
+        });
+        plan = computeDataSaver360Plan({
+          durationSeconds,
+          format,
+          direct360Stream,
+        });
+        const freshCandidates = buildOrderedDatasaverCandidates(
+          candidateLinks,
+          source
+        ).slice(0, 2);
+        for (const cand of freshCandidates) {
+          const freshCheck = await assertSafeMovieboxRelayUrl(cand.url);
+          if (!freshCheck.ok) continue;
           const retryAbort = new AbortController();
           const onRetryAbort = () => retryAbort.abort();
           req.signal.addEventListener("abort", onRetryAbort, { once: true });
           ffSession = await startFfmpegProcessAndWaitFirstChunk({
             ffmpegBin,
             inputMode: "pipe",
-            sourceUrl: safeCheck.url.toString(),
-            signCookie: source.signCookie || undefined,
+            sourceUrl: freshCheck.url.toString(),
+            signCookie: cand.signCookie || undefined,
             plan,
             reqSignal: req.signal,
             upstreamAbort: retryAbort,
           });
           req.signal.removeEventListener("abort", onRetryAbort);
+          if (ffSession.ok) {
+            source = cand;
+            safeCheck = freshCheck;
+            break;
+          }
         }
       }
     }
@@ -899,6 +1248,7 @@ export async function GET(req: NextRequest) {
       const passthroughRes = await tryPassthroughSmallMp4({
         candidateLinks,
         safeName,
+        rangeHeader: clientRange,
         reqSignal: req.signal,
       });
       if (passthroughRes) return passthroughRes;

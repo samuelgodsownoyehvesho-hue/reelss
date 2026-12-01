@@ -22,7 +22,9 @@ import {
 import {
   extractPreflightErrorMessage,
   isValidMediaPreflightResponse,
+  validateSameOriginApiDownloadUrl,
 } from "./client-download";
+import { shouldIncludeContentLength } from "./stream-headers";
 
 test("normalizeCinemetaVideos filters specials/zeros, deduplicates, and sorts episodes across seasons", () => {
   const episodes = normalizeCinemetaVideos([
@@ -228,4 +230,49 @@ test("buildSafeMediaDownloadFilename, pickDataSaverSourceLink, and client downlo
   assert.equal(isValidMediaPreflightResponse(404, "application/json"), false);
   assert.match(extractPreflightErrorMessage(502), /HTTP 502/i);
   assert.match(extractPreflightErrorMessage(404), /No playable stream/i);
+
+  assert.equal(
+    validateSameOriginApiDownloadUrl("/api/datasaver?format=mp4&u=https%3A%2F%2Fa.mp4"),
+    "/api/datasaver?format=mp4&u=https%3A%2F%2Fa.mp4"
+  );
+  assert.equal(validateSameOriginApiDownloadUrl("https://evil.com/x.mp4"), null);
+  assert.equal(validateSameOriginApiDownloadUrl("//evil.com/api/x"), null);
+  assert.equal(validateSameOriginApiDownloadUrl("/api/x\r\nBad: header"), null);
+
+  assert.equal(
+    shouldIncludeContentLength({
+      method: "GET",
+      status: 206,
+      rawContentLength: "16384",
+      contentRange: "bytes 0-16383/94567954",
+    }),
+    "16384"
+  );
+  assert.equal(
+    shouldIncludeContentLength({
+      method: "GET",
+      status: 206,
+      rawContentLength: "94567954",
+      contentRange: "bytes 0-94567953/94567954",
+    }),
+    null
+  );
+  assert.equal(
+    shouldIncludeContentLength({
+      method: "GET",
+      status: 200,
+      rawContentLength: "94567954",
+      contentRange: null,
+    }),
+    null
+  );
+  assert.equal(
+    shouldIncludeContentLength({
+      method: "HEAD",
+      status: 200,
+      rawContentLength: "94567954",
+      contentRange: null,
+    }),
+    "94567954"
+  );
 });

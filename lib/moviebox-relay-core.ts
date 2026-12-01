@@ -58,28 +58,38 @@ export async function assertSafeMovieboxRelayUrl(
 interface RelayProfile {
   userAgent: string;
   referer: string;
+  origin: string;
 }
 
 const EXO_PROFILE: RelayProfile = {
   userAgent: "ExoPlayerLib/2.19.1",
   referer: "https://www.movieboxpro.app/",
+  origin: "https://www.movieboxpro.app",
 };
+
+const CHROME_ANDROID_UA =
+  "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 const MIRROR_PROFILES: ReadonlyArray<RelayProfile> = [
   {
-    userAgent:
-      "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36",
+    userAgent: CHROME_ANDROID_UA,
     referer: "https://123moviesfree.club/",
+    origin: "https://123moviesfree.club",
   },
   {
-    userAgent:
-      "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36",
+    userAgent: CHROME_ANDROID_UA,
     referer: "https://movie-box.co/",
+    origin: "https://movie-box.co",
   },
   {
-    userAgent:
-      "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36",
+    userAgent: CHROME_ANDROID_UA,
     referer: "https://movieboxonline.net/",
+    origin: "https://movieboxonline.net",
+  },
+  {
+    userAgent: CHROME_ANDROID_UA,
+    referer: "https://www.movieboxpro.app/",
+    origin: "https://www.movieboxpro.app",
   },
   EXO_PROFILE,
 ];
@@ -107,12 +117,15 @@ async function fetchSingleProfileWithRedirects(options: {
   signal: AbortSignal;
 }): Promise<Response> {
   let currentUrl = options.url;
+  const connectTimeoutMs = options.method === "HEAD" ? 5_500 : 8_000;
 
   for (let hop = 0; hop < 5; hop += 1) {
     const headers = new Headers({
       "User-Agent": options.profile.userAgent,
       Referer: options.profile.referer,
+      Origin: options.profile.origin,
       Accept: "*/*",
+      "Accept-Encoding": "identity",
     });
     if (options.signCookie) {
       headers.set("Cookie", options.signCookie);
@@ -122,7 +135,7 @@ async function fetchSingleProfileWithRedirects(options: {
     }
 
     const connectAbort = new AbortController();
-    const connectTimer = setTimeout(() => connectAbort.abort(), 8000);
+    const connectTimer = setTimeout(() => connectAbort.abort(), connectTimeoutMs);
 
     let res: Response;
     try {
@@ -171,8 +184,8 @@ async function fetchRelayUpstream(options: {
   signal: AbortSignal;
 }): Promise<Response> {
   const profiles = options.signCookie
-    ? [EXO_PROFILE, MIRROR_PROFILES[0]]
-    : [MIRROR_PROFILES[0], MIRROR_PROFILES[1], EXO_PROFILE];
+    ? [EXO_PROFILE, MIRROR_PROFILES[0], MIRROR_PROFILES[1]]
+    : [MIRROR_PROFILES[0], MIRROR_PROFILES[1], MIRROR_PROFILES[2], EXO_PROFILE];
 
   let lastRes: Response | null = null;
 
@@ -212,7 +225,15 @@ export async function openMovieboxRelayUpstreamStream(options: {
   range?: string | null;
   signal: AbortSignal;
 }): Promise<
-  | { ok: true; stream: ReadableStream<Uint8Array>; contentLength?: number }
+  | {
+      ok: true;
+      status: 200 | 206;
+      stream: ReadableStream<Uint8Array>;
+      contentLength?: number;
+      rawContentLength: string | null;
+      contentRange: string | null;
+      acceptRanges: string;
+    }
   | { ok: false; status: number; reason: string }
 > {
   const check = await assertSafeMovieboxRelayUrl(options.rawUrl);
@@ -220,7 +241,7 @@ export async function openMovieboxRelayUpstreamStream(options: {
     return { ok: false, status: check.status, reason: check.reason };
   }
 
-  const upstreamRes = await fetchRelayUpstream({
+  let upstreamRes = await fetchRelayUpstream({
     url: check.url,
     method: "GET",
     range: options.range ?? null,
@@ -228,8 +249,19 @@ export async function openMovieboxRelayUpstreamStream(options: {
     signal: options.signal,
   });
 
+  if (upstreamRes.status === 416 && options.range) {
+    void upstreamRes.body?.cancel().catch(() => {});
+    upstreamRes = await fetchRelayUpstream({
+      url: check.url,
+      method: "GET",
+      range: null,
+      signCookie: options.signCookie,
+      signal: options.signal,
+    });
+  }
+
   const ct = (upstreamRes.headers.get("content-type") || "").toLowerCase();
-  if (ct.includes("text/html")) {
+  if (ct.includes("text/html") || ct.includes("application/json")) {
     void upstreamRes.body?.cancel().catch(() => {});
     return {
       ok: false,
@@ -247,12 +279,16 @@ export async function openMovieboxRelayUpstreamStream(options: {
     };
   }
 
-  const lenRaw = upstreamRes.headers.get("content-length");
-  const len = lenRaw ? Number.parseInt(lenRaw, 10) : undefined;
+  const rawContentLength = upstreamRes.headers.get("content-length");
+  const len = rawContentLength ? Number.parseInt(rawContentLength, 10) : undefined;
   return {
     ok: true,
+    status: upstreamRes.status === 206 ? 206 : 200,
     stream: upstreamRes.body,
     contentLength: len && Number.isFinite(len) ? len : undefined,
+    rawContentLength,
+    contentRange: upstreamRes.headers.get("content-range"),
+    acceptRanges: upstreamRes.headers.get("accept-ranges") || "bytes",
   };
 }
 

@@ -16,6 +16,7 @@ import {
   buildSafeMediaDownloadFilename,
   formatByteSizeLabel,
   formatSeriesEpisodeCode,
+  pickDataSaverSourceLink,
   selectBatchLinkByPreference,
   type BatchQualityPreference,
   type SeriesEpisodeInfo,
@@ -257,6 +258,7 @@ export function SeriesBatchPanel({
       }
 
       const buildDataSaverFallbackLink = (): MovieboxLinkItem => {
+        const bestDs = pickDataSaverSourceLink(json?.links ?? []);
         const dsHref = buildDataSaver360Href({
           format: "mp4",
           type: "tv",
@@ -267,18 +269,22 @@ export function SeriesBatchPanel({
           ep,
           absEp,
           durationSeconds: json?.durationSeconds ?? null,
+          u: bestDs?.url,
+          c: bestDs?.signCookie || undefined,
+          size: bestDs?.size || undefined,
         });
         return {
-          ...(json?.links?.[0] ?? {
-            id: "datasaver-360",
-            resolution: 360,
-            codec: "H264",
-            url: dsHref,
-            signCookie: "",
-            streamUrl: dsHref,
-          }),
+          ...(bestDs ??
+            json?.links?.[0] ?? {
+              id: "datasaver-360",
+              resolution: 360,
+              codec: "H264",
+              url: dsHref,
+              signCookie: "",
+              streamUrl: dsHref,
+            }),
           quality: "360p",
-          size: 0,
+          size: bestDs?.size && bestDs.size <= 200 * 1024 * 1024 ? bestDs.size : 0,
           sizeLabel: "<= 200 MB",
           direct: true,
           downloadUrl: dsHref,
@@ -437,7 +443,9 @@ export function SeriesBatchPanel({
       const [sePart, epPart] = item.key.split(":").map(Number);
       const epFilename = buildSafeMediaDownloadFilename({
         title,
-        tag: item.link.quality,
+        tag: item.link.downloadUrl.startsWith("/api/datasaver")
+          ? "360p DataSaver"
+          : item.link.quality,
         ext: "mp4",
         type: "tv",
         se: sePart,
@@ -952,6 +960,54 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
     [title, state?.link?.quality, ep.season, ep.episode]
   );
 
+  const refreshDataSaverHref = useCallback(
+    async (format: "mp4" | "mkv"): Promise<string | null> => {
+      try {
+        const params = new URLSearchParams({
+          type: "tv",
+          id: String(id),
+          title,
+          se: String(ep.season),
+          ep: String(ep.episode),
+          refresh: "1",
+        });
+        if (absEp > 0) params.set("absEp", String(absEp));
+        if (year) params.set("year", year);
+
+        const res = await fetch(`/api/moviebox?${params.toString()}`, {
+          cache: "no-store",
+        });
+        const json = (await res.json().catch(() => null)) as {
+          links?: MovieboxLinkItem[];
+          durationSeconds?: number | null;
+        } | null;
+        if (!res.ok || !json?.links?.length) return null;
+
+        const bestDs = pickDataSaverSourceLink(json.links);
+        if (!bestDs) return null;
+
+        return buildDataSaver360Href({
+          format,
+          type: "tv",
+          id,
+          title,
+          year,
+          se: ep.season,
+          ep: ep.episode,
+          absEp,
+          durationSeconds:
+            json.durationSeconds ?? (ep.runtime ? ep.runtime * 60 : null),
+          u: bestDs.url,
+          c: bestDs.signCookie || undefined,
+          size: bestDs.size || undefined,
+        });
+      } catch {
+        return null;
+      }
+    },
+    [id, title, year, ep.season, ep.episode, absEp, ep.runtime]
+  );
+
   return (
     <div
       className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 sm:px-6 py-3.5 min-w-0 overflow-hidden transition-colors ${
@@ -1026,7 +1082,8 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
                   dataSaverEpMp4,
                   dsMp4Filename,
                   ep.season,
-                  ep.episode
+                  ep.episode,
+                  () => refreshDataSaverHref("mp4")
                 );
               }}
               aria-label={`Download ${code} 360p Data Saver MP4 (<= 200 MB)`}
@@ -1087,7 +1144,8 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
                   dataSaverEpMkv,
                   dsMkvFilename,
                   ep.season,
-                  ep.episode
+                  ep.episode,
+                  () => refreshDataSaverHref("mkv")
                 );
               }}
               aria-label={`Download ${code} 360p Data Saver MKV (<= 200 MB)`}
@@ -1131,7 +1189,8 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
                   dataSaverEpMp4,
                   dsMp4Filename,
                   ep.season,
-                  ep.episode
+                  ep.episode,
+                  () => refreshDataSaverHref("mp4")
                 );
               }}
               aria-label={`Download ${code} 360p Data Saver MP4 (<= 200 MB)`}

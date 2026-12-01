@@ -1,3 +1,14 @@
+export function validateSameOriginApiDownloadUrl(
+  rawUrl: string | null | undefined
+): string | null {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 4096) return null;
+  if (/[\r\n\0]/.test(trimmed)) return null;
+  if (!trimmed.startsWith("/api/") || trimmed.startsWith("//")) return null;
+  return trimmed;
+}
+
 export function isValidMediaPreflightResponse(
   status: number,
   contentType: string | null | undefined
@@ -49,14 +60,16 @@ export function triggerBrowserAnchorDownload(url: string, filename: string): voi
   anchor.style.display = "none";
   document.body.appendChild(anchor);
   anchor.click();
-  document.body.removeChild(anchor);
+  setTimeout(() => {
+    anchor.remove();
+  }, 2000);
 }
 
 async function runSingleHeadPreflight(
   url: string,
   externalSignal?: AbortSignal
 ): Promise<
-  | { ok: true; status: number }
+  | { ok: true; status: number; resolvedUrl: string | null }
   | { ok: false; status: number; error: string }
 > {
   const timeoutCtrl = new AbortController();
@@ -71,25 +84,43 @@ async function runSingleHeadPreflight(
       cache: "no-store",
       signal: combinedSignal,
     });
+    let ct = res.headers.get("content-type");
 
-    if (res.status === 405 || res.status === 501) {
+    if (
+      res.status === 405 ||
+      res.status === 501 ||
+      (res.status === 403 && !(ct || "").toLowerCase().includes("application/json"))
+    ) {
       res = await fetch(url, {
         method: "GET",
         headers: { Range: "bytes=0-0" },
         cache: "no-store",
         signal: combinedSignal,
       });
+      ct = res.headers.get("content-type");
+      if (isValidMediaPreflightResponse(res.status, ct)) {
+        void res.body?.cancel().catch(() => {});
+      }
+    }
+
+    if (isValidMediaPreflightResponse(res.status, ct)) {
+      const resolvedUrl = validateSameOriginApiDownloadUrl(
+        res.headers.get("x-resolved-download-url")
+      );
+      return { ok: true, status: res.status, resolvedUrl };
+    }
+
+    let bodyJson: { error?: string } | null = null;
+    if ((ct || "").toLowerCase().includes("application/json")) {
+      bodyJson = (await res.json().catch(() => null)) as { error?: string } | null;
+    } else {
       void res.body?.cancel().catch(() => {});
     }
 
-    const ct = res.headers.get("content-type");
-    if (isValidMediaPreflightResponse(res.status, ct)) {
-      return { ok: true, status: res.status };
-    }
     return {
       ok: false,
       status: res.status,
-      error: extractPreflightErrorMessage(res.status),
+      error: extractPreflightErrorMessage(res.status, bodyJson),
     };
   } catch (err: unknown) {
     if (externalSignal?.aborted) {
@@ -133,6 +164,7 @@ export async function preflightAndTriggerDownload(options: {
     return { ok: false, error: probe.error };
   }
 
-  triggerBrowserAnchorDownload(targetUrl, options.filename);
-  return { ok: true, finalUrl: targetUrl };
+  const finalDownloadUrl = probe.resolvedUrl ?? targetUrl;
+  triggerBrowserAnchorDownload(finalDownloadUrl, options.filename);
+  return { ok: true, finalUrl: finalDownloadUrl };
 }
