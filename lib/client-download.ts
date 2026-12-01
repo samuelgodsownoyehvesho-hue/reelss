@@ -60,17 +60,28 @@ async function runSingleHeadPreflight(
   | { ok: false; status: number; error: string }
 > {
   const timeoutCtrl = new AbortController();
-  const timer = setTimeout(() => timeoutCtrl.abort(), 16_000);
+  const timer = setTimeout(() => timeoutCtrl.abort(), 28_000);
   const combinedSignal = externalSignal
     ? AbortSignal.any([timeoutCtrl.signal, externalSignal])
     : timeoutCtrl.signal;
 
   try {
-    const res = await fetch(url, {
+    let res = await fetch(url, {
       method: "HEAD",
       cache: "no-store",
       signal: combinedSignal,
     });
+
+    if (res.status === 405 || res.status === 501) {
+      res = await fetch(url, {
+        method: "GET",
+        headers: { Range: "bytes=0-0" },
+        cache: "no-store",
+        signal: combinedSignal,
+      });
+      void res.body?.cancel().catch(() => {});
+    }
+
     const ct = res.headers.get("content-type");
     if (isValidMediaPreflightResponse(res.status, ct)) {
       return { ok: true, status: res.status };

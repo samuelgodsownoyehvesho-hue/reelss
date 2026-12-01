@@ -256,12 +256,7 @@ export function SeriesBatchPanel({
         json = await queryOnce(true);
       }
 
-      const chosen = selectBatchLinkByPreference(json?.links ?? [], pref);
-      let resolvedLink: MovieboxLinkItem | null = null;
-      if (chosen && chosen.direct) {
-        resolvedLink = chosen;
-      } else if (json?.links && json.links.length > 0) {
-        // If MovieBox only returned DASH/HLS streams (no direct MP4), synthesize a 360p Data Saver MP4 fallback
+      const buildDataSaverFallbackLink = (): MovieboxLinkItem => {
         const dsHref = buildDataSaver360Href({
           format: "mp4",
           type: "tv",
@@ -271,44 +266,100 @@ export function SeriesBatchPanel({
           se,
           ep,
           absEp,
-          durationSeconds: json.durationSeconds ?? null,
+          durationSeconds: json?.durationSeconds ?? null,
         });
-        resolvedLink = {
-          ...json.links[0],
+        return {
+          ...(json?.links?.[0] ?? {
+            id: "datasaver-360",
+            resolution: 360,
+            codec: "H264",
+            url: dsHref,
+            signCookie: "",
+            streamUrl: dsHref,
+          }),
           quality: "360p",
           size: 0,
           sizeLabel: "<= 200 MB",
           direct: true,
           downloadUrl: dsHref,
         };
+      };
+
+      const chosen = selectBatchLinkByPreference(json?.links ?? [], pref);
+      const otherDirect = (json?.links ?? []).filter(
+        (l) => l.direct && l.id !== chosen?.id
+      );
+      const candidates: MovieboxLinkItem[] = [];
+      if (chosen && chosen.direct) {
+        candidates.push(chosen, ...otherDirect);
+      } else if (otherDirect.length > 0) {
+        candidates.push(...otherDirect);
+      }
+      if (json?.links && json.links.length > 0) {
+        candidates.push(buildDataSaverFallbackLink());
       }
 
-      if (!resolvedLink) {
+      if (candidates.length === 0) {
         throw new Error("No direct MP4 available");
       }
 
+      let resolvedLink = candidates[0];
+
       if (autoDownload) {
-        const epFilename = buildSafeMediaDownloadFilename({
-          title,
-          tag: resolvedLink.quality,
-          ext: "mp4",
-          type: "tv",
-          se,
-          ep,
-        });
-        const probe = await preflightAndTriggerDownload({
-          url: resolvedLink.downloadUrl,
-          filename: epFilename,
-          signal,
-        });
-        if (!probe.ok) {
-          throw new Error(probe.error);
+        let lastProbeError = "Stream unavailable";
+        let succeeded = false;
+
+        for (let idx = 0; idx < candidates.length; idx += 1) {
+          const cand = candidates[idx];
+          const epFilename = buildSafeMediaDownloadFilename({
+            title,
+            tag: cand.downloadUrl.startsWith("/api/datasaver")
+              ? "360p DataSaver"
+              : cand.quality,
+            ext: "mp4",
+            type: "tv",
+            se,
+            ep,
+          });
+          const probe = await preflightAndTriggerDownload({
+            url: cand.downloadUrl,
+            filename: epFilename,
+            signal,
+            onRefreshUrl:
+              idx === 0
+                ? async () => {
+                    const refreshed = await queryOnce(true).catch(() => null);
+                    const freshChosen = selectBatchLinkByPreference(
+                      refreshed?.links ?? [],
+                      pref
+                    );
+                    if (freshChosen?.direct && freshChosen.url !== cand.url) {
+                      resolvedLink = freshChosen;
+                      return freshChosen.downloadUrl;
+                    }
+                    return null;
+                  }
+                : undefined,
+          });
+          if (probe.ok) {
+            resolvedLink = cand;
+            succeeded = true;
+            break;
+          }
+          if (signal?.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+          }
+          lastProbeError = probe.error;
+        }
+
+        if (!succeeded) {
+          throw new Error(lastProbeError);
         }
       }
 
       setEpStates((prev) => ({
         ...prev,
-        [key]: { status: autoDownload ? "done" : "ready", link: resolvedLink! },
+        [key]: { status: autoDownload ? "done" : "ready", link: resolvedLink },
       }));
       return resolvedLink;
     } catch (err: unknown) {
@@ -724,7 +775,7 @@ export function SeriesBatchPanel({
           No episodes listed for this selection.
         </div>
       ) : (
-        <div className="divide-y divide-white/10 max-h-[520px] overflow-y-auto">
+        <div className="divide-y divide-white/10 max-h-[520px] overflow-y-auto overflow-x-hidden">
           {displayedEpisodes.map((ep) => {
             const key = episodeKey(ep.season, ep.episode);
             const absEp = (seasonOffsetMap[ep.season] ?? 0) + ep.episode;
@@ -903,7 +954,7 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
 
   return (
     <div
-      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 sm:px-6 py-3.5 transition-colors ${
+      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 sm:px-6 py-3.5 min-w-0 overflow-hidden transition-colors ${
         isInspecting ? "bg-[#282828]" : "hover:bg-[#232323]"
       }`}
     >
@@ -938,7 +989,7 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
         </button>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 shrink-0 pl-7 sm:pl-0">
+      <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full sm:shrink-0 pl-7 sm:pl-0">
         <button
           type="button"
           onClick={() => onSelectEpisode(ep.season, ep.episode)}
@@ -954,15 +1005,45 @@ const SeriesEpisodeRow = React.memo(function SeriesEpisodeRow({
         </button>
 
         {state?.status === "error" ? (
-          <button
-            type="button"
-            onClick={() =>
-              void onResolveEpisode(ep.season, ep.episode, undefined, true)
-            }
-            className="inline-flex h-8 items-center rounded-md bg-amber-500/15 px-2.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 whitespace-nowrap shrink-0"
-          >
-            Retry ({state.error})
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() =>
+                void onResolveEpisode(ep.season, ep.episode, undefined, true)
+              }
+              title={state.error}
+              className="inline-flex min-h-8 h-auto max-w-full items-center rounded-md bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 text-left leading-snug whitespace-normal break-words"
+            >
+              Retry MP4
+            </button>
+            <a
+              href={dataSaverEpMp4}
+              download={dsMp4Filename}
+              onClick={(e) => {
+                e.preventDefault();
+                void onPreflightDownload(
+                  key,
+                  dataSaverEpMp4,
+                  dsMp4Filename,
+                  ep.season,
+                  ep.episode
+                );
+              }}
+              aria-label={`Download ${code} 360p Data Saver MP4 (<= 200 MB)`}
+              title="Data Saver 360p MP4 (<= 200 MB max)"
+              className="inline-flex h-8 items-center rounded-md bg-[#262626] px-2.5 text-xs font-semibold text-emerald-300 hover:bg-[#333] whitespace-nowrap shrink-0"
+            >
+              360p
+            </a>
+            {state.error && (
+              <span
+                role="alert"
+                className="w-full text-[11px] text-amber-300/90 leading-snug break-words"
+              >
+                {state.error}
+              </span>
+            )}
+          </>
         ) : state?.link ? (
           <>
             <a

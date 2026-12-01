@@ -681,8 +681,8 @@ export async function GET(req: NextRequest) {
       signal: upstreamAbort.signal,
     }).catch(() => null);
 
-    // If pre-resolved u= expired, re-resolve fresh URL once before giving up
-    if ((!upstream || !upstream.ok) && parsed.data.u && effectiveId && !req.signal.aborted) {
+    // If resolved/cached URL expired, re-resolve fresh URL once before giving up
+    if ((!upstream || !upstream.ok) && effectiveId && !req.signal.aborted) {
       const fresh = await resolveLinksWithRetry(parsed.data, true);
       if (fresh && fresh.links.length > 0) {
         candidateLinks = fresh.links;
@@ -830,8 +830,8 @@ export async function GET(req: NextRequest) {
     upstreamAbort,
   });
 
-  // If pre-resolved u= expired mid-pipe, re-resolve fresh URL once and retry pipe:0
-  if (!ffSession.ok && parsed.data.u && effectiveId && !req.signal.aborted) {
+  // If source URL expired mid-pipe, re-resolve fresh URL once and retry pipe:0
+  if (!ffSession.ok && effectiveId && !req.signal.aborted) {
     const fresh = await resolveLinksWithRetry(parsed.data, true);
     if (fresh && fresh.links.length > 0) {
       candidateLinks = fresh.links;

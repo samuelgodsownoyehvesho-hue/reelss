@@ -189,10 +189,11 @@ async function fetchRelayUpstream(options: {
     if (
       i + 1 < profiles.length &&
       (res.status === 403 ||
+        res.status === 404 ||
         res.status === 410 ||
         res.status === 428 ||
         res.status === 429 ||
-        res.status === 504)
+        res.status >= 500)
     ) {
       void res.body?.cancel().catch(() => {});
       lastRes = res;
@@ -325,7 +326,7 @@ export async function openMovieboxRelayResponse(options: {
 
     if (
       isHead &&
-      (!upstreamRes.ok || !upstreamRes.headers.get("content-length"))
+      (!isUsableMediaResponse(upstreamRes, true) || !upstreamRes.headers.get("content-length"))
     ) {
       void upstreamRes.body?.cancel().catch(() => {});
       upstreamRes = await fetchRelayUpstream({
@@ -335,6 +336,18 @@ export async function openMovieboxRelayResponse(options: {
         signCookie: signCookie || undefined,
         signal: options.signal,
       });
+
+      // Some CDNs/proxies reject Range: bytes=0-0 on probe; verify with plain GET headers before failing
+      if (!isUsableMediaResponse(upstreamRes, true)) {
+        void upstreamRes.body?.cancel().catch(() => {});
+        upstreamRes = await fetchRelayUpstream({
+          url: check.url,
+          method: "GET",
+          range: null,
+          signCookie: signCookie || undefined,
+          signal: options.signal,
+        });
+      }
     }
 
     if (!isHead && upstreamRes.status === 416 && clientRange) {
@@ -348,15 +361,15 @@ export async function openMovieboxRelayResponse(options: {
       });
     }
 
-    // If a cached/edge-signed CDN URL failed or expired (403/404/410/504/HTML), re-resolve fresh URL once
-    if (!isUsableMediaResponse(upstreamRes, isHead) && (/^\d{13,}$/.test(mid) || (mid && mtitle))) {
+    // If a cached/edge-signed CDN URL failed or expired (403/404/410/502/504/HTML), re-resolve fresh URLs and test candidates
+    if (!isUsableMediaResponse(upstreamRes, isHead) && (mid || mtitle)) {
       void upstreamRes.body?.cancel().catch(() => {});
       const { resolveMovieboxLinks } = await import("./moviebox");
       const targetRes = Number.parseInt(mqRaw, 10);
       const mse = Number.parseInt(mseRaw, 10);
       const mep = Number.parseInt(mepRaw, 10);
       const fresh = await resolveMovieboxLinks({
-        id: mid,
+        id: mid || "0",
         type: mtype ?? (mse > 0 && mep > 0 ? "tv" : undefined),
         title: mtitle || undefined,
         se: Number.isFinite(mse) && mse > 0 ? mse : undefined,
@@ -365,27 +378,44 @@ export async function openMovieboxRelayResponse(options: {
         bypassCache: true,
       }).catch(() => null);
 
-      const candidate =
-        fresh?.links.find(
-          (l) =>
-            l.direct &&
-            Number.isFinite(targetRes) &&
-            l.resolution === targetRes
-        ) ||
-        fresh?.links.find((l) => l.direct) ||
-        fresh?.links[0];
+      const orderedCandidates = [
+        ...(fresh?.links.filter(
+          (l) => l.direct && Number.isFinite(targetRes) && l.resolution === targetRes
+        ) ?? []),
+        ...(fresh?.links.filter((l) => l.direct) ?? []),
+        ...(fresh?.links ?? []),
+      ].filter(
+        (item, idx, arr) => arr.findIndex((other) => other.url === item.url) === idx
+      );
 
-      if (candidate) {
+      for (const candidate of orderedCandidates.slice(0, 3)) {
         const freshCheck = await assertSafeMovieboxRelayUrl(candidate.url);
-        if (freshCheck.ok) {
-          upstreamRes = await fetchRelayUpstream({
+        if (!freshCheck.ok) continue;
+
+        let candidateRes = await fetchRelayUpstream({
+          url: freshCheck.url,
+          method: isHead ? "HEAD" : "GET",
+          range: isHead ? "bytes=0-0" : clientRange,
+          signCookie: candidate.signCookie || undefined,
+          signal: options.signal,
+        });
+
+        if (isHead && !isUsableMediaResponse(candidateRes, true)) {
+          void candidateRes.body?.cancel().catch(() => {});
+          candidateRes = await fetchRelayUpstream({
             url: freshCheck.url,
-            method: isHead ? "HEAD" : "GET",
-            range: isHead ? "bytes=0-0" : clientRange,
+            method: "GET",
+            range: null,
             signCookie: candidate.signCookie || undefined,
             signal: options.signal,
           });
         }
+
+        upstreamRes = candidateRes;
+        if (isUsableMediaResponse(upstreamRes, isHead)) {
+          break;
+        }
+        void upstreamRes.body?.cancel().catch(() => {});
       }
     }
 
