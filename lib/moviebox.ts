@@ -534,6 +534,8 @@ export function normalizeMovieboxLinks(
     movieboxSe?: number;
     movieboxEp?: number;
     allow4k?: boolean;
+    tmdbOrImdbId?: string;
+    mediaType?: "movie" | "tv";
   }
 ): MovieboxLinkItem[] {
   if (!Array.isArray(rawCandidates) || rawCandidates.length === 0) return [];
@@ -596,6 +598,8 @@ export function normalizeMovieboxLinks(
       streamParams.set("mse", String(actualSe));
       streamParams.set("mep", String(actualEp));
     }
+    if (options.tmdbOrImdbId) streamParams.set("tid", options.tmdbOrImdbId);
+    if (options.mediaType) streamParams.set("mtype", options.mediaType);
 
     const downloadParams = new URLSearchParams({
       u: resolvedUrl,
@@ -609,6 +613,8 @@ export function normalizeMovieboxLinks(
       downloadParams.set("mse", String(actualSe));
       downloadParams.set("mep", String(actualEp));
     }
+    if (options.tmdbOrImdbId) downloadParams.set("tid", options.tmdbOrImdbId);
+    if (options.mediaType) downloadParams.set("mtype", options.mediaType);
 
     const item: MovieboxLinkItem = {
       id: String(raw.id || `${options.subjectId}-${quality}-${codec}`),
@@ -1612,6 +1618,8 @@ export async function resolveMovieboxLinks(input: {
           movieboxSe: movieboxSe > 0 ? movieboxSe : undefined,
           movieboxEp: movieboxEp > 0 ? movieboxEp : undefined,
           allow4k: input.allow4k,
+          tmdbOrImdbId: !isDirectSubjectId ? String(input.id) : undefined,
+          mediaType: input.type ?? (resolvedSeForName > 0 && resolvedEpForName > 0 ? "tv" : "movie"),
         })
       : [];
 

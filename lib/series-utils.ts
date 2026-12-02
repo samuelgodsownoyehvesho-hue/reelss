@@ -199,6 +199,7 @@ export function buildDataSaver360Href(options: {
   format: "mp4" | "mkv";
   type: "movie" | "tv";
   id: number | string;
+  tid?: number | string;
   title: string;
   year?: string;
   se?: number;
@@ -215,6 +216,9 @@ export function buildDataSaver360Href(options: {
     id: String(options.id),
     title: options.title,
   });
+  if (options.tid && String(options.tid) !== String(options.id)) {
+    params.set("tid", String(options.tid));
+  }
   if (options.year) params.set("year", options.year);
   if (options.type === "tv") {
     params.set("se", String(Math.max(1, options.se ?? 1)));

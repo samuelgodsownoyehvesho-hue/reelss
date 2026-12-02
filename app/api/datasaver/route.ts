@@ -7,6 +7,10 @@ import {
   type MovieboxLinkItem,
 } from "@/lib/moviebox";
 import {
+  isServerlessDeployment,
+  resolveBraflixCdnFallbackUrl,
+} from "@/lib/braflix-fallback";
+import {
   assertSafeMovieboxRelayUrl,
   buildMovieboxFfmpegHeaders,
   openMovieboxRelayResponse,
@@ -53,6 +57,12 @@ const datasaverQuerySchema = z.object({
       z.string().regex(/^tt\d{5,10}$/),
     ])
     .optional(),
+  tid: z
+    .union([
+      z.string().regex(/^\d{1,25}$/),
+      z.string().regex(/^tt\d{5,10}$/),
+    ])
+    .optional(),
   title: z.string().trim().max(200).optional(),
   year: z.string().trim().max(10).optional(),
   se: z.coerce.number().int().min(0).max(200).optional(),
@@ -73,6 +83,7 @@ function parseDatasaverParams(sp: URLSearchParams) {
     type: sp.get("type") ?? undefined,
     id: sp.get("id") ?? undefined,
     mid: sp.get("mid") ?? undefined,
+    tid: sp.get("tid") ?? undefined,
     title: sp.get("title") ?? undefined,
     year: sp.get("year") ?? undefined,
     se: sp.get("se") ?? sp.get("season") ?? undefined,
@@ -147,6 +158,7 @@ function buildResolvedDatasaverUrl(options: {
   format: DataSaverFormat;
   type?: "movie" | "tv";
   id?: string;
+  tid?: string;
   title: string;
   year?: string;
   se?: number;
@@ -162,6 +174,7 @@ function buildResolvedDatasaverUrl(options: {
   });
   if (options.type) params.set("type", options.type);
   if (options.id) params.set("id", options.id);
+  if (options.tid) params.set("tid", options.tid);
   if (options.year) params.set("year", options.year);
   if (options.type === "tv") {
     if (options.se && options.se > 0) params.set("se", String(options.se));
@@ -182,6 +195,79 @@ function buildResolvedDatasaverUrl(options: {
 
   const candidate = `/api/datasaver?${params.toString()}`;
   return candidate.length <= 3500 ? candidate : null;
+}
+
+async function tryBraflixDatasaverFallback(
+  req: NextRequest,
+  params: DatasaverParams,
+  format: DataSaverFormat
+): Promise<NextResponse | null> {
+  const nonSubjectId =
+    params.id && !/^\d{13,}$/.test(params.id)
+      ? params.id
+      : params.mid && !/^\d{13,}$/.test(params.mid)
+        ? params.mid
+        : undefined;
+  const candidateTid = params.tid || nonSubjectId;
+
+  if (!candidateTid && !params.title) {
+    return null;
+  }
+
+  const resolved = await resolveBraflixCdnFallbackUrl({
+    tid: candidateTid,
+    title: params.title,
+    year: params.year,
+    type: params.type,
+    se: params.se,
+    ep: params.ep,
+    quality: "360p",
+    format,
+    explicitName: params.name,
+    signal: req.signal,
+  }).catch(() => ({ ok: false as const }));
+
+  if (!resolved.ok) {
+    return null;
+  }
+
+  if (req.method.toUpperCase() === "HEAD") {
+    const outHeaders = new Headers(CORS_HEADERS);
+    applyChunkedStreamingHeaders(outHeaders, {
+      contentType: resolved.contentType,
+      attachmentFilename: resolved.filename,
+      acceptRanges: true,
+    });
+    if (resolved.contentLength) {
+      applySafeContentLengthHeader(outHeaders, resolved.contentLength);
+    }
+
+    const fileParams = new URLSearchParams({
+      type: resolved.targetType,
+      id: resolved.targetId,
+      quality: "360p",
+      format,
+    });
+    if (resolved.targetType === "tv") {
+      fileParams.set("se", String(Math.max(1, params.se ?? 1)));
+      fileParams.set("ep", String(Math.max(1, params.ep ?? 1)));
+    }
+    if (format === "mp4") {
+      fileParams.set("sub", "none");
+    }
+    outHeaders.set("X-Resolved-Download-Url", `/api/file?${fileParams.toString()}`);
+
+    return new NextResponse(null, { status: 200, headers: outHeaders });
+  }
+
+  return new NextResponse(null, {
+    status: 302,
+    headers: {
+      ...CORS_HEADERS,
+      Location: resolved.cdnUrl,
+      "Cache-Control": "no-store",
+    },
+  });
 }
 
 function buildOrderedDatasaverCandidates(
@@ -605,7 +691,9 @@ async function startFfmpegProcessAndWaitFirstChunk(options: {
 
 export async function HEAD(req: NextRequest) {
   const parsed = parseDatasaverParams(req.nextUrl.searchParams);
-  const effectiveId = parsed.success ? parsed.data.mid || parsed.data.id : undefined;
+  const effectiveId = parsed.success
+    ? parsed.data.mid || parsed.data.id || parsed.data.tid
+    : undefined;
 
   if (!parsed.success || (!effectiveId && !parsed.data.u)) {
     return NextResponse.json(
@@ -615,6 +703,14 @@ export async function HEAD(req: NextRequest) {
   }
 
   const format: DataSaverFormat = parsed.data.format ?? "mp4";
+
+  if (isServerlessDeployment()) {
+    const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+    if (directFallback) {
+      return directFallback;
+    }
+  }
+
   let resolvedTitle = parsed.data.title || "moviebox-video";
   let durationSeconds: number | null = parsed.data.duration ?? null;
   let candidateLinks: MovieboxLinkItem[] = [];
@@ -625,6 +721,8 @@ export async function HEAD(req: NextRequest) {
   if (parsed.data.u) {
     const check = await assertSafeMovieboxRelayUrl(parsed.data.u);
     if (!check.ok) {
+      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      if (directFallback) return directFallback;
       return NextResponse.json(
         { error: check.reason, code: check.status },
         { status: check.status, headers: CORS_HEADERS }
@@ -677,12 +775,16 @@ export async function HEAD(req: NextRequest) {
         durationSeconds = durationSeconds || fresh.durationSeconds;
         candidateLinks = fresh.links;
       } else {
+        const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+        if (directFallback) return directFallback;
         return NextResponse.json(
           { error: probe.error, code: probe.status },
           { status: probe.status, headers: CORS_HEADERS }
         );
       }
     } else {
+      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      if (directFallback) return directFallback;
       return NextResponse.json(
         { error: probe.error, code: probe.status },
         { status: probe.status, headers: CORS_HEADERS }
@@ -691,6 +793,8 @@ export async function HEAD(req: NextRequest) {
   } else if (effectiveId) {
     const resolved = await resolveLinksWithRetry(parsed.data, false);
     if (!resolved || resolved.links.length === 0) {
+      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      if (directFallback) return directFallback;
       return NextResponse.json(
         { error: "No MovieBox video stream found for Data Saver 360p", code: 404 },
         { status: 404, headers: CORS_HEADERS }
@@ -703,6 +807,8 @@ export async function HEAD(req: NextRequest) {
 
   let { source, direct360Stream } = selectSourceForDataSaver360(candidateLinks);
   if (!source) {
+    const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+    if (directFallback) return directFallback;
     return NextResponse.json(
       { error: "No compatible video source found", code: 404 },
       { status: 404, headers: CORS_HEADERS }
@@ -750,6 +856,8 @@ export async function HEAD(req: NextRequest) {
     }
 
     if (!verifiedSource) {
+      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      if (directFallback) return directFallback;
       return NextResponse.json(
         {
           error:
@@ -792,6 +900,8 @@ export async function HEAD(req: NextRequest) {
         (l) => l.direct && l.size > 0 && l.size <= STRICT_DATA_SAVER_MAX_BYTES
       );
     if (!hasSmallMp4Fallback) {
+      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      if (directFallback) return directFallback;
       return NextResponse.json(
         {
           error:
@@ -826,6 +936,7 @@ export async function HEAD(req: NextRequest) {
     format,
     type: parsed.data.type,
     id: effectiveId,
+    tid: parsed.data.tid,
     title: resolvedTitle,
     year: parsed.data.year,
     se: parsed.data.se,
@@ -858,7 +969,9 @@ export async function GET(req: NextRequest) {
   }
 
   const parsed = parseDatasaverParams(req.nextUrl.searchParams);
-  const effectiveId = parsed.success ? parsed.data.mid || parsed.data.id : undefined;
+  const effectiveId = parsed.success
+    ? parsed.data.mid || parsed.data.id || parsed.data.tid
+    : undefined;
 
   if (!parsed.success || (!effectiveId && !parsed.data.u)) {
     return NextResponse.json(
@@ -869,6 +982,14 @@ export async function GET(req: NextRequest) {
 
   const clientRange = req.headers.get("range");
   const format: DataSaverFormat = parsed.data.format ?? "mp4";
+
+  if (isServerlessDeployment()) {
+    const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+    if (directFallback) {
+      return directFallback;
+    }
+  }
+
   let resolvedTitle = parsed.data.title || "moviebox-video";
   let durationSeconds: number | null = parsed.data.duration ?? null;
   let candidateLinks: MovieboxLinkItem[] = [];
@@ -876,6 +997,8 @@ export async function GET(req: NextRequest) {
   if (parsed.data.u) {
     const check = await assertSafeMovieboxRelayUrl(parsed.data.u);
     if (!check.ok) {
+      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      if (directFallback) return directFallback;
       return NextResponse.json(
         { error: check.reason, code: check.status },
         { status: check.status, headers: CORS_HEADERS }
@@ -902,6 +1025,8 @@ export async function GET(req: NextRequest) {
   } else if (effectiveId) {
     const resolved = await resolveLinksWithRetry(parsed.data, false);
     if (!resolved || resolved.links.length === 0) {
+      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      if (directFallback) return directFallback;
       return NextResponse.json(
         { error: "No MovieBox video stream found for Data Saver 360p", code: 404 },
         { status: 404, headers: CORS_HEADERS }
@@ -914,6 +1039,8 @@ export async function GET(req: NextRequest) {
 
   let { source, direct360Stream } = selectSourceForDataSaver360(candidateLinks);
   if (!source) {
+    const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+    if (directFallback) return directFallback;
     return NextResponse.json(
       { error: "No compatible video source found", code: 404 },
       { status: 404, headers: CORS_HEADERS }
@@ -922,6 +1049,8 @@ export async function GET(req: NextRequest) {
 
   let safeCheck = await assertSafeMovieboxRelayUrl(source.url);
   if (!safeCheck.ok) {
+    const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+    if (directFallback) return directFallback;
     return NextResponse.json(
       { error: safeCheck.reason, code: safeCheck.status },
       { status: safeCheck.status, headers: CORS_HEADERS }
@@ -1032,6 +1161,8 @@ export async function GET(req: NextRequest) {
       if (!upstream || !upstream.ok) {
         req.signal.removeEventListener("abort", onAbort);
         upstreamAbort.abort();
+        const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+        if (directFallback) return directFallback;
         return NextResponse.json(
           {
             error:
@@ -1076,6 +1207,8 @@ export async function GET(req: NextRequest) {
       });
       if (passthroughRes) return passthroughRes;
     }
+    const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+    if (directFallback) return directFallback;
     return NextResponse.json(
       {
         error:
@@ -1252,6 +1385,10 @@ export async function GET(req: NextRequest) {
         reqSignal: req.signal,
       });
       if (passthroughRes) return passthroughRes;
+    }
+    if (!req.signal.aborted) {
+      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      if (directFallback) return directFallback;
     }
     return NextResponse.json(
       { error: ffSession.error, code: 502 },

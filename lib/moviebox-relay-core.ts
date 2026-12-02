@@ -117,7 +117,7 @@ async function fetchSingleProfileWithRedirects(options: {
   signal: AbortSignal;
 }): Promise<Response> {
   let currentUrl = options.url;
-  const connectTimeoutMs = options.method === "HEAD" ? 5_500 : 8_000;
+  const connectTimeoutMs = 3_500;
 
   for (let hop = 0; hop < 5; hop += 1) {
     const headers = new Headers({
@@ -202,9 +202,14 @@ async function fetchRelayUpstream(options: {
       signal: options.signal,
     });
 
+    const resCt = (res.headers.get("content-type") || "").toLowerCase();
+    const isHtmlOrJson =
+      resCt.includes("text/html") || resCt.includes("application/json");
+
     if (
       i + 1 < profiles.length &&
-      (res.status === 403 ||
+      (isHtmlOrJson ||
+        res.status === 403 ||
         res.status === 404 ||
         res.status === 410 ||
         res.status === 428 ||

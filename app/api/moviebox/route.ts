@@ -7,6 +7,7 @@ import { titles } from "@/lib/schema";
 import { getTitleDetail } from "@/lib/tmdb";
 import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
 import { fetchBraflixMeta } from "@/lib/file-resolver";
+import { fetchBraflixAsMovieboxLinks } from "@/lib/braflix-fallback";
 import {
   resolveMovieboxLinks,
   type MovieboxResolvePayload,
@@ -147,6 +148,20 @@ export async function GET(req: NextRequest) {
       bypassCache,
     });
 
+    if (payload.links.length === 0) {
+      const braflixLinks = await fetchBraflixAsMovieboxLinks({
+        id,
+        type,
+        title: title || payload.title,
+        year: year || undefined,
+        se,
+        ep,
+      }).catch(() => []);
+      if (braflixLinks.length > 0) {
+        payload.links = braflixLinks;
+      }
+    }
+
     return NextResponse.json<MovieboxResolvePayload>(payload, {
       status: 200,
       headers: {
@@ -155,6 +170,35 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch {
+    const braflixLinks = await fetchBraflixAsMovieboxLinks({
+      id,
+      type,
+      title,
+      year: year || undefined,
+      se,
+      ep,
+    }).catch(() => []);
+
+    if (braflixLinks.length > 0) {
+      return NextResponse.json<MovieboxResolvePayload>(
+        {
+          code: 0,
+          subjectId: null,
+          detailPath: null,
+          title: title || "MovieBox",
+          durationSeconds: null,
+          links: braflixLinks,
+        },
+        {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            "Cache-Control": "no-store",
+          },
+        }
+      );
+    }
+
     return NextResponse.json(
       { error: "MovieBox resolution failed", code: 502 },
       { status: 502, headers: CORS_HEADERS }

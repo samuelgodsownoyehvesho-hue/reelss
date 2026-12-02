@@ -1,4 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
+import {
+  isServerlessDeployment,
+  resolveBraflixCdnFallbackUrl,
+} from "./braflix-fallback";
 import { openMovieboxRelayResponse } from "./moviebox-relay-core";
 import {
   applyChunkedStreamingHeaders,
@@ -19,6 +23,78 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
 };
 
+async function tryBraflixRelayFallback(
+  req: NextRequest,
+  mode: "stream" | "download",
+  signal: AbortSignal
+): Promise<NextResponse | null> {
+  const sp = req.nextUrl.searchParams;
+  const tid = sp.get("tid")?.trim() || undefined;
+  const mid = sp.get("mid")?.trim() || undefined;
+  const mtitle = sp.get("mtitle")?.trim() || undefined;
+  const rawName = sp.get("name")?.trim() || undefined;
+  const mq = sp.get("mq")?.trim() || "";
+  const mseRaw = sp.get("mse")?.trim() || "";
+  const mepRaw = sp.get("mep")?.trim() || "";
+  const mse = Number.parseInt(mseRaw, 10);
+  const mep = Number.parseInt(mepRaw, 10);
+  const format: "mp4" | "mkv" = sp.get("format") === "mkv" ? "mkv" : "mp4";
+  const mtype =
+    sp.get("mtype") === "tv"
+      ? "tv"
+      : sp.get("mtype") === "movie"
+        ? "movie"
+        : Number.isFinite(mse) && mse > 0 && Number.isFinite(mep) && mep > 0
+          ? "tv"
+          : undefined;
+
+  const fallbackId =
+    tid || (mid && !/^\d{13,}$/.test(mid) ? mid : undefined);
+
+  if (!fallbackId && !mtitle) {
+    return null;
+  }
+
+  const qualityTier = mq ? `${mq.replace(/\D+/g, "")}p` : "360p";
+  const resolved = await resolveBraflixCdnFallbackUrl({
+    tid: fallbackId,
+    title: mtitle || rawName?.replace(/\s+\d{3,4}p.*$/i, ""),
+    type: mtype,
+    se: Number.isFinite(mse) && mse > 0 ? mse : undefined,
+    ep: Number.isFinite(mep) && mep > 0 ? mep : undefined,
+    quality: qualityTier,
+    format,
+    explicitName: rawName,
+    signal,
+  }).catch(() => ({ ok: false as const }));
+
+  if (!resolved.ok) {
+    return null;
+  }
+
+  if (req.method.toUpperCase() === "HEAD") {
+    const outHeaders = new Headers(CORS_HEADERS);
+    applyChunkedStreamingHeaders(outHeaders, {
+      contentType: resolved.contentType,
+      attachmentFilename: mode === "download" ? resolved.filename : null,
+      acceptRanges: true,
+    });
+    if (resolved.contentLength) {
+      applySafeContentLengthHeader(outHeaders, resolved.contentLength);
+    }
+    return new NextResponse(null, { status: 200, headers: outHeaders });
+  }
+
+  return new NextResponse(null, {
+    status: 302,
+    headers: {
+      ...CORS_HEADERS,
+      Location: resolved.cdnUrl,
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
 export async function handleMovieboxRelay(
   req: NextRequest,
   mode: "stream" | "download"
@@ -28,6 +104,19 @@ export async function handleMovieboxRelay(
   req.signal.addEventListener("abort", onAbort, { once: true });
 
   try {
+    // On serverless platforms (Vercel/Netlify), never stream multi-hundred MB videos through
+    // the serverless function — hand off directly via 302 redirect to the CDN whenever available.
+    if (isServerlessDeployment()) {
+      const directFallback = await tryBraflixRelayFallback(
+        req,
+        mode,
+        upstreamAbort.signal
+      );
+      if (directFallback) {
+        return directFallback;
+      }
+    }
+
     const opened = await openMovieboxRelayResponse({
       searchParams: req.nextUrl.searchParams,
       method: req.method,
@@ -37,6 +126,15 @@ export async function handleMovieboxRelay(
     });
 
     if (!opened.ok) {
+      const directFallback = await tryBraflixRelayFallback(
+        req,
+        mode,
+        upstreamAbort.signal
+      );
+      if (directFallback) {
+        return directFallback;
+      }
+
       upstreamAbort.abort();
       return NextResponse.json(
         { error: opened.error, code: opened.status },
