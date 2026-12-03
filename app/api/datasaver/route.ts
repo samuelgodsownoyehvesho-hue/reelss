@@ -13,7 +13,6 @@ import {
   rewriteUrlHost,
 } from "@/lib/file-resolver";
 import {
-  isServerlessDeployment,
   resolveBraflixCdnFallbackUrl,
   type BraflixCdnFallbackSuccess,
 } from "@/lib/braflix-fallback";
@@ -28,7 +27,9 @@ import {
   computeDataSaver360Plan,
   getFfmpegPathOrNull,
   isStaticFfmpegBinary,
+  MAX_MKV_REMUX_SOURCE_BYTES,
   probeMediaDurationFromBuffer,
+  probeMediaDurationSeconds,
   selectSourceForDataSaver360,
   STRICT_DATA_SAVER_MAX_BYTES,
   type DataSaverFormat,
@@ -37,6 +38,7 @@ import {
 import {
   applyChunkedStreamingHeaders,
   applySafeContentLengthHeader,
+  parseContentRangeHeader,
   sanitizeMediaFilename,
   shouldIncludeContentLength,
 } from "@/lib/stream-headers";
@@ -346,9 +348,24 @@ function streamFfmpegSessionResponse(options: {
   req.signal.addEventListener("abort", activeSession.stopAll, { once: true });
 
   let closed = false;
+  let totalEmittedBytes = 0;
   const webStream = new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(new Uint8Array(activeSession.firstChunk));
+      const initialSlice =
+        activeSession.firstChunk.byteLength > STRICT_DATA_SAVER_MAX_BYTES
+          ? activeSession.firstChunk.subarray(0, STRICT_DATA_SAVER_MAX_BYTES)
+          : activeSession.firstChunk;
+      if (initialSlice.byteLength > 0) {
+        totalEmittedBytes += initialSlice.byteLength;
+        controller.enqueue(new Uint8Array(initialSlice));
+      }
+      if (totalEmittedBytes >= STRICT_DATA_SAVER_MAX_BYTES) {
+        closed = true;
+        req.signal.removeEventListener("abort", activeSession.stopAll);
+        activeSession.stopAll();
+        controller.close();
+        return;
+      }
 
       const stdout = activeSession.child.stdout;
       if (!stdout) {
@@ -358,8 +375,30 @@ function streamFfmpegSessionResponse(options: {
 
       const onData = (chunk: Buffer) => {
         if (closed) return;
+        const remaining = STRICT_DATA_SAVER_MAX_BYTES - totalEmittedBytes;
+        if (remaining <= 0) {
+          closed = true;
+          req.signal.removeEventListener("abort", activeSession.stopAll);
+          activeSession.stopAll();
+          try {
+            controller.close();
+          } catch {
+            // already closed
+          }
+          return;
+        }
+
+        const outChunk = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
         try {
-          controller.enqueue(new Uint8Array(chunk));
+          totalEmittedBytes += outChunk.byteLength;
+          controller.enqueue(new Uint8Array(outChunk));
+          if (totalEmittedBytes >= STRICT_DATA_SAVER_MAX_BYTES) {
+            closed = true;
+            req.signal.removeEventListener("abort", activeSession.stopAll);
+            activeSession.stopAll();
+            controller.close();
+            return;
+          }
           if ((controller.desiredSize ?? 1) <= 0) {
             stdout.pause();
           }
@@ -465,14 +504,12 @@ async function tryBraflixDatasaverFallback(
       ? parsedContentLen
       : 0) || resolved.matchedSize;
 
-  const alreadyUnder200Mb =
-    knownSize > 0 &&
-    knownSize <= STRICT_DATA_SAVER_MAX_BYTES &&
-    (format === "mp4" || knownSize <= 190 * 1024 * 1024);
+  const maxDirectSize =
+    format === "mkv" ? MAX_MKV_REMUX_SOURCE_BYTES : STRICT_DATA_SAVER_MAX_BYTES;
+  const alreadyUnder200Mb = knownSize > 0 && knownSize <= maxDirectSize;
 
   const ffmpegBin = getFfmpegPathOrNull();
-  const canTranscodePersistently =
-    !alreadyUnder200Mb && !isServerlessDeployment() && Boolean(ffmpegBin);
+  const canTranscodePersistently = !alreadyUnder200Mb && Boolean(ffmpegBin);
 
   const effectiveDuration =
     params.duration && params.duration > 0
@@ -487,7 +524,7 @@ async function tryBraflixDatasaverFallback(
     });
     const safeName = buildDatasaverFilename({
       explicitName: params.name,
-      title: params.title || resolved.targetId,
+      title: cleanTitle || params.title || resolved.targetId,
       type: resolved.targetType,
       se: params.se,
       ep: params.ep,
@@ -588,6 +625,18 @@ async function tryBraflixDatasaverFallback(
     );
   }
 
+  // Strictly refuse to redirect/passthrough any fallback file unless verified <= 199 MB
+  if (!alreadyUnder200Mb) {
+    return NextResponse.json(
+      {
+        error:
+          "Cannot enforce <= 200 MB Data Saver limit without FFmpeg for this stream size",
+        code: 503,
+      },
+      { status: 503, headers: CORS_HEADERS }
+    );
+  }
+
   if (req.method.toUpperCase() === "HEAD") {
     const outHeaders = new Headers(CORS_HEADERS);
     applyChunkedStreamingHeaders(outHeaders, {
@@ -595,11 +644,10 @@ async function tryBraflixDatasaverFallback(
       attachmentFilename: resolved.filename,
       acceptRanges: true,
     });
-    if (resolved.contentLength) {
-      applySafeContentLengthHeader(outHeaders, resolved.contentLength);
-    } else if (alreadyUnder200Mb && knownSize > 0) {
-      applySafeContentLengthHeader(outHeaders, String(knownSize));
-    }
+    applySafeContentLengthHeader(
+      outHeaders,
+      resolved.contentLength || String(knownSize)
+    );
 
     const fileParams = new URLSearchParams({
       type: resolved.targetType,
@@ -765,16 +813,36 @@ async function createPassthroughWebResponse(options: {
   }
 
   const reader = options.stream.getReader();
+  let totalEmittedBytes = 0;
   const webStream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
+        const remaining = STRICT_DATA_SAVER_MAX_BYTES - totalEmittedBytes;
+        if (remaining <= 0) {
+          options.reqSignal.removeEventListener("abort", options.onAbort);
+          options.upstreamAbort.abort();
+          void reader.cancel().catch(() => {});
+          controller.close();
+          return;
+        }
         const { done, value } = await reader.read();
         if (done) {
           options.reqSignal.removeEventListener("abort", options.onAbort);
           controller.close();
           return;
         }
-        if (value) controller.enqueue(value);
+        if (value && value.byteLength > 0) {
+          const outSlice =
+            value.byteLength > remaining ? value.subarray(0, remaining) : value;
+          totalEmittedBytes += outSlice.byteLength;
+          controller.enqueue(outSlice);
+          if (totalEmittedBytes >= STRICT_DATA_SAVER_MAX_BYTES) {
+            options.reqSignal.removeEventListener("abort", options.onAbort);
+            options.upstreamAbort.abort();
+            void reader.cancel().catch(() => {});
+            controller.close();
+          }
+        }
       } catch (err) {
         options.reqSignal.removeEventListener("abort", options.onAbort);
         options.upstreamAbort.abort();
@@ -792,6 +860,20 @@ async function createPassthroughWebResponse(options: {
     status,
     headers: outHeaders,
   });
+}
+
+function getUpstreamReportedTotalBytes(upstream: {
+  rawContentLength?: string | null;
+  contentRange?: string | null;
+}): number {
+  const parsedRange = parseContentRangeHeader(upstream.contentRange);
+  if (parsedRange?.total && parsedRange.total > 0) {
+    return parsedRange.total;
+  }
+  const len = upstream.rawContentLength
+    ? Number.parseInt(upstream.rawContentLength, 10)
+    : 0;
+  return Number.isFinite(len) && len > 0 ? len : 0;
 }
 
 async function tryPassthroughSmallMp4(options: {
@@ -822,6 +904,14 @@ async function tryPassthroughSmallMp4(options: {
       });
       if (!upstream.ok) {
         options.reqSignal.removeEventListener("abort", onAbort);
+        upstreamAbort.abort();
+        continue;
+      }
+
+      const actualTotal = getUpstreamReportedTotalBytes(upstream);
+      if (actualTotal > STRICT_DATA_SAVER_MAX_BYTES) {
+        options.reqSignal.removeEventListener("abort", onAbort);
+        void upstream.stream.cancel().catch(() => {});
         upstreamAbort.abort();
         continue;
       }
@@ -1058,7 +1148,7 @@ export async function HEAD(req: NextRequest) {
 
   const format: DataSaverFormat = parsed.data.format ?? "mp4";
 
-  if (parsed.data.src === "fb" || isServerlessDeployment()) {
+  if (parsed.data.src === "fb") {
     const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
     if (directFallback) {
       return directFallback;
@@ -1347,7 +1437,7 @@ export async function GET(req: NextRequest) {
   const clientRange = req.headers.get("range");
   const format: DataSaverFormat = parsed.data.format ?? "mp4";
 
-  if (parsed.data.src === "fb" || isServerlessDeployment()) {
+  if (parsed.data.src === "fb") {
     const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
     if (directFallback) {
       return directFallback;
@@ -1440,13 +1530,14 @@ export async function GET(req: NextRequest) {
     direct360Stream,
   });
 
-  // 1. Direct passthrough if an upstream 360p H.264 MP4 is already <= 200 MB
+  // 1. Direct passthrough if an upstream 360p H.264 MP4 is already strictly <= 199 MB
   if (plan.strategy === "passthrough") {
     const upstreamAbort = new AbortController();
     const onAbort = () => upstreamAbort.abort();
     req.signal.addEventListener("abort", onAbort, { once: true });
 
     let upstream: Awaited<ReturnType<typeof openMovieboxRelayUpstreamStream>> | null = null;
+    let rejectedOversizedPassthrough = false;
     const initialCandidates = buildOrderedDatasaverCandidates(candidateLinks, source).filter(
       (c) =>
         c.url === source?.url ||
@@ -1459,24 +1550,38 @@ export async function GET(req: NextRequest) {
       const host = check.url.hostname.toLowerCase();
       if (blockedHosts.has(host)) continue;
 
-      upstream = await openMovieboxRelayUpstreamStream({
+      const candUpstream = await openMovieboxRelayUpstreamStream({
         rawUrl: check.url.toString(),
         signCookie: cand.signCookie || undefined,
         range: clientRange,
         signal: upstreamAbort.signal,
       }).catch(() => null);
-      if (upstream && upstream.ok) {
+      if (candUpstream && candUpstream.ok) {
+        const reportedTotal = getUpstreamReportedTotalBytes(candUpstream);
+        if (reportedTotal > STRICT_DATA_SAVER_MAX_BYTES) {
+          void candUpstream.stream.cancel().catch(() => {});
+          rejectedOversizedPassthrough = true;
+          continue;
+        }
+        upstream = candUpstream;
         source = cand;
         safeCheck = check;
         break;
       }
-      if (upstream && !upstream.ok && isUpstreamBlockFailure(upstream.status, upstream.reason)) {
+      upstream = candUpstream;
+      if (candUpstream && !candUpstream.ok && isUpstreamBlockFailure(candUpstream.status, candUpstream.reason)) {
         blockedHosts.add(host);
       }
     }
 
-    // If resolved/cached URL failed, re-resolve fresh URLs once and test unblocked candidates
-    if ((!upstream || !upstream.ok) && effectiveId && !didRefreshLinks && !req.signal.aborted) {
+    // If resolved/cached URL failed (not merely oversized), re-resolve fresh URLs once
+    if (
+      (!upstream || !upstream.ok) &&
+      !rejectedOversizedPassthrough &&
+      effectiveId &&
+      !didRefreshLinks &&
+      !req.signal.aborted
+    ) {
       didRefreshLinks = true;
       const fresh = await resolveLinksWithRetry(parsed.data, true);
       if (fresh && fresh.links.length > 0) {
@@ -1515,18 +1620,26 @@ export async function GET(req: NextRequest) {
               const host = freshCheck.url.hostname.toLowerCase();
               if (blockedHosts.has(host)) continue;
 
-              upstream = await openMovieboxRelayUpstreamStream({
+              const candUpstream = await openMovieboxRelayUpstreamStream({
                 rawUrl: freshCheck.url.toString(),
                 signCookie: cand.signCookie || undefined,
                 range: clientRange,
                 signal: upstreamAbort.signal,
               }).catch(() => null);
-              if (upstream && upstream.ok) {
+              if (candUpstream && candUpstream.ok) {
+                const reportedTotal = getUpstreamReportedTotalBytes(candUpstream);
+                if (reportedTotal > STRICT_DATA_SAVER_MAX_BYTES) {
+                  void candUpstream.stream.cancel().catch(() => {});
+                  rejectedOversizedPassthrough = true;
+                  continue;
+                }
+                upstream = candUpstream;
                 source = cand;
                 safeCheck = freshCheck;
                 break;
               }
-              if (upstream && !upstream.ok && isUpstreamBlockFailure(upstream.status, upstream.reason)) {
+              upstream = candUpstream;
+              if (candUpstream && !candUpstream.ok && isUpstreamBlockFailure(candUpstream.status, candUpstream.reason)) {
                 blockedHosts.add(host);
               }
             }
@@ -1538,27 +1651,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    if (plan.strategy === "passthrough") {
-      if (!upstream || !upstream.ok) {
-        req.signal.removeEventListener("abort", onAbort);
-        upstreamAbort.abort();
-        const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
-        if (directFallback) return directFallback;
-        return NextResponse.json(
-          {
-            error:
-              upstream && !upstream.ok
-                ? upstream.reason
-                : "Data Saver stream relay failed",
-            code: upstream && !upstream.ok ? upstream.status : 502,
-          },
-          {
-            status: upstream && !upstream.ok ? upstream.status : 502,
-            headers: CORS_HEADERS,
-          }
-        );
-      }
-
+    if (upstream && upstream.ok) {
       return await createPassthroughWebResponse({
         status: upstream.status,
         stream: upstream.stream,
@@ -1570,9 +1663,40 @@ export async function GET(req: NextRequest) {
         contentRange: upstream.contentRange,
         acceptRanges: upstream.acceptRanges,
       });
+    }
+
+    req.signal.removeEventListener("abort", onAbort);
+    upstreamAbort.abort();
+
+    if (rejectedOversizedPassthrough) {
+      // Upstream exceeded 199 MB despite cached hint -> fall through to FFmpeg <= 199 MB transcode
+      direct360Stream = null;
+      plan = computeDataSaver360Plan({
+        durationSeconds,
+        format,
+        direct360Stream: null,
+      });
     } else {
-      req.signal.removeEventListener("abort", onAbort);
-      upstreamAbort.abort();
+      const directFallback = await tryBraflixDatasaverFallback(
+        req,
+        parsed.data,
+        format,
+        resolvedTitle
+      );
+      if (directFallback) return directFallback;
+      return NextResponse.json(
+        {
+          error:
+            upstream && !upstream.ok
+              ? upstream.reason
+              : "Data Saver stream relay failed",
+          code: upstream && !upstream.ok ? upstream.status : 502,
+        },
+        {
+          status: upstream && !upstream.ok ? upstream.status : 502,
+          headers: CORS_HEADERS,
+        }
+      );
     }
   }
 
@@ -1619,6 +1743,7 @@ export async function GET(req: NextRequest) {
       signal: upstreamAbort.signal,
     }).catch(() => null);
 
+    let probedDuration: number | null = null;
     if (probeStream && probeStream.ok) {
       try {
         const probeReader = probeStream.stream.getReader();
@@ -1632,17 +1757,9 @@ export async function GET(req: NextRequest) {
         }
         void probeReader.cancel().catch(() => {});
         const sample = Buffer.concat(chunks.map((c) => Buffer.from(c)));
-        const probed = await probeMediaDurationFromBuffer(sample);
-        if (probed && probed > 0) {
-          durationSeconds = probed;
-          plan = computeDataSaver360Plan({
-            durationSeconds,
-            format,
-            direct360Stream: null,
-          });
-        }
+        probedDuration = await probeMediaDurationFromBuffer(sample);
       } catch {
-        // Fallback to default 90m budget if probe fails
+        // Fallback below
       }
     } else if (
       probeStream &&
@@ -1650,6 +1767,26 @@ export async function GET(req: NextRequest) {
       isUpstreamBlockFailure(probeStream.status, probeStream.reason)
     ) {
       blockedHosts.add(safeCheck.url.hostname.toLowerCase());
+    }
+
+    if (
+      (!probedDuration || probedDuration <= 0) &&
+      !blockedHosts.has(safeCheck.url.hostname.toLowerCase()) &&
+      !isStaticFfmpegBinary(ffmpegBin)
+    ) {
+      probedDuration = await probeMediaDurationSeconds(
+        safeCheck.url.toString(),
+        buildMovieboxFfmpegHeaders(source.signCookie || undefined)
+      ).catch(() => null);
+    }
+
+    if (probedDuration && probedDuration > 0) {
+      durationSeconds = probedDuration;
+      plan = computeDataSaver360Plan({
+        durationSeconds,
+        format,
+        direct360Stream: null,
+      });
     }
   }
 

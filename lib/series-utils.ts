@@ -70,7 +70,7 @@ export function selectBatchLinkByPreference(
   return [...pool].sort((a, b) => a.resolution - b.resolution)[0];
 }
 
-export const STRICT_DATA_SAVER_MAX_BYTES = 200 * 1024 * 1024;
+export const STRICT_DATA_SAVER_MAX_BYTES = 199_000_000;
 
 export function computeEpisodeAbsoluteNumber(
   seasons: SeriesSeasonInfo[],
@@ -110,9 +110,9 @@ export function estimateDataSaver360Bytes(
       ? Math.min(36000, Math.round(durationSeconds))
       : 5400;
 
-  const safeTargetBytes = 185 * 1024 * 1024;
+  const safeTargetBytes = 180_000_000;
   const totalBudgetKbps = Math.floor(
-    (safeTargetBytes * 8 * 0.96) / (dur * 1000)
+    (safeTargetBytes * 8 * 0.93) / (dur * 1000)
   );
   let audioKbps = dur > 10800 ? 48 : dur > 5400 ? 64 : 96;
   if (totalBudgetKbps <= audioKbps + 64) {
@@ -121,7 +121,7 @@ export function estimateDataSaver360Bytes(
   const videoKbps = Math.min(700, Math.max(48, totalBudgetKbps - audioKbps));
   return Math.min(
     STRICT_DATA_SAVER_MAX_BYTES,
-    Math.round(((videoKbps + audioKbps) * 1000 * dur) / 8 * 1.03)
+    Math.round(((videoKbps + audioKbps) * 1000 * dur) / 8 * 1.04)
   );
 }
 
@@ -130,7 +130,7 @@ export function estimateDataSaver360Label(
   direct360Size?: number | null
 ): string {
   const bytes = estimateDataSaver360Bytes(durationSeconds, direct360Size);
-  const mb = Math.min(200, Math.max(1, Math.round(bytes / (1024 * 1024))));
+  const mb = Math.min(199, Math.max(1, Math.round(bytes / 1_000_000)));
   if (
     direct360Size &&
     Number.isFinite(direct360Size) &&

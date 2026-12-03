@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildFfmpegDataSaverArgs,
   computeDataSaver360Plan,
+  HARD_FFMPEG_FS_CAP_BYTES,
   isStaticFfmpegBinary,
   selectSourceForDataSaver360,
   STRICT_DATA_SAVER_MAX_BYTES,
@@ -27,8 +28,11 @@ test("verifyFfmpegStartup locates and verifies executable FFmpeg binary (system 
   assert.equal(isStaticFfmpegBinary("/app/node_modules/ffmpeg-static/ffmpeg"), true);
 });
 
-test("computeDataSaver360Plan uses passthrough/remux if upstream 360p <= 200 MB, otherwise strict <= 200 MB VBV transcode", () => {
-  // Upstream 360p H.264 MP4 under 200 MB -> zero re-encoding passthrough for MP4, remux for MKV
+test("computeDataSaver360Plan uses passthrough/remux only strictly < 200 MB decimal, otherwise transcodes <= 199 MB", () => {
+  assert.ok(STRICT_DATA_SAVER_MAX_BYTES < 200_000_000);
+  assert.ok(HARD_FFMPEG_FS_CAP_BYTES < 200_000_000);
+
+  // Upstream 360p H.264 MP4 under 199 MB -> zero re-encoding passthrough for MP4, remux for MKV
   const passthroughPlan = computeDataSaver360Plan({
     durationSeconds: 1440,
     format: "mp4",
@@ -52,7 +56,33 @@ test("computeDataSaver360Plan uses passthrough/remux if upstream 360p <= 200 MB,
   });
   assert.equal(remuxMkvPlan.strategy, "remux");
 
-  // Upstream 360p > 200 MB (e.g. 347 MB movie) -> transcode under strict 200 MB cap
+  // Upstream 360p at 200.15 MB decimal (190.9 MiB) MUST transcode instead of passthrough
+  const decimalEdgePlan = computeDataSaver360Plan({
+    durationSeconds: 3501,
+    format: "mp4",
+    direct360Stream: {
+      size: 200_149_402,
+      codec: "H264",
+      isMp4: true,
+    },
+  });
+  assert.equal(decimalEdgePlan.strategy, "transcode");
+  assert.ok(decimalEdgePlan.estimatedBytes < 200_000_000);
+
+  // Upstream 360p at 196 MB for MKV MUST transcode rather than remux to prevent Matroska overhead > 200 MB
+  const mkvHeadroomPlan = computeDataSaver360Plan({
+    durationSeconds: 3501,
+    format: "mkv",
+    direct360Stream: {
+      size: 196_000_000,
+      codec: "H264",
+      isMp4: true,
+    },
+  });
+  assert.equal(mkvHeadroomPlan.strategy, "transcode");
+  assert.ok(mkvHeadroomPlan.estimatedBytes < 200_000_000);
+
+  // Upstream 360p > 200 MB (e.g. 347 MB movie) -> transcode under strict < 200 MB decimal cap
   for (const durationSeconds of [1440, 5400, 8400, 14400]) {
     for (const format of ["mp4", "mkv"] as const) {
       const plan = computeDataSaver360Plan({
@@ -67,8 +97,9 @@ test("computeDataSaver360Plan uses passthrough/remux if upstream 360p <= 200 MB,
       assert.equal(plan.strategy, "transcode");
       assert.ok(
         plan.estimatedBytes <= STRICT_DATA_SAVER_MAX_BYTES,
-        `Estimated ${plan.estimatedBytes} exceeded 200 MB for ${durationSeconds}s ${format}`
+        `Estimated ${plan.estimatedBytes} exceeded ${STRICT_DATA_SAVER_MAX_BYTES} for ${durationSeconds}s ${format}`
       );
+      assert.ok(plan.estimatedBytes < 200_000_000);
       assert.ok(plan.videoKbps >= 48);
       assert.equal(plan.maxrateKbps, plan.videoKbps);
     }

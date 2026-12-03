@@ -5,9 +5,10 @@ import path from "node:path";
 
 const require = createRequire(import.meta.url);
 
-export const STRICT_DATA_SAVER_MAX_BYTES = 200 * 1024 * 1024; // 200 MiB = 209,715,200 bytes
-export const SAFE_DATA_SAVER_TARGET_BYTES = 185 * 1024 * 1024; // ~185 MiB target budget with container headroom
-export const HARD_FFMPEG_FS_CAP_BYTES = 197 * 1024 * 1024; // Hard FFmpeg -fs safety stop (< 200 MiB)
+export const STRICT_DATA_SAVER_MAX_BYTES = 199_000_000; // Strictly < 200 MB decimal (199.0 MB / 189.8 MiB)
+export const SAFE_DATA_SAVER_TARGET_BYTES = 180_000_000; // ~180 MB target budget with container & VBV headroom
+export const HARD_FFMPEG_FS_CAP_BYTES = 196_000_000; // Hard FFmpeg -fs safety stop (< 199 MB)
+export const MAX_MKV_REMUX_SOURCE_BYTES = 194_000_000; // Headroom for Matroska container overhead when remuxing
 
 export type DataSaverFormat = "mp4" | "mkv";
 
@@ -36,7 +37,7 @@ let loggedStartupFailure = false;
 
 function formatMbLabel(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "<= 200 MB";
-  return `~${Math.min(200, Math.max(1, Math.round(bytes / (1024 * 1024))))} MB`;
+  return `~${Math.min(199, Math.max(1, Math.round(bytes / 1_000_000)))} MB`;
 }
 
 function resolveStaticFfmpegViaRequire(): string | null {
@@ -176,7 +177,7 @@ export function computeDataSaver360Plan(options: {
       };
     }
 
-    if (s360.isMp4) {
+    if (s360.isMp4 && s360.size <= MAX_MKV_REMUX_SOURCE_BYTES) {
       return {
         strategy: "remux",
         format: options.format,
@@ -191,9 +192,9 @@ export function computeDataSaver360Plan(options: {
     }
   }
 
-  // Compute safe target bitrate for ~185 MB total including container & VBV headroom
+  // Compute safe target bitrate for ~180 MB total including container & VBV headroom
   const totalBudgetKbps = Math.floor(
-    (SAFE_DATA_SAVER_TARGET_BYTES * 8 * 0.96) / (durationSeconds * 1000)
+    (SAFE_DATA_SAVER_TARGET_BYTES * 8 * 0.93) / (durationSeconds * 1000)
   );
 
   let audioKbps = durationSeconds > 10800 ? 48 : durationSeconds > 5400 ? 64 : 96;
@@ -205,11 +206,11 @@ export function computeDataSaver360Plan(options: {
   // 360p H.264 looks crisp up to ~700 kbps while downloading quickly
   const videoKbps = Math.min(700, rawVideoKbps);
   const maxrateKbps = videoKbps;
-  const bufsizeKbps = Math.max(128, videoKbps * 2);
+  const bufsizeKbps = Math.max(128, Math.round(videoKbps * 1.5));
 
   const estimatedBytes = Math.min(
     STRICT_DATA_SAVER_MAX_BYTES,
-    Math.round(((videoKbps + audioKbps) * 1000 * durationSeconds) / 8 * 1.03)
+    Math.round(((videoKbps + audioKbps) * 1000 * durationSeconds) / 8 * 1.04)
   );
 
   return {
@@ -308,7 +309,7 @@ export function buildFfmpegDataSaverArgs(options: {
       "-movflags",
       "frag_keyframe+empty_moov+default_base_moof",
       "-frag_duration",
-      "1000000",
+      "4000000",
       "pipe:1"
     );
   }
