@@ -73,7 +73,7 @@ async function runSingleHeadPreflight(
   | { ok: false; status: number; error: string }
 > {
   const timeoutCtrl = new AbortController();
-  const timer = setTimeout(() => timeoutCtrl.abort(), 3_500);
+  const timer = setTimeout(() => timeoutCtrl.abort(), 8_000);
   const combinedSignal = externalSignal
     ? AbortSignal.any([timeoutCtrl.signal, externalSignal])
     : timeoutCtrl.signal;

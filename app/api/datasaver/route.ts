@@ -7,8 +7,14 @@ import {
   type MovieboxLinkItem,
 } from "@/lib/moviebox";
 import {
+  PRIMARY_DOWNLOAD_HOST,
+  SECONDARY_DOWNLOAD_HOST,
+  rewriteUrlHost,
+} from "@/lib/file-resolver";
+import {
   isServerlessDeployment,
   resolveBraflixCdnFallbackUrl,
+  type BraflixCdnFallbackSuccess,
 } from "@/lib/braflix-fallback";
 import {
   assertSafeMovieboxRelayUrl,
@@ -42,9 +48,13 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
 };
 
+const DATASAVER_BROWSER_UA =
+  "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+
 const datasaverQuerySchema = z.object({
   format: z.enum(["mp4", "mkv"]).optional(),
   type: z.enum(["movie", "tv"]).optional(),
+  src: z.enum(["fb"]).optional(),
   id: z
     .union([
       z.string().regex(/^\d{1,25}$/),
@@ -81,6 +91,7 @@ function parseDatasaverParams(sp: URLSearchParams) {
   return datasaverQuerySchema.safeParse({
     format: sp.get("format") ?? undefined,
     type: sp.get("type") ?? undefined,
+    src: sp.get("src") ?? undefined,
     id: sp.get("id") ?? undefined,
     mid: sp.get("mid") ?? undefined,
     tid: sp.get("tid") ?? undefined,
@@ -197,6 +208,214 @@ function buildResolvedDatasaverUrl(options: {
   return candidate.length <= 3500 ? candidate : null;
 }
 
+function extractHostnameLower(rawUrl: string): string | null {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedFallbackHostUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.origin === PRIMARY_DOWNLOAD_HOST ||
+      parsed.origin === SECONDARY_DOWNLOAD_HOST
+    ) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isUpstreamBlockFailure(status: number, reason: string): boolean {
+  if (status === 403 || status === 428 || status === 429) return true;
+  const lower = reason.toLowerCase();
+  return lower.includes("html") || lower.includes("non-media");
+}
+
+function buildFallbackDatasaverHref(options: {
+  format: DataSaverFormat;
+  params: DatasaverParams;
+  resolved: BraflixCdnFallbackSuccess;
+  durationSeconds?: number | null;
+}): string {
+  const sp = new URLSearchParams({
+    format: options.format,
+    type: options.resolved.targetType,
+    id: options.resolved.targetId,
+    src: "fb",
+  });
+  if (options.params.title) sp.set("title", options.params.title);
+  if (options.params.year) sp.set("year", options.params.year);
+  if (options.resolved.targetType === "tv") {
+    sp.set("se", String(Math.max(1, options.params.se ?? 1)));
+    sp.set("ep", String(Math.max(1, options.params.ep ?? 1)));
+  }
+  if (options.durationSeconds && options.durationSeconds > 0) {
+    sp.set("duration", String(Math.round(options.durationSeconds)));
+  }
+  if (options.params.name) sp.set("name", options.params.name);
+  return `/api/datasaver?${sp.toString()}`;
+}
+
+async function openAllowedDatasaverInputStream(options: {
+  rawUrl: string;
+  signCookie?: string;
+  signal: AbortSignal;
+}): Promise<
+  | { ok: true; stream: ReadableStream<Uint8Array>; isMoviebox: boolean }
+  | { ok: false; status: number; reason: string }
+> {
+  const fallbackUrl = isAllowedFallbackHostUrl(options.rawUrl);
+  if (fallbackUrl) {
+    try {
+      const res = await fetch(fallbackUrl.toString(), {
+        method: "GET",
+        headers: {
+          "User-Agent": DATASAVER_BROWSER_UA,
+          Accept: "*/*",
+        },
+        redirect: "follow",
+        signal: options.signal,
+      });
+      const ct = (res.headers.get("content-type") || "").toLowerCase();
+      if (ct.includes("text/html") || ct.includes("application/json")) {
+        void res.body?.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 502,
+          reason: "Upstream fallback returned non-media response",
+        };
+      }
+      if (!res.ok || !res.body) {
+        void res.body?.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 502,
+          reason: `Upstream fallback returned HTTP ${res.status}`,
+        };
+      }
+      return { ok: true, stream: res.body, isMoviebox: false };
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        reason: "Upstream fallback stream failed",
+      };
+    }
+  }
+
+  const upstream = await openMovieboxRelayUpstreamStream({
+    rawUrl: options.rawUrl,
+    signCookie: options.signCookie || undefined,
+    signal: options.signal,
+  }).catch(() => null);
+
+  if (!upstream || !upstream.ok) {
+    return {
+      ok: false,
+      status: upstream && !upstream.ok ? upstream.status : 502,
+      reason:
+        upstream && !upstream.ok
+          ? upstream.reason
+          : "Upstream stream unavailable",
+    };
+  }
+
+  return { ok: true, stream: upstream.stream, isMoviebox: true };
+}
+
+function streamFfmpegSessionResponse(options: {
+  req: NextRequest;
+  activeSession: {
+    firstChunk: Buffer;
+    child: ChildProcess;
+    stopAll: () => void;
+    cancelReader: () => void;
+  };
+  upstreamAbort: AbortController;
+  format: DataSaverFormat;
+  safeName: string;
+}): NextResponse {
+  const { req, activeSession, upstreamAbort, format, safeName } = options;
+  req.signal.addEventListener("abort", activeSession.stopAll, { once: true });
+
+  let closed = false;
+  const webStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(activeSession.firstChunk));
+
+      const stdout = activeSession.child.stdout;
+      if (!stdout) {
+        controller.close();
+        return;
+      }
+
+      const onData = (chunk: Buffer) => {
+        if (closed) return;
+        try {
+          controller.enqueue(new Uint8Array(chunk));
+          if ((controller.desiredSize ?? 1) <= 0) {
+            stdout.pause();
+          }
+        } catch {
+          closed = true;
+          activeSession.stopAll();
+        }
+      };
+
+      const onEnd = () => {
+        if (closed) return;
+        closed = true;
+        req.signal.removeEventListener("abort", activeSession.stopAll);
+        upstreamAbort.abort();
+        activeSession.cancelReader();
+        controller.close();
+      };
+
+      const onError = (err: Error) => {
+        if (closed) return;
+        closed = true;
+        req.signal.removeEventListener("abort", activeSession.stopAll);
+        activeSession.stopAll();
+        controller.error(err);
+      };
+
+      stdout.on("data", onData);
+      stdout.once("end", onEnd);
+      stdout.once("error", onError);
+      activeSession.child.once("close", onEnd);
+      stdout.resume();
+    },
+    pull() {
+      if (!closed) {
+        activeSession.child.stdout?.resume();
+      }
+    },
+    cancel() {
+      closed = true;
+      req.signal.removeEventListener("abort", activeSession.stopAll);
+      activeSession.stopAll();
+    },
+  });
+
+  const outHeaders = new Headers(CORS_HEADERS);
+  applyChunkedStreamingHeaders(outHeaders, {
+    contentType: format === "mkv" ? "video/x-matroska" : "video/mp4",
+    attachmentFilename: safeName,
+    acceptRanges: false,
+  });
+
+  return new NextResponse(webStream, {
+    status: 200,
+    headers: outHeaders,
+  });
+}
+
 async function tryBraflixDatasaverFallback(
   req: NextRequest,
   params: DatasaverParams,
@@ -231,6 +450,137 @@ async function tryBraflixDatasaverFallback(
     return null;
   }
 
+  const parsedContentLen = resolved.contentLength
+    ? Number.parseInt(resolved.contentLength, 10)
+    : 0;
+  const knownSize =
+    (Number.isFinite(parsedContentLen) && parsedContentLen > 0
+      ? parsedContentLen
+      : 0) || resolved.matchedSize;
+
+  const alreadyUnder200Mb =
+    knownSize > 0 &&
+    knownSize <= STRICT_DATA_SAVER_MAX_BYTES &&
+    (format === "mp4" || knownSize <= 190 * 1024 * 1024);
+
+  const ffmpegBin = getFfmpegPathOrNull();
+  const canTranscodePersistently =
+    !alreadyUnder200Mb && !isServerlessDeployment() && Boolean(ffmpegBin);
+
+  const effectiveDuration =
+    params.duration && params.duration > 0
+      ? params.duration
+      : resolved.runtimeSeconds;
+
+  if (canTranscodePersistently && ffmpegBin) {
+    const plan = computeDataSaver360Plan({
+      durationSeconds: effectiveDuration,
+      format,
+      direct360Stream: null,
+    });
+    const safeName = buildDatasaverFilename({
+      explicitName: params.name,
+      title: params.title || resolved.targetId,
+      type: resolved.targetType,
+      se: params.se,
+      ep: params.ep,
+      format,
+    });
+
+    if (req.method.toUpperCase() === "HEAD") {
+      const outHeaders = new Headers(CORS_HEADERS);
+      applyChunkedStreamingHeaders(outHeaders, {
+        contentType: format === "mkv" ? "video/x-matroska" : "video/mp4",
+        attachmentFilename: safeName,
+        acceptRanges: false,
+      });
+      if (plan.estimatedBytes > 0) {
+        applySafeContentLengthHeader(outHeaders, String(plan.estimatedBytes));
+      }
+      outHeaders.set(
+        "X-Resolved-Download-Url",
+        buildFallbackDatasaverHref({
+          format,
+          params,
+          resolved,
+          durationSeconds: effectiveDuration,
+        })
+      );
+      return new NextResponse(null, { status: 200, headers: outHeaders });
+    }
+
+    if (req.signal.aborted) {
+      return NextResponse.json(
+        { error: "Client aborted download", code: 499 },
+        { status: 499, headers: CORS_HEADERS }
+      );
+    }
+
+    const upstreamAbort = new AbortController();
+    const onAbort = () => upstreamAbort.abort();
+    req.signal.addEventListener("abort", onAbort, { once: true });
+
+    let ffSession = await startFfmpegProcessAndWaitFirstChunk({
+      ffmpegBin,
+      inputMode: "pipe",
+      sourceUrl: resolved.cdnUrl,
+      plan,
+      reqSignal: req.signal,
+      upstreamAbort,
+    });
+
+    if (!ffSession.ok && !req.signal.aborted) {
+      const altHost =
+        resolved.host === PRIMARY_DOWNLOAD_HOST
+          ? SECONDARY_DOWNLOAD_HOST
+          : PRIMARY_DOWNLOAD_HOST;
+      const altUrl = rewriteUrlHost(resolved.cdnUrl, altHost);
+      const altAbort = new AbortController();
+      const onAltAbort = () => altAbort.abort();
+      req.signal.addEventListener("abort", onAltAbort, { once: true });
+      ffSession = await startFfmpegProcessAndWaitFirstChunk({
+        ffmpegBin,
+        inputMode: "pipe",
+        sourceUrl: altUrl,
+        plan,
+        reqSignal: req.signal,
+        upstreamAbort: altAbort,
+      });
+      req.signal.removeEventListener("abort", onAltAbort);
+    }
+
+    if (!ffSession.ok && !req.signal.aborted && !isStaticFfmpegBinary(ffmpegBin)) {
+      const urlAbort = new AbortController();
+      const onUrlAbort = () => urlAbort.abort();
+      req.signal.addEventListener("abort", onUrlAbort, { once: true });
+      ffSession = await startFfmpegProcessAndWaitFirstChunk({
+        ffmpegBin,
+        inputMode: "url",
+        sourceUrl: resolved.cdnUrl,
+        plan,
+        reqSignal: req.signal,
+        upstreamAbort: urlAbort,
+      });
+      req.signal.removeEventListener("abort", onUrlAbort);
+    }
+
+    req.signal.removeEventListener("abort", onAbort);
+    if (ffSession.ok) {
+      return streamFfmpegSessionResponse({
+        req,
+        activeSession: ffSession,
+        upstreamAbort,
+        format,
+        safeName,
+      });
+    }
+    upstreamAbort.abort();
+    return NextResponse.json(
+      { error: ffSession.error, code: 502 },
+      { status: 502, headers: CORS_HEADERS }
+    );
+  }
+
   if (req.method.toUpperCase() === "HEAD") {
     const outHeaders = new Headers(CORS_HEADERS);
     applyChunkedStreamingHeaders(outHeaders, {
@@ -240,6 +590,8 @@ async function tryBraflixDatasaverFallback(
     });
     if (resolved.contentLength) {
       applySafeContentLengthHeader(outHeaders, resolved.contentLength);
+    } else if (alreadyUnder200Mb && knownSize > 0) {
+      applySafeContentLengthHeader(outHeaders, String(knownSize));
     }
 
     const fileParams = new URLSearchParams({
@@ -307,11 +659,6 @@ function buildOrderedDatasaverCandidates(
 
 async function probeDatasaverCandidate(options: {
   candidate: MovieboxLinkItem;
-  effectiveId?: string;
-  title: string;
-  type?: "movie" | "tv";
-  se?: number;
-  ep?: number;
   signal: AbortSignal;
 }): Promise<{ ok: true; size: number } | { ok: false; status: number; error: string }> {
   const check = await assertSafeMovieboxRelayUrl(options.candidate.url);
@@ -319,15 +666,11 @@ async function probeDatasaverCandidate(options: {
     return { ok: false, status: check.status, error: check.reason };
   }
 
+  // Probe ONLY this exact URL (without passing mid/mtitle so openMovieboxRelayResponse does not recursively re-resolve)
   const headParams = new URLSearchParams({ u: check.url.toString() });
   if (options.candidate.signCookie) {
     headParams.set("c", options.candidate.signCookie);
   }
-  if (options.effectiveId) headParams.set("mid", options.effectiveId);
-  if (options.title) headParams.set("mtitle", options.title);
-  if (options.type) headParams.set("mtype", options.type);
-  if (options.se && options.se > 0) headParams.set("mse", String(options.se));
-  if (options.ep && options.ep > 0) headParams.set("mep", String(options.ep));
 
   const probe = await openMovieboxRelayResponse({
     searchParams: headParams,
@@ -512,11 +855,11 @@ async function startFfmpegProcessAndWaitFirstChunk(options: {
       stopAll: () => void;
       cancelReader: () => void;
     }
-  | { ok: false; error: string }
+  | { ok: false; status?: number; error: string }
 > {
   let inputReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   if (options.inputMode === "pipe") {
-    const upstream = await openMovieboxRelayUpstreamStream({
+    const upstream = await openAllowedDatasaverInputStream({
       rawUrl: options.sourceUrl,
       signCookie: options.signCookie || undefined,
       signal: options.upstreamAbort.signal,
@@ -525,6 +868,7 @@ async function startFfmpegProcessAndWaitFirstChunk(options: {
     if (!upstream || !upstream.ok) {
       return {
         ok: false,
+        status: upstream && !upstream.ok ? upstream.status : 502,
         error:
           upstream && !upstream.ok
             ? upstream.reason
@@ -534,11 +878,14 @@ async function startFfmpegProcessAndWaitFirstChunk(options: {
     inputReader = upstream.stream.getReader();
   }
 
+  const isBraflixFallback = isAllowedFallbackHostUrl(options.sourceUrl) !== null;
   const args = buildFfmpegDataSaverArgs({
     inputUrl: options.inputMode === "pipe" ? "pipe:0" : options.sourceUrl,
     headersRaw:
       options.inputMode === "url"
-        ? buildMovieboxFfmpegHeaders(options.signCookie || undefined)
+        ? isBraflixFallback
+          ? `User-Agent: ${DATASAVER_BROWSER_UA}\r\n`
+          : buildMovieboxFfmpegHeaders(options.signCookie || undefined)
         : undefined,
     plan: options.plan,
   });
@@ -704,7 +1051,7 @@ export async function HEAD(req: NextRequest) {
 
   const format: DataSaverFormat = parsed.data.format ?? "mp4";
 
-  if (isServerlessDeployment()) {
+  if (parsed.data.src === "fb" || isServerlessDeployment()) {
     const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
     if (directFallback) {
       return directFallback;
@@ -717,6 +1064,8 @@ export async function HEAD(req: NextRequest) {
   let alreadyProbedVerified = false;
   let verifiedSource: MovieboxLinkItem | null = null;
   let lastProbeError: { status: number; error: string } | null = null;
+  let didRefreshLinks = false;
+  const blockedHosts = new Set<string>();
 
   if (parsed.data.u) {
     const check = await assertSafeMovieboxRelayUrl(parsed.data.u);
@@ -748,11 +1097,6 @@ export async function HEAD(req: NextRequest) {
 
     const probe = await probeDatasaverCandidate({
       candidate: directCandidate,
-      effectiveId,
-      title: resolvedTitle,
-      type: parsed.data.type,
-      se: parsed.data.se,
-      ep: parsed.data.ep,
       signal: req.signal,
     });
 
@@ -769,6 +1113,10 @@ export async function HEAD(req: NextRequest) {
       candidateLinks = [verifiedSource];
     } else if (effectiveId) {
       lastProbeError = { status: probe.status, error: probe.error };
+      if (isUpstreamBlockFailure(probe.status, probe.error)) {
+        blockedHosts.add(check.url.hostname.toLowerCase());
+      }
+      didRefreshLinks = true;
       const fresh = await resolveLinksWithRetry(parsed.data, true);
       if (fresh && fresh.links.length > 0) {
         resolvedTitle = fresh.title || resolvedTitle;
@@ -815,19 +1163,17 @@ export async function HEAD(req: NextRequest) {
     );
   }
 
-  // Always verify upstream CDN URL is actually reachable on HEAD before returning 200 OK
-  // (prevents Chrome Download Manager from entering "Downloading... pending" on dead/expired CDN links).
+  // Verify upstream CDN URL is reachable on HEAD without stalling across already-blocked hosts
   if (!alreadyProbedVerified) {
     const probeCandidates = async (links: MovieboxLinkItem[], preferred: MovieboxLinkItem) => {
-      const ordered = buildOrderedDatasaverCandidates(links, preferred).slice(0, 3);
+      const ordered = buildOrderedDatasaverCandidates(links, preferred).slice(0, 2);
       for (const cand of ordered) {
+        const host = extractHostnameLower(cand.url);
+        if (host && blockedHosts.has(host)) {
+          continue;
+        }
         const res = await probeDatasaverCandidate({
           candidate: cand,
-          effectiveId,
-          title: resolvedTitle,
-          type: parsed.data.type,
-          se: parsed.data.se,
-          ep: parsed.data.ep,
           signal: req.signal,
         });
         if (res.ok) {
@@ -837,12 +1183,16 @@ export async function HEAD(req: NextRequest) {
           };
         }
         lastProbeError = { status: res.status, error: res.error };
+        if (host && isUpstreamBlockFailure(res.status, res.error)) {
+          blockedHosts.add(host);
+        }
       }
       return null;
     };
 
     verifiedSource = await probeCandidates(candidateLinks, source);
-    if (!verifiedSource && effectiveId && !req.signal.aborted) {
+    if (!verifiedSource && effectiveId && !didRefreshLinks && !req.signal.aborted) {
+      didRefreshLinks = true;
       const fresh = await resolveLinksWithRetry(parsed.data, true);
       if (fresh && fresh.links.length > 0) {
         resolvedTitle = fresh.title || resolvedTitle;
@@ -983,7 +1333,7 @@ export async function GET(req: NextRequest) {
   const clientRange = req.headers.get("range");
   const format: DataSaverFormat = parsed.data.format ?? "mp4";
 
-  if (isServerlessDeployment()) {
+  if (parsed.data.src === "fb" || isServerlessDeployment()) {
     const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
     if (directFallback) {
       return directFallback;
@@ -993,6 +1343,8 @@ export async function GET(req: NextRequest) {
   let resolvedTitle = parsed.data.title || "moviebox-video";
   let durationSeconds: number | null = parsed.data.duration ?? null;
   let candidateLinks: MovieboxLinkItem[] = [];
+  let didRefreshLinks = false;
+  const blockedHosts = new Set<string>();
 
   if (parsed.data.u) {
     const check = await assertSafeMovieboxRelayUrl(parsed.data.u);
@@ -1085,9 +1437,12 @@ export async function GET(req: NextRequest) {
         (c.direct && c.size > 0 && c.size <= STRICT_DATA_SAVER_MAX_BYTES)
     );
 
-    for (const cand of initialCandidates.slice(0, 3)) {
+    for (const cand of initialCandidates.slice(0, 2)) {
       const check = await assertSafeMovieboxRelayUrl(cand.url);
       if (!check.ok) continue;
+      const host = check.url.hostname.toLowerCase();
+      if (blockedHosts.has(host)) continue;
+
       upstream = await openMovieboxRelayUpstreamStream({
         rawUrl: check.url.toString(),
         signCookie: cand.signCookie || undefined,
@@ -1099,10 +1454,14 @@ export async function GET(req: NextRequest) {
         safeCheck = check;
         break;
       }
+      if (upstream && !upstream.ok && isUpstreamBlockFailure(upstream.status, upstream.reason)) {
+        blockedHosts.add(host);
+      }
     }
 
-    // If resolved/cached URL failed, re-resolve fresh URLs once and test passthrough / fallback candidates
-    if ((!upstream || !upstream.ok) && effectiveId && !req.signal.aborted) {
+    // If resolved/cached URL failed, re-resolve fresh URLs once and test unblocked candidates
+    if ((!upstream || !upstream.ok) && effectiveId && !didRefreshLinks && !req.signal.aborted) {
+      didRefreshLinks = true;
       const fresh = await resolveLinksWithRetry(parsed.data, true);
       if (fresh && fresh.links.length > 0) {
         candidateLinks = fresh.links;
@@ -1134,9 +1493,12 @@ export async function GET(req: NextRequest) {
                 c.url === source?.url ||
                 (c.direct && c.size > 0 && c.size <= STRICT_DATA_SAVER_MAX_BYTES)
             );
-            for (const cand of freshOrdered.slice(0, 3)) {
+            for (const cand of freshOrdered.slice(0, 2)) {
               const freshCheck = await assertSafeMovieboxRelayUrl(cand.url);
               if (!freshCheck.ok) continue;
+              const host = freshCheck.url.hostname.toLowerCase();
+              if (blockedHosts.has(host)) continue;
+
               upstream = await openMovieboxRelayUpstreamStream({
                 rawUrl: freshCheck.url.toString(),
                 signCookie: cand.signCookie || undefined,
@@ -1147,6 +1509,9 @@ export async function GET(req: NextRequest) {
                 source = cand;
                 safeCheck = freshCheck;
                 break;
+              }
+              if (upstream && !upstream.ok && isUpstreamBlockFailure(upstream.status, upstream.reason)) {
+                blockedHosts.add(host);
               }
             }
           } else {
@@ -1263,25 +1628,42 @@ export async function GET(req: NextRequest) {
       } catch {
         // Fallback to default 90m budget if probe fails
       }
+    } else if (
+      probeStream &&
+      !probeStream.ok &&
+      isUpstreamBlockFailure(probeStream.status, probeStream.reason)
+    ) {
+      blockedHosts.add(safeCheck.url.hostname.toLowerCase());
     }
   }
 
-  let ffSession = await startFfmpegProcessAndWaitFirstChunk({
-    ffmpegBin,
-    inputMode: "pipe",
-    sourceUrl: safeCheck.url.toString(),
-    signCookie: source.signCookie || undefined,
-    plan,
-    reqSignal: req.signal,
-    upstreamAbort,
-  });
+  const initialHost = safeCheck.url.hostname.toLowerCase();
+  let ffSession: Awaited<ReturnType<typeof startFfmpegProcessAndWaitFirstChunk>> =
+    blockedHosts.has(initialHost)
+      ? { ok: false, status: 502, error: "Upstream MovieBox host blocked" }
+      : await startFfmpegProcessAndWaitFirstChunk({
+          ffmpegBin,
+          inputMode: "pipe",
+          sourceUrl: safeCheck.url.toString(),
+          signCookie: source.signCookie || undefined,
+          plan,
+          reqSignal: req.signal,
+          upstreamAbort,
+        });
 
-  // Try alternate candidates from current list before full re-resolution
+  if (!ffSession.ok && isUpstreamBlockFailure(ffSession.status || 502, ffSession.error)) {
+    blockedHosts.add(initialHost);
+  }
+
+  // Try alternate unblocked candidates from current list before re-resolution
   if (!ffSession.ok && candidateLinks.length > 1 && !req.signal.aborted) {
     const altOrdered = buildOrderedDatasaverCandidates(candidateLinks, source).slice(1, 3);
     for (const alt of altOrdered) {
       const altCheck = await assertSafeMovieboxRelayUrl(alt.url);
       if (!altCheck.ok) continue;
+      const altHost = altCheck.url.hostname.toLowerCase();
+      if (blockedHosts.has(altHost)) continue;
+
       const altAbort = new AbortController();
       const onAltAbort = () => altAbort.abort();
       req.signal.addEventListener("abort", onAltAbort, { once: true });
@@ -1300,11 +1682,15 @@ export async function GET(req: NextRequest) {
         safeCheck = altCheck;
         break;
       }
+      if (isUpstreamBlockFailure(ffSession.status || 502, ffSession.error)) {
+        blockedHosts.add(altHost);
+      }
     }
   }
 
-  // If source URL expired mid-pipe, re-resolve fresh URL once and retry pipe:0
-  if (!ffSession.ok && effectiveId && !req.signal.aborted) {
+  // If source URL expired mid-pipe, re-resolve fresh URL once and retry unblocked candidates
+  if (!ffSession.ok && effectiveId && !didRefreshLinks && !req.signal.aborted) {
+    didRefreshLinks = true;
     const fresh = await resolveLinksWithRetry(parsed.data, true);
     if (fresh && fresh.links.length > 0) {
       candidateLinks = fresh.links;
@@ -1334,6 +1720,9 @@ export async function GET(req: NextRequest) {
         for (const cand of freshCandidates) {
           const freshCheck = await assertSafeMovieboxRelayUrl(cand.url);
           if (!freshCheck.ok) continue;
+          const freshHost = freshCheck.url.hostname.toLowerCase();
+          if (blockedHosts.has(freshHost)) continue;
+
           const retryAbort = new AbortController();
           const onRetryAbort = () => retryAbort.abort();
           req.signal.addEventListener("abort", onRetryAbort, { once: true });
@@ -1352,13 +1741,21 @@ export async function GET(req: NextRequest) {
             safeCheck = freshCheck;
             break;
           }
+          if (isUpstreamBlockFailure(ffSession.status || 502, ffSession.error)) {
+            blockedHosts.add(freshHost);
+          }
         }
       }
     }
   }
 
-  // If pipe:0 failed (e.g. non-faststart MP4 with moov at end), retry with seekable -i <url> on system ffmpeg
-  if (!ffSession.ok && !req.signal.aborted && !isStaticFfmpegBinary(ffmpegBin)) {
+  // If pipe:0 failed (e.g. non-faststart MP4 with moov at end) on an unblocked host, retry seekable -i <url>
+  if (
+    !ffSession.ok &&
+    !blockedHosts.has(safeCheck.url.hostname.toLowerCase()) &&
+    !req.signal.aborted &&
+    !isStaticFfmpegBinary(ffmpegBin)
+  ) {
     const urlAbort = new AbortController();
     const onUrlAbort = () => urlAbort.abort();
     req.signal.addEventListener("abort", onUrlAbort, { once: true });
@@ -1377,7 +1774,11 @@ export async function GET(req: NextRequest) {
   if (!ffSession.ok) {
     req.signal.removeEventListener("abort", onAbort);
     upstreamAbort.abort();
-    if (format === "mp4" && !req.signal.aborted) {
+    if (
+      format === "mp4" &&
+      !blockedHosts.has(safeCheck.url.hostname.toLowerCase()) &&
+      !req.signal.aborted
+    ) {
       const passthroughRes = await tryPassthroughSmallMp4({
         candidateLinks,
         safeName,
@@ -1396,78 +1797,12 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const activeSession = ffSession;
   req.signal.removeEventListener("abort", onAbort);
-  req.signal.addEventListener("abort", activeSession.stopAll, { once: true });
-
-  let closed = false;
-  const webStream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(new Uint8Array(activeSession.firstChunk));
-
-      const stdout = activeSession.child.stdout;
-      if (!stdout) {
-        controller.close();
-        return;
-      }
-
-      const onData = (chunk: Buffer) => {
-        if (closed) return;
-        try {
-          controller.enqueue(new Uint8Array(chunk));
-          if ((controller.desiredSize ?? 1) <= 0) {
-            stdout.pause();
-          }
-        } catch {
-          closed = true;
-          activeSession.stopAll();
-        }
-      };
-
-      const onEnd = () => {
-        if (closed) return;
-        closed = true;
-        req.signal.removeEventListener("abort", activeSession.stopAll);
-        upstreamAbort.abort();
-        activeSession.cancelReader();
-        controller.close();
-      };
-
-      const onError = (err: Error) => {
-        if (closed) return;
-        closed = true;
-        req.signal.removeEventListener("abort", activeSession.stopAll);
-        activeSession.stopAll();
-        controller.error(err);
-      };
-
-      stdout.on("data", onData);
-      stdout.once("end", onEnd);
-      stdout.once("error", onError);
-      activeSession.child.once("close", onEnd);
-      stdout.resume();
-    },
-    pull() {
-      if (!closed) {
-        activeSession.child.stdout?.resume();
-      }
-    },
-    cancel() {
-      closed = true;
-      req.signal.removeEventListener("abort", activeSession.stopAll);
-      activeSession.stopAll();
-    },
-  });
-
-  const outHeaders = new Headers(CORS_HEADERS);
-  applyChunkedStreamingHeaders(outHeaders, {
-    contentType: format === "mkv" ? "video/x-matroska" : "video/mp4",
-    attachmentFilename: safeName,
-    acceptRanges: false,
-  });
-
-  return new NextResponse(webStream, {
-    status: 200,
-    headers: outHeaders,
+  return streamFfmpegSessionResponse({
+    req,
+    activeSession: ffSession,
+    upstreamAbort,
+    format,
+    safeName,
   });
 }

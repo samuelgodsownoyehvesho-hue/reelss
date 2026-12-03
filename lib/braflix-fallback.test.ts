@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isServerlessDeployment } from "./braflix-fallback";
+import {
+  evaluateTitleMatchStrength,
+  isServerlessDeployment,
+  resolveBraflixTargetId,
+} from "./braflix-fallback";
 import { normalizeMovieboxLinks } from "./moviebox";
 import { buildDataSaver360Href } from "./series-utils";
 
@@ -39,6 +43,36 @@ test("isServerlessDeployment detects Vercel, Netlify, and AWS Lambda runtimes", 
       else process.env[k] = v;
     }
   }
+});
+
+test("evaluateTitleMatchStrength rejects unrelated trigram overlaps like LOTR vs Wheel of Time", () => {
+  const wrong = evaluateTitleMatchStrength(
+    "The Lord of the Rings: The War of the Rohirrim",
+    "The Wheel of Time"
+  );
+  assert.equal(wrong.strong, false);
+
+  const exact = evaluateTitleMatchStrength(
+    "The Lord of the Rings: The War of the Rohirrim",
+    "The Lord of the Rings: The War of the Rohirrim"
+  );
+  assert.equal(exact.strong, true);
+  assert.equal(exact.score, 1000);
+
+  const sub = evaluateTitleMatchStrength("Fight Club", "Fight Club");
+  assert.equal(sub.strong, true);
+});
+
+test("resolveBraflixTargetId preserves valid TMDB and IMDb identifiers", async () => {
+  const tmdb = await resolveBraflixTargetId({ tid: "550", type: "movie" });
+  assert.ok(tmdb);
+  assert.equal(tmdb.id, "550");
+  assert.equal(tmdb.type, "movie");
+
+  const imdb = await resolveBraflixTargetId({ tid: "tt14824600", type: "movie" });
+  assert.ok(imdb);
+  assert.equal(imdb.id, "tt14824600");
+  assert.equal(imdb.type, "movie");
 });
 
 test("normalizeMovieboxLinks preserves tid and mtype on downloadUrl and streamUrl", () => {

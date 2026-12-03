@@ -1,5 +1,5 @@
-import { and, eq } from "drizzle-orm";
-import { searchCinemeta } from "./cinemeta";
+import { and, eq, or, sql } from "drizzle-orm";
+import { parseRuntimeMinutes, searchCinemeta } from "./cinemeta";
 import { getDb } from "./db";
 import {
   PRIMARY_DOWNLOAD_HOST,
@@ -11,7 +11,11 @@ import {
 } from "./file-resolver";
 import type { MovieboxLinkItem } from "./moviebox";
 import { titles } from "./schema";
-import { searchLocalCatalog } from "./search";
+import {
+  computeTrigramSimilarity,
+  normalizeSearchText,
+  searchLocalCatalog,
+} from "./search";
 import { formatByteSizeLabel } from "./series-utils";
 import { formatAttachmentContentDisposition, sanitizeMediaFilename } from "./stream-headers";
 
@@ -42,78 +46,226 @@ function isValidBraflixId(raw: string | undefined | null): string | null {
   return null;
 }
 
+export function evaluateTitleMatchStrength(
+  query: string,
+  candidateTitle: string,
+  candidateOriginalTitle?: string
+): { strong: boolean; score: number } {
+  const normQuery = normalizeSearchText(query);
+  const normCand = normalizeSearchText(candidateTitle);
+  const normOrig = candidateOriginalTitle
+    ? normalizeSearchText(candidateOriginalTitle)
+    : "";
+
+  if (!normQuery || (!normCand && !normOrig)) {
+    return { strong: false, score: 0 };
+  }
+
+  if (normCand === normQuery || (normOrig !== "" && normOrig === normQuery)) {
+    return { strong: true, score: 1000 };
+  }
+
+  const simCand = computeTrigramSimilarity(normQuery, normCand);
+  const simOrig = normOrig ? computeTrigramSimilarity(normQuery, normOrig) : 0;
+  const maxSim = Math.max(simCand, simOrig);
+
+  const checkContains = (target: string) => {
+    if (!target || normQuery.length < 5) return false;
+    if (!target.includes(normQuery) && !normQuery.includes(target)) return false;
+    const minLen = Math.min(target.length, normQuery.length);
+    const maxLen = Math.max(target.length, normQuery.length);
+    return maxLen > 0 && minLen / maxLen >= 0.45;
+  };
+
+  if (checkContains(normCand) || checkContains(normOrig)) {
+    return { strong: true, score: 700 + Math.round(maxSim * 100) };
+  }
+
+  if (maxSim >= 0.55) {
+    return { strong: true, score: Math.round(maxSim * 600) };
+  }
+
+  return { strong: false, score: Math.round(maxSim * 300) };
+}
+
+export interface ResolvedBraflixTarget {
+  id: string;
+  imdbId?: string | null;
+  runtimeMinutes?: number | null;
+  type: "movie" | "tv";
+}
+
+function lookupLocalTitleMetadata(
+  id: string,
+  preferredType?: "movie" | "tv"
+): { imdbId: string | null; runtimeMinutes: number | null; type?: "movie" | "tv" } {
+  try {
+    const db = getDb();
+    const isImdb = /^tt\d{5,10}$/.test(id);
+    const numId = !isImdb ? Number.parseInt(id, 10) : NaN;
+    if (!isImdb && !Number.isFinite(numId)) {
+      return { imdbId: null, runtimeMinutes: null };
+    }
+
+    const row = db
+      .select({
+        imdbId: titles.imdbId,
+        runtime: titles.runtime,
+        type: titles.type,
+      })
+      .from(titles)
+      .where(
+        preferredType
+          ? and(
+              isImdb ? eq(titles.imdbId, id) : eq(titles.tmdbId, numId),
+              eq(titles.type, preferredType)
+            )
+          : isImdb
+            ? eq(titles.imdbId, id)
+            : eq(titles.tmdbId, numId)
+      )
+      .get();
+
+    return {
+      imdbId: row?.imdbId ?? null,
+      runtimeMinutes:
+        typeof row?.runtime === "number" && row.runtime > 0 ? row.runtime : null,
+      type: row?.type === "tv" ? "tv" : row?.type === "movie" ? "movie" : undefined,
+    };
+  } catch {
+    return { imdbId: null, runtimeMinutes: null };
+  }
+}
+
 export async function resolveBraflixTargetId(options: {
   tid?: string;
   title?: string;
   year?: string;
   type?: "movie" | "tv";
-}): Promise<{ id: string; type: "movie" | "tv" } | null> {
+}): Promise<ResolvedBraflixTarget | null> {
   const cleanType: "movie" | "tv" = options.type === "tv" ? "tv" : "movie";
   const direct = isValidBraflixId(options.tid);
   if (direct) {
-    return { id: direct, type: cleanType };
+    const meta = lookupLocalTitleMetadata(direct, options.type);
+    return {
+      id: direct,
+      imdbId: meta.imdbId,
+      runtimeMinutes: meta.runtimeMinutes,
+      type: options.type ? cleanType : (meta.type ?? cleanType),
+    };
   }
 
   const titleQuery = (options.title || "").trim();
   if (!titleQuery) return null;
 
-  // 1. Check local SQLite catalog first (instant)
+  // 1. Check local SQLite catalog first (instant, strictly validated similarity)
   try {
     const db = getDb();
     const exact = db
-      .select({ tmdbId: titles.tmdbId, type: titles.type })
+      .select({
+        tmdbId: titles.tmdbId,
+        imdbId: titles.imdbId,
+        runtime: titles.runtime,
+        type: titles.type,
+      })
       .from(titles)
       .where(
         options.type
-          ? and(eq(titles.title, titleQuery), eq(titles.type, cleanType))
-          : eq(titles.title, titleQuery)
+          ? and(
+              or(
+                eq(titles.title, titleQuery),
+                sql`LOWER(${titles.title}) = LOWER(${titleQuery})`
+              ),
+              eq(titles.type, cleanType)
+            )
+          : or(
+              eq(titles.title, titleQuery),
+              sql`LOWER(${titles.title}) = LOWER(${titleQuery})`
+            )
       )
       .get();
     if (exact?.tmdbId) {
       return {
         id: String(exact.tmdbId),
+        imdbId: exact.imdbId ?? null,
+        runtimeMinutes:
+          typeof exact.runtime === "number" && exact.runtime > 0
+            ? exact.runtime
+            : null,
         type: exact.type === "tv" ? "tv" : "movie",
       };
     }
 
     const localMatches = searchLocalCatalog({
       query: titleQuery,
-      limit: 5,
+      limit: 10,
     });
-    const localList = localMatches.results;
-    const filteredLocal = options.type
-      ? localList.filter((m) => m.type === cleanType)
-      : localList;
-    const bestLocal =
-      (options.year
-        ? filteredLocal.find((m) => m.year === options.year)
-        : undefined) ||
-      filteredLocal[0] ||
-      localList[0];
+    const typeFiltered = options.type
+      ? localMatches.results.filter((m) => m.type === cleanType)
+      : localMatches.results;
+
+    const scoredLocal = typeFiltered
+      .map((item) => {
+        const evalRes = evaluateTitleMatchStrength(titleQuery, item.title);
+        const yearBonus = options.year && item.year === options.year ? 150 : 0;
+        return {
+          item,
+          strong: evalRes.strong,
+          score: evalRes.score + yearBonus,
+        };
+      })
+      .filter((entry) => entry.strong)
+      .sort((a, b) => b.score - a.score);
+
+    const bestLocal = scoredLocal[0]?.item;
     if (bestLocal?.id) {
+      const bestType = bestLocal.type === "tv" ? "tv" : "movie";
+      const meta = lookupLocalTitleMetadata(String(bestLocal.id), bestType);
       return {
         id: String(bestLocal.id),
-        type: bestLocal.type === "tv" ? "tv" : "movie",
+        imdbId: meta.imdbId,
+        runtimeMinutes: meta.runtimeMinutes,
+        type: bestType,
       };
     }
   } catch {
     // Non-fatal DB lookup miss
   }
 
-  // 2. Keyless Cinemeta search fallback
+  // 2. Keyless Cinemeta search fallback (strictly ranked by type & title match)
   try {
     const cineHits = await searchCinemeta(titleQuery);
     const desiredCineType = options.type === "tv" ? "series" : "movie";
-    const filtered = options.type
+    const typeFiltered = options.type
       ? cineHits.filter((c) => c.type === desiredCineType)
       : cineHits;
-    const hit = filtered[0] || cineHits[0];
-    if (hit) {
-      const resolvedId = hit.moviedb_id ? String(hit.moviedb_id) : hit.id;
+    const pool = typeFiltered.length > 0 ? typeFiltered : cineHits;
+
+    const rankedCine = pool
+      .map((hit) => {
+        const evalRes = evaluateTitleMatchStrength(titleQuery, hit.name || "");
+        const hitYear = (hit.year || hit.releaseInfo || "").slice(0, 4);
+        const yearBonus = options.year && hitYear === options.year ? 150 : 0;
+        const typeBonus = options.type && hit.type === desiredCineType ? 200 : 0;
+        return {
+          hit,
+          strong: evalRes.strong,
+          score: evalRes.score + yearBonus + typeBonus,
+        };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const bestCine = rankedCine.find((entry) => entry.strong)?.hit ?? rankedCine[0]?.hit;
+    if (bestCine) {
+      const resolvedId = bestCine.moviedb_id ? String(bestCine.moviedb_id) : bestCine.id;
+      const imdbId =
+        bestCine.imdb_id || (/^tt\d{5,10}$/.test(bestCine.id) ? bestCine.id : null);
       if (isValidBraflixId(resolvedId)) {
         return {
           id: resolvedId,
-          type: hit.type === "series" ? "tv" : "movie",
+          imdbId,
+          runtimeMinutes: parseRuntimeMinutes(bestCine.runtime),
+          type: bestCine.type === "series" ? "tv" : "movie",
         };
       }
     }
@@ -127,47 +279,59 @@ export async function resolveBraflixTargetId(options: {
 export async function fetchBraflixManifest(options: {
   type: "movie" | "tv";
   id: string;
+  fallbackIds?: Array<string | null | undefined>;
   se?: number;
   ep?: number;
   forceRefresh?: boolean;
-}): Promise<{ host: string; manifest: UpstreamManifestPayload } | null> {
+}): Promise<{ id: string; host: string; manifest: UpstreamManifestPayload } | null> {
   const se = Math.max(1, options.se ?? 1);
   const ep = Math.max(1, options.ep ?? 1);
-  const cacheKey = `${options.type}:${options.id}:${options.type === "tv" ? `${se}:${ep}` : ""}`;
+  const candidateIds = Array.from(
+    new Set(
+      [options.id, ...(options.fallbackIds || [])]
+        .map((v) => isValidBraflixId(v))
+        .filter((v): v is string => Boolean(v))
+    )
+  );
+  if (candidateIds.length === 0) return null;
+
   const now = Date.now();
-
-  if (!options.forceRefresh) {
-    const cached = manifestCache.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      return { host: cached.host, manifest: cached.manifest };
-    }
-  }
-
   const apiKey = process.env.DOWNLOAD_API_KEY?.trim() || "";
-  const pathSuffix =
-    options.type === "tv"
-      ? `/api/download/tv/${encodeURIComponent(options.id)}/${encodeURIComponent(String(se))}/${encodeURIComponent(String(ep))}`
-      : `/api/download/movie/${encodeURIComponent(options.id)}`;
 
-  for (const host of [PRIMARY_DOWNLOAD_HOST, SECONDARY_DOWNLOAD_HOST]) {
-    try {
-      const res = await fetch(`${host}${pathSuffix}`, {
-        headers: apiKey ? { "x-api-key": apiKey } : undefined,
-        cache: "no-store",
-        signal: AbortSignal.timeout(6_000),
-      });
-      if (!res.ok) continue;
-      const manifest = (await res.json().catch(() => null)) as UpstreamManifestPayload | null;
-      if (manifest?.downloads && manifest.downloads.length > 0) {
-        manifestCache.set(cacheKey, {
-          expiresAt: now + MANIFEST_CACHE_TTL_MS,
-          host,
-          manifest,
-        });
-        return { host, manifest };
+  for (const candidateId of candidateIds) {
+    const cacheKey = `${options.type}:${candidateId}:${options.type === "tv" ? `${se}:${ep}` : ""}`;
+    if (!options.forceRefresh) {
+      const cached = manifestCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return { id: candidateId, host: cached.host, manifest: cached.manifest };
       }
-    } catch {
-      // Try secondary host
+    }
+
+    const pathSuffix =
+      options.type === "tv"
+        ? `/api/download/tv/${encodeURIComponent(candidateId)}/${encodeURIComponent(String(se))}/${encodeURIComponent(String(ep))}`
+        : `/api/download/movie/${encodeURIComponent(candidateId)}`;
+
+    for (const host of [PRIMARY_DOWNLOAD_HOST, SECONDARY_DOWNLOAD_HOST]) {
+      try {
+        const res = await fetch(`${host}${pathSuffix}`, {
+          headers: apiKey ? { "x-api-key": apiKey } : undefined,
+          cache: "no-store",
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) continue;
+        const manifest = (await res.json().catch(() => null)) as UpstreamManifestPayload | null;
+        if (manifest?.downloads && manifest.downloads.length > 0) {
+          manifestCache.set(cacheKey, {
+            expiresAt: now + MANIFEST_CACHE_TTL_MS,
+            host,
+            manifest,
+          });
+          return { id: candidateId, host, manifest };
+        }
+      } catch {
+        // Try secondary host
+      }
     }
   }
 
@@ -186,9 +350,12 @@ export interface BraflixCdnFallbackSuccess {
   ok: true;
   targetId: string;
   targetType: "movie" | "tv";
+  host: string;
   cdnUrl: string;
   contentType: string;
   contentLength: string | null;
+  matchedSize: number;
+  runtimeSeconds: number | null;
   quality: string;
   filename: string;
   disposition: string;
@@ -219,6 +386,7 @@ export async function resolveBraflixCdnFallbackUrl(options: {
   const fetched = await fetchBraflixManifest({
     type: target.type,
     id: target.id,
+    fallbackIds: [target.imdbId],
     se: options.se,
     ep: options.ep,
   });
@@ -226,6 +394,7 @@ export async function resolveBraflixCdnFallbackUrl(options: {
     return { ok: false };
   }
 
+  const resolvedId = fetched.id;
   const format: "mp4" | "mkv" = options.format === "mkv" ? "mkv" : "mp4";
   const matched = matchDownloadTier(
     fetched.manifest.downloads,
@@ -241,13 +410,14 @@ export async function resolveBraflixCdnFallbackUrl(options: {
       format,
       host,
       type: target.type,
-      id: target.id,
+      id: resolvedId,
       season: String(Math.max(1, options.se ?? 1)),
       episode: String(Math.max(1, options.ep ?? 1)),
       sub: format === "mp4" ? "none" : undefined,
     });
 
-  let cdnUrl = buildForHost(fetched.host);
+  let activeHost = fetched.host;
+  let cdnUrl = buildForHost(activeHost);
 
   const probeHead = async (url: string) => {
     try {
@@ -274,6 +444,7 @@ export async function resolveBraflixCdnFallbackUrl(options: {
     const altUrl = rewriteUrlHost(cdnUrl, altHost);
     const altHead = await probeHead(altUrl);
     if (isUsableBraflixHeadResponse(altHead)) {
+      activeHost = altHost;
       cdnUrl = altUrl;
       headRes = altHead;
     }
@@ -284,19 +455,26 @@ export async function resolveBraflixCdnFallbackUrl(options: {
   }
 
   const filename = sanitizeMediaFilename(
-    options.explicitName || `${options.title || target.id} ${matched.quality}`,
+    options.explicitName || `${options.title || resolvedId} ${matched.quality}`,
     format
   );
+  const matchedSize =
+    typeof matched.size === "number" && Number.isFinite(matched.size) && matched.size > 0
+      ? matched.size
+      : 0;
 
   return {
     ok: true,
-    targetId: target.id,
+    targetId: resolvedId,
     targetType: target.type,
+    host: activeHost,
     cdnUrl,
     contentType:
       headRes?.headers.get("content-type") ||
       (format === "mkv" ? "video/x-matroska" : "video/mp4"),
     contentLength: headRes?.headers.get("content-length") || null,
+    matchedSize,
+    runtimeSeconds: target.runtimeMinutes ? target.runtimeMinutes * 60 : null,
     quality: matched.quality,
     filename,
     disposition: formatAttachmentContentDisposition(filename),
@@ -322,11 +500,13 @@ export async function fetchBraflixAsMovieboxLinks(options: {
   const fetched = await fetchBraflixManifest({
     type: target.type,
     id: target.id,
+    fallbackIds: [target.imdbId],
     se: options.se,
     ep: options.ep,
   });
   if (!fetched?.manifest.downloads?.length) return [];
 
+  const resolvedId = fetched.id;
   const se = Math.max(1, options.se ?? 1);
   const ep = Math.max(1, options.ep ?? 1);
 
@@ -341,7 +521,7 @@ export async function fetchBraflixAsMovieboxLinks(options: {
         format: "mp4",
         host: fetched.host,
         type: target.type,
-        id: target.id,
+        id: resolvedId,
         season: String(se),
         episode: String(ep),
         sub: "none",
@@ -350,7 +530,7 @@ export async function fetchBraflixAsMovieboxLinks(options: {
 
       const fileParams = new URLSearchParams({
         type: target.type,
-        id: target.id,
+        id: resolvedId,
         quality: item.quality || `${resolution}p`,
         format: "mp4",
       });
@@ -360,7 +540,7 @@ export async function fetchBraflixAsMovieboxLinks(options: {
       }
 
       return {
-        id: `braflix-${target.id}-${item.quality || resolution}`,
+        id: `braflix-${resolvedId}-${item.quality || resolution}`,
         quality: item.quality || `${resolution}p`,
         resolution,
         codec: "H264",

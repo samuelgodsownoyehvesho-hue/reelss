@@ -206,14 +206,17 @@ async function fetchRelayUpstream(options: {
     const isHtmlOrJson =
       resCt.includes("text/html") || resCt.includes("application/json");
 
+    // Upstream datacenter IP / rate blocks (428/429) will not clear by rotating Referer
+    if (res.status === 428 || res.status === 429) {
+      return res;
+    }
+
     if (
       i + 1 < profiles.length &&
       (isHtmlOrJson ||
         res.status === 403 ||
         res.status === 404 ||
         res.status === 410 ||
-        res.status === 428 ||
-        res.status === 429 ||
         res.status >= 500)
     ) {
       void res.body?.cancel().catch(() => {});
