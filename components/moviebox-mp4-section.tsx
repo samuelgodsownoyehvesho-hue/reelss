@@ -25,6 +25,13 @@ interface MovieboxMp4SectionProps {
   onLinksChange: (links: MovieboxLinkItem[]) => void;
   onDurationChange?: (durationSeconds: number | null) => void;
   onSubjectIdChange?: (subjectId: string | null) => void;
+  onTitleChange?: (title: string) => void;
+}
+
+function isPlaceholderUiTitle(val: string | null | undefined): boolean {
+  const clean = (val || "").trim();
+  if (!clean) return true;
+  return /^(Title #|IMDb |movie |tv |MovieBox(?: Release)?$)/i.test(clean);
 }
 
 interface MuxState {
@@ -47,6 +54,7 @@ export function MovieboxMp4Section({
   onLinksChange,
   onDurationChange,
   onSubjectIdChange,
+  onTitleChange,
 }: MovieboxMp4SectionProps) {
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -115,6 +123,9 @@ export function MovieboxMp4Section({
             ? json.durationSeconds
             : null;
         const resolvedSubId = json?.subjectId ?? null;
+        if (json?.title && !isPlaceholderUiTitle(json.title)) {
+          onTitleChange?.(json.title);
+        }
         setSubjectId(resolvedSubId);
         onSubjectIdChange?.(resolvedSubId);
         setDurationSeconds(dur);
@@ -144,6 +155,7 @@ export function MovieboxMp4Section({
       onLinksChange,
       onDurationChange,
       onSubjectIdChange,
+      onTitleChange,
     ]
   );
 
@@ -297,6 +309,9 @@ export function MovieboxMp4Section({
           typeof json.durationSeconds === "number" && json.durationSeconds > 0
             ? json.durationSeconds
             : null;
+        if (json.title && !isPlaceholderUiTitle(json.title)) {
+          onTitleChange?.(json.title);
+        }
         if (freshLinks.length > 0) {
           setLinks(freshLinks);
           onLinksChange(freshLinks);
@@ -310,7 +325,7 @@ export function MovieboxMp4Section({
         return null;
       }
     },
-    [fetchMovieboxLinksList, onDurationChange, onLinksChange, onSubjectIdChange]
+    [fetchMovieboxLinksList, onDurationChange, onLinksChange, onSubjectIdChange, onTitleChange]
   );
 
   const handleDataSaverClick = async (
@@ -626,7 +641,7 @@ export function MovieboxMp4Section({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!loading && (Boolean(errorMsg) || links.length === 0) ? (
+          {!loading && (Boolean(errorMsg) || (links.length === 0 && isPlaceholderUiTitle(title))) ? (
             <span className="text-xs text-white/50">
               Unavailable for this selection
             </span>

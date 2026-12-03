@@ -73,6 +73,12 @@ test("resolveBraflixTargetId preserves valid TMDB and IMDb identifiers", async (
   assert.ok(imdb);
   assert.equal(imdb.id, "tt14824600");
   assert.equal(imdb.type, "movie");
+
+  const placeholder = await resolveBraflixTargetId({
+    title: "Title #8778533184783928176",
+    type: "movie",
+  });
+  assert.equal(placeholder, null);
 });
 
 test("normalizeMovieboxLinks preserves tid and mtype on downloadUrl and streamUrl", () => {

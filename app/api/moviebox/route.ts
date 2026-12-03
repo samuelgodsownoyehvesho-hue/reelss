@@ -9,6 +9,8 @@ import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
 import { fetchBraflixMeta } from "@/lib/file-resolver";
 import { fetchBraflixAsMovieboxLinks } from "@/lib/braflix-fallback";
 import {
+  getMovieboxSubjectDetail,
+  isPlaceholderMovieboxTitle,
   resolveMovieboxLinks,
   type MovieboxResolvePayload,
 } from "@/lib/moviebox";
@@ -79,10 +81,13 @@ export async function GET(req: NextRequest) {
   let title = parsed.data.title || "";
   let year = parsed.data.year || null;
 
-  const isPlaceholderTitle = (val: string) =>
-    !val || /^(Title #|IMDb |movie |tv )/.test(val);
-
-  if (!isDirectSubjectId && isPlaceholderTitle(title)) {
+  if (isDirectSubjectId && isPlaceholderMovieboxTitle(title)) {
+    const mbDetail = await getMovieboxSubjectDetail(id).catch(() => null);
+    if (mbDetail) {
+      title = mbDetail.title;
+      year = year ?? (mbDetail.year || null);
+    }
+  } else if (!isDirectSubjectId && isPlaceholderMovieboxTitle(title)) {
     const tmdbId = isImdb
       ? Number.parseInt(id.replace(/\D/g, ""), 10) || 1
       : Number(id);
@@ -103,7 +108,7 @@ export async function GET(req: NextRequest) {
       // Non-fatal DB lookup miss
     }
 
-    if (isPlaceholderTitle(title)) {
+    if (isPlaceholderMovieboxTitle(title)) {
       if (isImdb) {
         const cine = await fetchCinemetaTitleDetail(lookupType, id).catch(
           () => null
@@ -135,11 +140,13 @@ export async function GET(req: NextRequest) {
   const bypassCache =
     parsed.data.refresh === "1" || parsed.data.refresh === "true";
 
+  const cleanFallbackTitle = !isPlaceholderMovieboxTitle(title) ? title : undefined;
+
   try {
     const payload = await resolveMovieboxLinks({
       id,
       type,
-      title,
+      title: cleanFallbackTitle,
       year,
       se,
       ep,
@@ -149,10 +156,13 @@ export async function GET(req: NextRequest) {
     });
 
     if (payload.links.length === 0) {
+      const braflixTitle = !isPlaceholderMovieboxTitle(payload.title)
+        ? payload.title
+        : cleanFallbackTitle;
       const braflixLinks = await fetchBraflixAsMovieboxLinks({
         id,
         type,
-        title: title || payload.title,
+        title: braflixTitle,
         year: year || undefined,
         se,
         ep,
@@ -173,7 +183,7 @@ export async function GET(req: NextRequest) {
     const braflixLinks = await fetchBraflixAsMovieboxLinks({
       id,
       type,
-      title,
+      title: cleanFallbackTitle,
       year: year || undefined,
       se,
       ep,

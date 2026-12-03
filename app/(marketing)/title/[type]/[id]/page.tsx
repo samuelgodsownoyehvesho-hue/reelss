@@ -12,6 +12,7 @@ export const dynamic = "force-dynamic";
 
 interface TitlePageProps {
   params: Promise<{ type: string; id: string }>;
+  searchParams?: Promise<{ t?: string; y?: string }>;
 }
 
 interface ResolvedPageDetail {
@@ -30,7 +31,9 @@ import { fetchBraflixMeta } from "@/lib/file-resolver";
 const resolveTitlePageDetail = cache(
   async (
     type: "movie" | "tv",
-    rawId: string
+    rawId: string,
+    hintTitle?: string,
+    hintYear?: string
   ): Promise<ResolvedPageDetail | null> => {
     const trimmed = rawId.trim();
   const isImdb = /^tt\d{5,10}$/.test(trimmed);
@@ -55,12 +58,13 @@ const resolveTitlePageDetail = cache(
         overview: mb.overview,
       };
     }
+    const cleanHint = hintTitle?.trim();
     return {
       id: trimmed,
       imdbId: null,
       type,
-      title: `Title #${trimmed}`,
-      year: "",
+      title: cleanHint || `Title #${trimmed}`,
+      year: hintYear?.trim().slice(0, 4) || "",
       poster: null,
       backdrop: null,
       overview: "",
@@ -174,13 +178,15 @@ const resolveTitlePageDetail = cache(
 
 export async function generateMetadata({
   params,
+  searchParams,
 }: TitlePageProps): Promise<Metadata> {
   const { type, id } = await params;
+  const sp = searchParams ? await searchParams : undefined;
   if (type !== "movie" && type !== "tv") {
     return { title: "Title Not Found" };
   }
 
-  const detail = await resolveTitlePageDetail(type, id);
+  const detail = await resolveTitlePageDetail(type, id, sp?.t, sp?.y);
   if (!detail) {
     return { title: "Title Not Found" };
   }
@@ -191,13 +197,14 @@ export async function generateMetadata({
   };
 }
 
-export default async function TitleDetailPage({ params }: TitlePageProps) {
+export default async function TitleDetailPage({ params, searchParams }: TitlePageProps) {
   const { type, id } = await params;
+  const sp = searchParams ? await searchParams : undefined;
   if (type !== "movie" && type !== "tv") {
     notFound();
   }
 
-  const detail = await resolveTitlePageDetail(type, id);
+  const detail = await resolveTitlePageDetail(type, id, sp?.t, sp?.y);
   if (!detail) {
     notFound();
   }

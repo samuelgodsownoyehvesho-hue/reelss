@@ -1,6 +1,11 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getTitleDetail, getTvSeasonEpisodes } from "@/lib/tmdb";
+import {
+  getMovieboxSubjectDetail,
+  isPlaceholderMovieboxTitle,
+  resolveMovieboxLinks,
+} from "@/lib/moviebox";
 import { Player } from "@/components/player";
 
 export const dynamic = "force-dynamic";
@@ -15,7 +20,17 @@ export async function generateMetadata({
 }: WatchPageProps): Promise<Metadata> {
   const { type, id } = await params;
   if (type !== "movie" && type !== "tv") return { title: "Watch" };
-  const tmdbId = Number(id);
+
+  const trimmed = id.trim();
+  if (/^\d{13,}$/.test(trimmed)) {
+    const mb = await getMovieboxSubjectDetail(trimmed).catch(() => null);
+    return {
+      title: mb?.title ? `Watch ${mb.title}` : "Watch",
+      robots: { index: false, follow: false },
+    };
+  }
+
+  const tmdbId = Number(trimmed);
   if (!Number.isInteger(tmdbId) || tmdbId <= 0) return { title: "Watch" };
 
   const detail = await getTitleDetail(type, tmdbId).catch(() => null);
@@ -33,8 +48,12 @@ export default async function WatchPage({
   if (type !== "movie" && type !== "tv") {
     notFound();
   }
-  const tmdbId = Number(id);
-  if (!Number.isInteger(tmdbId) || tmdbId <= 0) {
+
+  const trimmed = id.trim();
+  const isDirectSubjectId = /^\d{13,}$/.test(trimmed);
+  const tmdbId = isDirectSubjectId ? 0 : Number(trimmed);
+
+  if (!isDirectSubjectId && (!Number.isInteger(tmdbId) || tmdbId <= 0)) {
     notFound();
   }
 
@@ -42,6 +61,50 @@ export default async function WatchPage({
   const season = Math.max(1, Number.parseInt(s ?? "1", 10) || 1);
   const episode = Math.max(1, Number.parseInt(e ?? "1", 10) || 1);
   const initialSeconds = Math.max(0, Number.parseInt(t ?? "0", 10) || 0);
+
+  if (isDirectSubjectId) {
+    const mb = await getMovieboxSubjectDetail(trimmed).catch(() => null);
+    const effectiveType = mb?.type ?? type;
+    const resolved = await resolveMovieboxLinks({
+      id: trimmed,
+      type: effectiveType,
+      title: mb?.title,
+      se: effectiveType === "tv" ? season : 0,
+      ep: effectiveType === "tv" ? episode : 0,
+    }).catch(() => null);
+
+    const resolvedName =
+      mb?.title ||
+      (resolved?.title && !isPlaceholderMovieboxTitle(resolved.title)
+        ? resolved.title
+        : `Title #${trimmed}`);
+
+    const directStreams = (resolved?.links ?? []).filter((l) => l.direct);
+
+    return (
+      <Player
+        title={{
+          id: 0,
+          imdbId: null,
+          type: effectiveType,
+          title: resolvedName,
+          year: mb?.year ?? "",
+          rating: 0,
+          category: effectiveType,
+          overview: mb?.overview ?? "",
+          backdrop: mb?.backdrop ?? null,
+          poster: mb?.poster ?? null,
+          genres: [],
+        }}
+        watchId={trimmed}
+        directStreams={directStreams}
+        season={season}
+        episode={episode}
+        episodes={[]}
+        initialSeconds={initialSeconds}
+      />
+    );
+  }
 
   const detail = await getTitleDetail(type, tmdbId).catch(() => null);
   const resolvedTitle = detail ?? {
@@ -68,6 +131,7 @@ export default async function WatchPage({
   return (
     <Player
       title={resolvedTitle}
+      watchId={tmdbId}
       season={season}
       episode={episode}
       episodes={episodes}

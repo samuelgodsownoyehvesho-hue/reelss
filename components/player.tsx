@@ -6,11 +6,14 @@ import { useRouter } from "next/navigation";
 import { ArrowLeft, Maximize, Minimize, RotateCw, SkipForward } from "lucide-react";
 import { getOrCreateDeviceId } from "@/lib/device";
 import { formatRuntime, formatTimecode } from "@/lib/format";
+import type { MovieboxLinkItem } from "@/lib/moviebox";
 import type { NormalizedEpisode, NormalizedTitle } from "@/lib/seed-catalog";
 import { ServerTabs, type PublicHostSource } from "./server-tabs";
 
 interface PlayerProps {
   title: NormalizedTitle;
+  watchId?: string | number;
+  directStreams?: MovieboxLinkItem[];
   season?: number;
   episode?: number;
   episodes?: NormalizedEpisode[];
@@ -22,6 +25,8 @@ const PROGRESS_INTERVAL_MS = 15_000;
 
 export function Player({
   title,
+  watchId,
+  directStreams,
   season = 1,
   episode = 1,
   episodes = [],
@@ -30,9 +35,12 @@ export function Player({
   const router = useRouter();
   const wrapperRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const effectiveWatchId = watchId ?? title.id;
+  const hasDirectStreams = Boolean(directStreams && directStreams.length > 0);
+  const [activeDirectIdx, setActiveDirectIdx] = useState(0);
 
   const [sources, setSources] = useState<PublicHostSource[]>([]);
-  const [loadingSources, setLoadingSources] = useState(true);
+  const [loadingSources, setLoadingSources] = useState(!hasDirectStreams);
   const [activeIndex, setActiveIndex] = useState(0);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const [allFailed, setAllFailed] = useState(false);
@@ -49,6 +57,11 @@ export function Player({
   );
 
   const fetchSources = useCallback(async () => {
+    if (hasDirectStreams || title.id <= 0) {
+      setLoadingSources(false);
+      setAllFailed(!hasDirectStreams);
+      return;
+    }
     setLoadingSources(true);
     setAllFailed(false);
     setIframeLoaded(false);
@@ -78,7 +91,7 @@ export function Player({
     } finally {
       setLoadingSources(false);
     }
-  }, [title.id, title.imdbId, title.type, season, episode]);
+  }, [hasDirectStreams, title.id, title.imdbId, title.type, season, episode]);
 
   useEffect(() => {
     void fetchSources();
@@ -97,18 +110,19 @@ export function Player({
 
   // 12-second silent watchdog per source if iframe never emits load
   useEffect(() => {
-    if (loadingSources || sources.length === 0 || iframeLoaded || allFailed) {
+    if (hasDirectStreams || loadingSources || sources.length === 0 || iframeLoaded || allFailed) {
       return;
     }
     const timer = setTimeout(() => {
       advanceSource();
     }, WATCHDOG_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [activeIndex, allFailed, advanceSource, iframeLoaded, loadingSources, sources.length]);
+  }, [activeIndex, allFailed, advanceSource, hasDirectStreams, iframeLoaded, loadingSources, sources.length]);
 
   // Persist progress every 15 seconds + check 92% TV autoplay next episode
   const saveProgress = useCallback(
     async (secs: number) => {
+      if (title.id <= 0 || !Number.isSafeInteger(title.id)) return;
       const deviceId = getOrCreateDeviceId();
       if (!deviceId) return;
       try {
@@ -236,8 +250,8 @@ export function Player({
 
   const handleClose = useCallback(() => {
     void saveProgress(elapsedSeconds);
-    router.push(`/title/${title.type}/${title.id}`);
-  }, [elapsedSeconds, router, saveProgress, title.id, title.type]);
+    router.push(`/title/${title.type}/${effectiveWatchId}`);
+  }, [effectiveWatchId, elapsedSeconds, router, saveProgress, title.type]);
 
   // Keyboard shortcuts: Space, f, s, Escape
   useEffect(() => {
@@ -376,64 +390,95 @@ export function Player({
 
       {/* Player surface: 16:9 letterboxed top on <720px, 100dvh full screen on >=720px */}
       <div className="relative w-full aspect-video min-[720px]:aspect-auto min-[720px]:h-dvh bg-black">
-        {loadingSources && (
-          <div className="absolute inset-0 flex items-center justify-center bg-black">
-            <div className="h-10 w-10 animate-spin rounded-full border-2 border-white/20 border-t-[#E50914]" />
-          </div>
-        )}
-
-        {!loadingSources && activeSource && !allFailed && (
-          <iframe
-            ref={iframeRef}
-            key={`${activeSource.hostId}:${activeSource.url}`}
-            title={`${title.title}${
-              title.type === "tv" ? ` Season ${season} Episode ${episode}` : ""
-            } player`}
-            src={activeSource.url}
-            onLoad={() => setIframeLoaded(true)}
-            onError={() => advanceSource()}
-            allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
-            referrerPolicy="origin"
-            className="h-full w-full border-0 bg-black"
+        {hasDirectStreams && directStreams?.[activeDirectIdx] ? (
+          <video
+            key={directStreams[activeDirectIdx].streamUrl}
+            src={directStreams[activeDirectIdx].streamUrl}
+            controls
+            autoPlay
+            playsInline
+            className="h-full w-full bg-black"
           />
-        )}
+        ) : (
+          <>
+            {loadingSources && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black">
+                <div className="h-10 w-10 animate-spin rounded-full border-2 border-white/20 border-t-[#E50914]" />
+              </div>
+            )}
 
-        {!loadingSources && allFailed && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#141414] px-6 text-center">
-            <p className="text-lg font-semibold text-white">
-              Playback sources are currently unavailable
-            </p>
-            <p className="max-w-md text-sm text-[#b3b3b3]">
-              All configured embed hosts timed out or could not be reached from
-              this network.
-            </p>
-            <button
-              type="button"
-              onClick={() => void fetchSources()}
-              className="inline-flex h-10 items-center gap-2 rounded-[4px] bg-[#E50914] px-5 text-sm font-semibold text-white hover:bg-[#c80812]"
-            >
-              <RotateCw className="h-4 w-4" aria-hidden="true" />
-              <span>Retry Sources</span>
-            </button>
-          </div>
-        )}
+            {!loadingSources && activeSource && !allFailed && (
+              <iframe
+                ref={iframeRef}
+                key={`${activeSource.hostId}:${activeSource.url}`}
+                title={`${title.title}${
+                  title.type === "tv" ? ` Season ${season} Episode ${episode}` : ""
+                } player`}
+                src={activeSource.url}
+                onLoad={() => setIframeLoaded(true)}
+                onError={() => advanceSource()}
+                allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+                referrerPolicy="origin"
+                className="h-full w-full border-0 bg-black"
+              />
+            )}
 
+            {!loadingSources && allFailed && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#141414] px-6 text-center">
+                <p className="text-lg font-semibold text-white">
+                  Playback sources are currently unavailable
+                </p>
+                <p className="max-w-md text-sm text-[#b3b3b3]">
+                  All configured embed hosts timed out or could not be reached from
+                  this network.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void fetchSources()}
+                  className="inline-flex h-10 items-center gap-2 rounded-[4px] bg-[#E50914] px-5 text-sm font-semibold text-white hover:bg-[#c80812]"
+                >
+                  <RotateCw className="h-4 w-4" aria-hidden="true" />
+                  <span>Retry Sources</span>
+                </button>
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       {/* Below-player details on <720px, and single responsive ServerTabs */}
       <div className="bg-[#141414] px-4 py-5 space-y-5 min-[720px]:bg-transparent min-[720px]:p-0 min-[720px]:space-y-0">
         <div className="min-[720px]:fixed min-[720px]:bottom-5 min-[720px]:right-6 min-[720px]:z-30">
-          <ServerTabs
-            sources={sources}
-            activeIndex={activeIndex}
-            onSelect={(idx) => {
-              setIframeLoaded(false);
-              setAllFailed(false);
-              setActiveIndex(idx);
-            }}
-            onReportBroken={(id) => void handleReportBroken(id)}
-            reportedHostIds={reportedHostIds}
-          />
+          {hasDirectStreams && directStreams ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[#141414]/90 p-2 ring-1 ring-white/15 backdrop-blur-sm">
+              {directStreams.map((stream, idx) => (
+                <button
+                  key={stream.id}
+                  type="button"
+                  onClick={() => setActiveDirectIdx(idx)}
+                  className={`rounded px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    activeDirectIdx === idx
+                      ? "bg-[#E50914] text-white"
+                      : "bg-white/10 text-white/80 hover:bg-white/20"
+                  }`}
+                >
+                  {stream.quality}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <ServerTabs
+              sources={sources}
+              activeIndex={activeIndex}
+              onSelect={(idx) => {
+                setIframeLoaded(false);
+                setAllFailed(false);
+                setActiveIndex(idx);
+              }}
+              onReportBroken={(id) => void handleReportBroken(id)}
+              reportedHostIds={reportedHostIds}
+            />
+          )}
         </div>
 
         <div className="min-[720px]:hidden space-y-2">

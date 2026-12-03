@@ -5,6 +5,8 @@ import {
   decodeUrlPrefixFromSignCookie,
   formatByteSizeLabel,
   isDecoyUrl,
+  isPlaceholderMovieboxTitle,
+  normalizeH5DetailResponse,
   normalizeMovieboxLinks,
   rankMovieboxMatches,
   sanitizeMp4Filename,
@@ -156,4 +158,86 @@ test("rankMovieboxMatches prioritizes hasResource:true and unbracketed titles", 
 
   assert.equal(ranked[0].subjectId, "orig-2");
   assert.equal(formatByteSizeLabel(363_984_526), "347.1 MB");
+});
+
+test("isPlaceholderMovieboxTitle flags generated fallback labels and accepts real titles", () => {
+  assert.equal(isPlaceholderMovieboxTitle(""), true);
+  assert.equal(isPlaceholderMovieboxTitle("   "), true);
+  assert.equal(isPlaceholderMovieboxTitle("Title #8778533184783928176"), true);
+  assert.equal(isPlaceholderMovieboxTitle("IMDb tt1234567"), true);
+  assert.equal(isPlaceholderMovieboxTitle("movie 550"), true);
+  assert.equal(isPlaceholderMovieboxTitle("MovieBox"), true);
+  assert.equal(isPlaceholderMovieboxTitle("MovieBox Release"), true);
+
+  assert.equal(isPlaceholderMovieboxTitle("Home Alone 6: Home Sweet Home"), false);
+  assert.equal(isPlaceholderMovieboxTitle("1917"), false);
+  assert.equal(isPlaceholderMovieboxTitle("Breaking Bad S1-S5"), false);
+});
+
+test("normalizeH5DetailResponse parses movie and multi-season TV /wefeed-h5api-bff/detail payloads", () => {
+  const movie = normalizeH5DetailResponse(
+    {
+      subject: {
+        subjectId: "8778533184783928176",
+        subjectType: 1,
+        title: "Home Alone 6: Home Sweet Home",
+        description: "Test overview",
+        releaseDate: "2022-12-25",
+        duration: 5594,
+        detailPath: "home-alone-6-home-sweet-home-irbTKy3Mtsa",
+        cover: { url: "https://pbcdnw.aoneroom.com/image/cover.jpg" },
+        season: 0,
+        dubs: [
+          { subjectId: "8778533184783928176", lanName: "Original Audio" },
+          { subjectId: "6052375467573871192", lanName: "Hindi dub" },
+        ],
+      },
+      resource: {
+        seasons: [{ se: 0, maxEp: 0 }],
+      },
+    },
+    "8778533184783928176"
+  );
+
+  assert.ok(movie);
+  assert.equal(movie.type, "movie");
+  assert.equal(movie.title, "Home Alone 6: Home Sweet Home");
+  assert.equal(movie.year, "2022");
+  assert.equal(movie.detailPath, "home-alone-6-home-sweet-home-irbTKy3Mtsa");
+  assert.equal(movie.poster, "https://pbcdnw.aoneroom.com/image/cover.jpg");
+  assert.equal(movie.durationSeconds, 5594);
+  assert.equal(movie.dubs.length, 2);
+
+  const series = normalizeH5DetailResponse(
+    {
+      subject: {
+        subjectId: "6207982430134357800",
+        subjectType: 2,
+        title: "Breaking Bad S1-S5",
+        releaseDate: "2008-01-20",
+        duration: 0,
+        detailPath: "breaking-bad-ej6Bp0MCAo7",
+        cover: { url: "https://pbcdnw.aoneroom.com/image/bb-cover.jpg" },
+        stills: { url: "https://pbcdnw.aoneroom.com/image/bb-stills.jpg" },
+        season: 0,
+      },
+      resource: {
+        seasons: [
+          { se: 1, maxEp: 7 },
+          { se: 2, maxEp: 13 },
+          { se: 3, maxEp: 13 },
+          { se: 4, maxEp: 13 },
+          { se: 5, maxEp: 16 },
+        ],
+      },
+    },
+    "6207982430134357800"
+  );
+
+  assert.ok(series);
+  assert.equal(series.type, "tv");
+  assert.equal(series.seNum, 5);
+  assert.equal(series.totalEpisode, 62);
+  assert.equal(series.backdrop, "https://pbcdnw.aoneroom.com/image/bb-stills.jpg");
+  assert.equal(normalizeH5DetailResponse({}, "123"), null);
 });

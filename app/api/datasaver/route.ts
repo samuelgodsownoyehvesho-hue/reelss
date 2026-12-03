@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { checkRateLimit } from "@/lib/rate-limit";
 import {
+  isPlaceholderMovieboxTitle,
   resolveMovieboxLinks,
   type MovieboxLinkItem,
 } from "@/lib/moviebox";
@@ -419,7 +420,8 @@ function streamFfmpegSessionResponse(options: {
 async function tryBraflixDatasaverFallback(
   req: NextRequest,
   params: DatasaverParams,
-  format: DataSaverFormat
+  format: DataSaverFormat,
+  resolvedTitleOverride?: string
 ): Promise<NextResponse | null> {
   const nonSubjectId =
     params.id && !/^\d{13,}$/.test(params.id)
@@ -428,14 +430,19 @@ async function tryBraflixDatasaverFallback(
         ? params.mid
         : undefined;
   const candidateTid = params.tid || nonSubjectId;
+  const cleanTitle = !isPlaceholderMovieboxTitle(resolvedTitleOverride)
+    ? resolvedTitleOverride!.trim()
+    : !isPlaceholderMovieboxTitle(params.title)
+      ? params.title!.trim()
+      : undefined;
 
-  if (!candidateTid && !params.title) {
+  if (!candidateTid && !cleanTitle) {
     return null;
   }
 
   const resolved = await resolveBraflixCdnFallbackUrl({
     tid: candidateTid,
-    title: params.title,
+    title: cleanTitle,
     year: params.year,
     type: params.type,
     se: params.se,
@@ -1058,7 +1065,9 @@ export async function HEAD(req: NextRequest) {
     }
   }
 
-  let resolvedTitle = parsed.data.title || "moviebox-video";
+  let resolvedTitle = !isPlaceholderMovieboxTitle(parsed.data.title)
+    ? parsed.data.title!
+    : "moviebox-video";
   let durationSeconds: number | null = parsed.data.duration ?? null;
   let candidateLinks: MovieboxLinkItem[] = [];
   let alreadyProbedVerified = false;
@@ -1206,7 +1215,12 @@ export async function HEAD(req: NextRequest) {
     }
 
     if (!verifiedSource) {
-      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      const directFallback = await tryBraflixDatasaverFallback(
+        req,
+        parsed.data,
+        format,
+        resolvedTitle
+      );
       if (directFallback) return directFallback;
       return NextResponse.json(
         {
@@ -1340,7 +1354,9 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  let resolvedTitle = parsed.data.title || "moviebox-video";
+  let resolvedTitle = !isPlaceholderMovieboxTitle(parsed.data.title)
+    ? parsed.data.title!
+    : "moviebox-video";
   let durationSeconds: number | null = parsed.data.duration ?? null;
   let candidateLinks: MovieboxLinkItem[] = [];
   let didRefreshLinks = false;
@@ -1788,7 +1804,12 @@ export async function GET(req: NextRequest) {
       if (passthroughRes) return passthroughRes;
     }
     if (!req.signal.aborted) {
-      const directFallback = await tryBraflixDatasaverFallback(req, parsed.data, format);
+      const directFallback = await tryBraflixDatasaverFallback(
+        req,
+        parsed.data,
+        format,
+        resolvedTitle
+      );
       if (directFallback) return directFallback;
     }
     return NextResponse.json(

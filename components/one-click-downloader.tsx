@@ -41,6 +41,20 @@ export function OneClickDownloader({
   backdrop,
   overview,
 }: OneClickDownloaderProps) {
+  const [displayTitle, setDisplayTitle] = useState<string>(title);
+  useEffect(() => {
+    setDisplayTitle(title);
+  }, [title]);
+
+  const handleResolvedTitleChange = useCallback((nextTitle: string) => {
+    if (!nextTitle.trim()) return;
+    setDisplayTitle((prev) =>
+      /^(Title #|IMDb |movie |tv |MovieBox(?: Release)?$)/i.test(prev.trim())
+        ? nextTitle
+        : prev
+    );
+  }, []);
+
   const [seasons, setSeasons] = useState<SeriesSeasonInfo[]>([]);
   const [seriesLoading, setSeriesLoading] = useState(type === "tv");
   const [seriesError, setSeriesError] = useState<string | null>(null);
@@ -63,7 +77,7 @@ export function OneClickDownloader({
 
     const params = new URLSearchParams({
       id: String(id),
-      title,
+      title: displayTitle,
     });
     if (year) params.set("year", year);
     if (imdbId) params.set("imdbId", imdbId);
@@ -72,6 +86,9 @@ export function OneClickDownloader({
       .then((res) => (res.ok ? res.json() : null))
       .then((payload: (CompleteSeriesPayload & { code?: number }) | null) => {
         if (!mounted) return;
+        if (payload?.title) {
+          handleResolvedTitleChange(payload.title);
+        }
         if (payload?.seasons?.length) {
           setSeasons(payload.seasons);
           const firstSeason = payload.seasons[0];
@@ -92,7 +109,7 @@ export function OneClickDownloader({
     return () => {
       mounted = false;
     };
-  }, [type, id, imdbId, title, year]);
+  }, [type, id, imdbId, displayTitle, year, handleResolvedTitleChange]);
 
   const currentSeasonEpisodes = useMemo(() => {
     return (
@@ -168,7 +185,7 @@ export function OneClickDownloader({
         type,
         id: resolvedSubjectId || id,
         tid: id,
-        title,
+        title: displayTitle,
         year,
         se: selectedSeason,
         ep: selectedEpisode,
@@ -182,7 +199,7 @@ export function OneClickDownloader({
       type,
       resolvedSubjectId,
       id,
-      title,
+      displayTitle,
       year,
       selectedSeason,
       selectedEpisode,
@@ -199,7 +216,7 @@ export function OneClickDownloader({
         type,
         id: resolvedSubjectId || id,
         tid: id,
-        title,
+        title: displayTitle,
         year,
         se: selectedSeason,
         ep: selectedEpisode,
@@ -213,7 +230,7 @@ export function OneClickDownloader({
       type,
       resolvedSubjectId,
       id,
-      title,
+      displayTitle,
       year,
       selectedSeason,
       selectedEpisode,
@@ -226,40 +243,40 @@ export function OneClickDownloader({
   const activeLinkFilename = useMemo(
     () =>
       buildSafeMediaDownloadFilename({
-        title,
+        title: displayTitle,
         tag: activeLink?.quality || "MP4",
         ext: "mp4",
         type,
         se: selectedSeason,
         ep: selectedEpisode,
       }),
-    [title, activeLink?.quality, type, selectedSeason, selectedEpisode]
+    [displayTitle, activeLink?.quality, type, selectedSeason, selectedEpisode]
   );
 
   const sidebarDsMp4Filename = useMemo(
     () =>
       buildSafeMediaDownloadFilename({
-        title,
+        title: displayTitle,
         tag: "360p DataSaver",
         ext: "mp4",
         type,
         se: selectedSeason,
         ep: selectedEpisode,
       }),
-    [title, type, selectedSeason, selectedEpisode]
+    [displayTitle, type, selectedSeason, selectedEpisode]
   );
 
   const sidebarDsMkvFilename = useMemo(
     () =>
       buildSafeMediaDownloadFilename({
-        title,
+        title: displayTitle,
         tag: "360p DataSaver",
         ext: "mkv",
         type,
         se: selectedSeason,
         ep: selectedEpisode,
       }),
-    [title, type, selectedSeason, selectedEpisode]
+    [displayTitle, type, selectedSeason, selectedEpisode]
   );
 
   const refreshSidebarLinks = useCallback(async () => {
@@ -268,7 +285,7 @@ export function OneClickDownloader({
       id: String(id),
       refresh: "1",
     });
-    if (title) params.set("title", title);
+    if (displayTitle) params.set("title", displayTitle);
     if (year) params.set("year", year);
     if (type === "tv") {
       params.set("se", String(selectedSeason));
@@ -282,6 +299,9 @@ export function OneClickDownloader({
     });
     const json = (await res.json().catch(() => null)) as MovieboxResolvePayload | null;
     if (!res.ok || !json) return null;
+    if (json.title) {
+      handleResolvedTitleChange(json.title);
+    }
     if (json.links?.length) {
       setLinks(json.links);
     }
@@ -292,7 +312,7 @@ export function OneClickDownloader({
       setDurationSeconds(json.durationSeconds);
     }
     return json;
-  }, [type, id, title, year, selectedSeason, selectedEpisode, activeAbsEp]);
+  }, [type, id, displayTitle, year, selectedSeason, selectedEpisode, activeAbsEp, handleResolvedTitleChange]);
 
   const handleSidebarDownloadClick = async (
     e: React.MouseEvent<HTMLAnchorElement>,
@@ -326,7 +346,7 @@ export function OneClickDownloader({
           type,
           id: fresh.subjectId || id,
           tid: id,
-          title,
+          title: fresh.title || displayTitle,
           year,
           se: selectedSeason,
           ep: selectedEpisode,
@@ -367,7 +387,7 @@ export function OneClickDownloader({
             <div className="relative hidden sm:block w-[150px] shrink-0 rounded-lg overflow-hidden ring-1 ring-white/20 shadow-2xl aspect-[2/3]">
               <Image
                 src={poster}
-                alt={title}
+                alt={displayTitle}
                 fill
                 sizes="150px"
                 referrerPolicy="no-referrer"
@@ -401,7 +421,7 @@ export function OneClickDownloader({
             </div>
 
             <h1 className="text-3xl md:text-5xl font-extrabold tracking-tight">
-              {title}
+              {displayTitle}
             </h1>
             {overview && (
               <p className="max-w-3xl text-sm md:text-base text-white/80 line-clamp-3">
@@ -417,7 +437,7 @@ export function OneClickDownloader({
         {type === "tv" && (
           <SeriesBatchPanel
             id={id}
-            title={title}
+            title={displayTitle}
             year={year}
             seasons={seasons}
             loading={seriesLoading}
@@ -507,7 +527,7 @@ export function OneClickDownloader({
             <MovieboxMp4Section
               type={type}
               id={id}
-              title={title}
+              title={displayTitle}
               year={year}
               season={selectedSeason}
               episode={selectedEpisode}
@@ -517,6 +537,7 @@ export function OneClickDownloader({
               onLinksChange={handleLinksChange}
               onDurationChange={setDurationSeconds}
               onSubjectIdChange={setResolvedSubjectId}
+              onTitleChange={handleResolvedTitleChange}
             />
           </div>
 
@@ -531,7 +552,7 @@ export function OneClickDownloader({
                 <div className="flex justify-between gap-2">
                   <span className="text-white/60">Title</span>
                   <span className="font-semibold text-right truncate max-w-[190px]">
-                    {title}
+                    {displayTitle}
                   </span>
                 </div>
                 {activeEpisodeLabel && (

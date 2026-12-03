@@ -375,17 +375,8 @@ export async function openMovieboxRelayResponse(options: {
       isHead &&
       (!isUsableMediaResponse(upstreamRes, true) || !upstreamRes.headers.get("content-length"))
     ) {
-      void upstreamRes.body?.cancel().catch(() => {});
-      upstreamRes = await fetchRelayUpstream({
-        url: check.url,
-        method: "GET",
-        range: "bytes=0-0",
-        signCookie: signCookie || undefined,
-        signal: options.signal,
-      });
-
       // Some CDNs/proxies reject Range: bytes=0-0 on probe; verify with plain GET headers before failing
-      if (!isUsableMediaResponse(upstreamRes, true)) {
+      if (!isUsableMediaResponse(upstreamRes, true) || !upstreamRes.headers.get("content-range")) {
         void upstreamRes.body?.cancel().catch(() => {});
         upstreamRes = await fetchRelayUpstream({
           url: check.url,

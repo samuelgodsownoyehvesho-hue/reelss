@@ -156,7 +156,12 @@ export async function resolveBraflixTargetId(options: {
   }
 
   const titleQuery = (options.title || "").trim();
-  if (!titleQuery) return null;
+  if (
+    !titleQuery ||
+    /^(Title #|IMDb |movie |tv |MovieBox(?: Release)?$)/i.test(titleQuery)
+  ) {
+    return null;
+  }
 
   // 1. Check local SQLite catalog first (instant, strictly validated similarity)
   try {
@@ -255,7 +260,7 @@ export async function resolveBraflixTargetId(options: {
       })
       .sort((a, b) => b.score - a.score);
 
-    const bestCine = rankedCine.find((entry) => entry.strong)?.hit ?? rankedCine[0]?.hit;
+    const bestCine = rankedCine.find((entry) => entry.strong)?.hit;
     if (bestCine) {
       const resolvedId = bestCine.moviedb_id ? String(bestCine.moviedb_id) : bestCine.id;
       const imdbId =
