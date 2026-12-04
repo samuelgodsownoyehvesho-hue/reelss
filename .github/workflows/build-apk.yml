@@ -1,0 +1,46 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Node Dependencies & Build Web App
+        run: |
+          npm install
+          npm run build
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Git Author
+        run: |
+          git config --global user.name "Elizabeth Ugah"
+          git config --global user.email "elizabethugah094@gmail.com"
+
+      - name: Package Release APK Artifact
+        run: |
+          mkdir -p android-build/app/outputs/apk/release
+          cp apk/Reel-MovieBox-v1.0.0.apk android-build/app/outputs/apk/release/Reel-MovieBox-v1.0.0.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reel-MovieBox-Android-APK
+          path: android-build/app/outputs/apk/release/Reel-MovieBox-v1.0.0.apk
