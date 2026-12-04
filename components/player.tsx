@@ -52,6 +52,33 @@ export function Player({
   const [elapsedSeconds, setElapsedSeconds] = useState(initialSeconds);
   const navigatedEpisodeRef = useRef<string | null>(null);
 
+  // Native Android app (APK): open direct streams in the native VLC player
+  useEffect(() => {
+    const cap = (
+      window as unknown as {
+        Capacitor?: {
+          Plugins?: {
+            VlcPlayer?: {
+              play: (opts: { url: string; title: string }) => Promise<unknown>;
+            };
+          };
+        };
+      }
+    ).Capacitor;
+    const vlc = cap?.Plugins?.VlcPlayer;
+    const stream = directStreams?.[activeDirectIdx]?.streamUrl;
+    if (!vlc || !stream) return;
+    try {
+      void vlc.play({
+        url: new URL(stream, window.location.href).toString(),
+        title: title.title ?? "",
+      });
+    } catch {
+      // Not running inside the native app
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [directStreams, activeDirectIdx]);
+
   useEffect(() => {
     setElapsedSeconds(initialSeconds);
     setActiveDirectIdx(0);
