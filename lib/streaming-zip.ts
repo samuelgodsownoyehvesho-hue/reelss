@@ -133,7 +133,8 @@ function buildEndOfCentralDirectory(
 
 export function createStreamingZipStream(
   entries: StreamingZipEntryInput[],
-  onCancel?: () => void
+  onCancel?: () => void,
+  onFinish?: () => void
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let cancelled = false;
@@ -231,6 +232,8 @@ export function createStreamingZipStream(
         if (!cancelled) {
           controller.error(err);
         }
+      } finally {
+        onFinish?.();
       }
     },
     cancel() {

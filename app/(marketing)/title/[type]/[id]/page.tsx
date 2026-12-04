@@ -2,7 +2,7 @@ import { cache } from "react";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getTitleDetail } from "@/lib/tmdb";
-import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
+import { fetchCinemetaTitleDetail, parseImdbNumericId } from "@/lib/cinemeta";
 import { resolveTmdbImage } from "@/lib/images";
 import { getMovieboxSubjectDetail } from "@/lib/moviebox";
 import { PRIMARY_DOWNLOAD_HOST, SECONDARY_DOWNLOAD_HOST } from "@/lib/file-resolver";
@@ -85,8 +85,12 @@ const resolveTitlePageDetail = cache(
     );
 
     if (cineDetail) {
+      const realMetaId =
+        cineDetail.id && cineDetail.id !== parseImdbNumericId(trimmed)
+          ? cineDetail.id
+          : null;
       return {
-        id: braflix.media?.tmdbId || cineDetail.id || trimmed,
+        id: braflix.media?.tmdbId || realMetaId || trimmed,
         imdbId: braflix.media?.imdbId || cineDetail.imdbId || trimmed,
         type: cineDetail.type,
         title: cineDetail.title,

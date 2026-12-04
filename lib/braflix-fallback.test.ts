@@ -61,6 +61,19 @@ test("evaluateTitleMatchStrength rejects unrelated trigram overlaps like LOTR vs
 
   const sub = evaluateTitleMatchStrength("Fight Club", "Fight Club");
   assert.equal(sub.strong, true);
+
+  assert.equal(evaluateTitleMatchStrength("Home Alone 3", "Home Alone").strong, false);
+  assert.equal(
+    evaluateTitleMatchStrength("Home Alone 3", "Home Alone 2: Lost in New York").strong,
+    false
+  );
+  assert.equal(
+    evaluateTitleMatchStrength("Home Alone 3", "Home Alone 3", {
+      queryYear: "1997",
+      candidateYear: "1997",
+    }).strong,
+    true
+  );
 });
 
 test("resolveBraflixTargetId preserves valid TMDB and IMDb identifiers", async () => {

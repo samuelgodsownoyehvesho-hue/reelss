@@ -86,14 +86,6 @@ export function Footer() {
                   Holiday &amp; Christmas
                 </Link>
               </li>
-              <li>
-                <Link
-                  href="/genre/christmas#holiday-cards"
-                  className="hover:text-white transition-colors"
-                >
-                  Christmas Cards
-                </Link>
-              </li>
               {HOME_GENRES.slice(4).map((genre) => (
                 <li key={genre.slug}>
                   <Link

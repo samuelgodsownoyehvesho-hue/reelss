@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { Download, Loader2, Play } from "lucide-react";
@@ -16,7 +16,9 @@ import {
   type CompleteSeriesPayload,
   type SeriesSeasonInfo,
 } from "@/lib/series-utils";
-import { preflightAndTriggerDownload } from "@/lib/client-download";
+import {
+  preflightAndTriggerDownload,
+} from "@/lib/client-download";
 import { MovieboxMp4Section } from "@/components/moviebox-mp4-section";
 import { SeriesBatchPanel } from "@/components/series-batch-panel";
 
@@ -42,6 +44,8 @@ export function OneClickDownloader({
   overview,
 }: OneClickDownloaderProps) {
   const [displayTitle, setDisplayTitle] = useState<string>(title);
+  const displayTitleRef = useRef(displayTitle);
+  displayTitleRef.current = displayTitle;
   useEffect(() => {
     setDisplayTitle(title);
   }, [title]);
@@ -66,7 +70,20 @@ export function OneClickDownloader({
   const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
   const [durationSeconds, setDurationSeconds] = useState<number | null>(null);
   const [sidebarVerifying, setSidebarVerifying] = useState<string | null>(null);
+  const [sidebarDsProgress, setSidebarDsProgress] = useState<number | null>(null);
   const [sidebarError, setSidebarError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSeasons([]);
+    setSeriesError(null);
+    setSelectedSeason(1);
+    setSelectedEpisode(1);
+    setLinks([]);
+    setResolvedSubjectId(null);
+    setSelectedLinkId(null);
+    setDurationSeconds(null);
+    setSidebarError(null);
+  }, [type, id]);
 
   // Load complete seasons & episodes for any TV series (MovieBox, TMDB, or IMDb)
   useEffect(() => {
@@ -77,7 +94,7 @@ export function OneClickDownloader({
 
     const params = new URLSearchParams({
       id: String(id),
-      title: displayTitle,
+      title: displayTitleRef.current,
     });
     if (year) params.set("year", year);
     if (imdbId) params.set("imdbId", imdbId);
@@ -109,7 +126,7 @@ export function OneClickDownloader({
     return () => {
       mounted = false;
     };
-  }, [type, id, imdbId, displayTitle, year, handleResolvedTitleChange]);
+  }, [type, id, imdbId, year, handleResolvedTitleChange]);
 
   const currentSeasonEpisodes = useMemo(() => {
     return (
@@ -326,36 +343,52 @@ export function OneClickDownloader({
     setSidebarError(null);
     setSidebarVerifying(key);
 
+    if (kind === "ds-mp4" || kind === "ds-mkv") {
+      setSidebarDsProgress(null);
+      const format = kind === "ds-mkv" ? "mkv" : "mp4";
+      const result = await preflightAndTriggerDownload({
+        url: href,
+        filename,
+        onRefreshUrl: async () => {
+          const fresh = await refreshSidebarLinks();
+          if (!fresh?.links?.length) return null;
+          const dsSrc = pickDataSaverSourceLink(fresh.links);
+          return buildDataSaver360Href({
+            format,
+            type,
+            id: fresh.subjectId || id,
+            tid: id,
+            title: fresh.title || displayTitle,
+            year,
+            se: type === "tv" ? selectedSeason : undefined,
+            ep: type === "tv" ? selectedEpisode : undefined,
+            absEp: type === "tv" ? activeAbsEp : undefined,
+            durationSeconds: fresh.durationSeconds ?? durationSeconds,
+            u: dsSrc?.url,
+            c: dsSrc?.signCookie || undefined,
+            size: dsSrc?.size || undefined,
+          });
+        },
+      });
+      setSidebarVerifying(null);
+      setSidebarDsProgress(null);
+      if (!result.ok) {
+        setSidebarError(result.error);
+      }
+      return;
+    }
+
     const result = await preflightAndTriggerDownload({
       url: href,
       filename,
       onRefreshUrl: async () => {
         const fresh = await refreshSidebarLinks();
         if (!fresh?.links?.length) return null;
-        if (kind === "direct") {
-          const matched =
-            fresh.links.find(
-              (l) => l.direct && activeLink && l.resolution === activeLink.resolution
-            ) || fresh.links.find((l) => l.direct);
-          return matched?.downloadUrl || null;
-        }
-        const dsSrc = pickDataSaverSourceLink(fresh.links);
-        if (!dsSrc) return null;
-        return buildDataSaver360Href({
-          format: kind === "ds-mkv" ? "mkv" : "mp4",
-          type,
-          id: fresh.subjectId || id,
-          tid: id,
-          title: fresh.title || displayTitle,
-          year,
-          se: selectedSeason,
-          ep: selectedEpisode,
-          absEp: activeAbsEp,
-          durationSeconds: fresh.durationSeconds ?? durationSeconds,
-          u: dsSrc.url,
-          c: dsSrc.signCookie || undefined,
-          size: dsSrc.size || undefined,
-        });
+        const matched =
+          fresh.links.find(
+            (l) => l.direct && activeLink && l.resolution === activeLink.resolution
+          ) || fresh.links.find((l) => l.direct);
+        return matched?.downloadUrl || null;
       },
     });
 
@@ -645,7 +678,9 @@ export function OneClickDownloader({
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
                       <span>
-                        {sidebarVerifying === "sidebar-ds-mp4" ? "Checking..." : "360p .MP4"}
+                        {sidebarVerifying === "sidebar-ds-mp4"
+                          ? "Starting..."
+                          : "360p .MP4"}
                       </span>
                     </a>
                     <a
@@ -668,7 +703,9 @@ export function OneClickDownloader({
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
                       <span>
-                        {sidebarVerifying === "sidebar-ds-mkv" ? "Checking..." : "360p .MKV"}
+                        {sidebarVerifying === "sidebar-ds-mkv"
+                          ? "Starting..."
+                          : "360p .MKV"}
                       </span>
                     </a>
                   </div>

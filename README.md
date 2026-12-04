@@ -1,6 +1,13 @@
-# Reel
+# Reel — MovieBox Android APK & Cinema Streamer
 
-A cinema-grade movie and TV discovery front-end built with Next.js 15 App Router, Tailwind CSS v4, Drizzle ORM (SQLite), and Zod. Reel never hosts video files: playback runs inside cross-origin iframes to ranked third-party embed hosts with silent failover, alongside external magnet and optional Cobalt / Real-Debrid download resolvers.
+A cinema-grade movie and TV discovery front-end built with Next.js 15 App Router, Tailwind CSS v4, Drizzle ORM (SQLite), and Zod. Featuring an advanced **VLC-grade universal codec player**, **Data Saver offline encoding (< 200 MB)**, and a **well-arranged Downloads Vault** (organized by Show Name ➔ Season ➔ Episodes).
+
+## 📱 Download Android APK
+You can download and install the official Reel Android APK directly:
+* **📥 [Download Reel APK (v1.0.0)](./apk/Reel-MovieBox-v1.0.0.apk)**
+* **[View APK Release Guide & Instructions](./apk/README.md)**
+
+---
 
 ## Local Setup
 

@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkRateLimit } from "@/lib/rate-limit";
-import { searchCinemeta, fetchCinemetaTitleDetail } from "@/lib/cinemeta";
-import { searchMoviebox } from "@/lib/moviebox";
+import { searchCinemeta, fetchCinemetaTitleDetail, parseImdbNumericId } from "@/lib/cinemeta";
+import { getMovieboxSubjectDetail, searchMoviebox } from "@/lib/moviebox";
+import { getSqlite } from "@/lib/db";
+import { resolveTmdbImage } from "@/lib/images";
+import { getTitleDetail } from "@/lib/tmdb";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -72,6 +75,92 @@ export async function GET(req: NextRequest) {
       { status: 200, headers: CORS_HEADERS }
     );
   } else if (/^\d+$/.test(q)) {
+    if (q.length >= 13) {
+      const detail = await getMovieboxSubjectDetail(q).catch(() => null);
+      if (detail) {
+        return NextResponse.json(
+          {
+            code: 0,
+            results: [
+              {
+                id: detail.subjectId,
+                subjectId: detail.subjectId,
+                type: detail.type,
+                title: detail.title,
+                year: detail.year,
+                poster: detail.poster,
+                detailPath: detail.detailPath,
+              },
+            ],
+          },
+          { status: 200, headers: CORS_HEADERS }
+        );
+      }
+    } else {
+      const tmdbNum = Number(q);
+      if (Number.isInteger(tmdbNum) && tmdbNum > 0) {
+        try {
+          const row = getSqlite()
+            .prepare(
+              `SELECT tmdb_id, type, title, year, poster_path
+               FROM titles
+               WHERE tmdb_id = ? AND status = 'active'
+               ORDER BY popularity DESC
+               LIMIT 1`
+            )
+            .get(tmdbNum) as
+            | {
+                tmdb_id: number;
+                type: "movie" | "tv";
+                title: string;
+                year: string | null;
+                poster_path: string | null;
+              }
+            | undefined;
+          if (row) {
+            return NextResponse.json(
+              {
+                code: 0,
+                results: [
+                  {
+                    id: row.tmdb_id,
+                    type: row.type,
+                    title: row.title,
+                    year: row.year ?? "",
+                    poster: resolveTmdbImage(row.poster_path, "card", row.tmdb_id).src,
+                  },
+                ],
+              },
+              { status: 200, headers: CORS_HEADERS }
+            );
+          }
+        } catch {
+          // Continue to live lookup
+        }
+
+        const live =
+          (await getTitleDetail("movie", tmdbNum).catch(() => null)) ||
+          (await getTitleDetail("tv", tmdbNum).catch(() => null));
+        if (live) {
+          return NextResponse.json(
+            {
+              code: 0,
+              results: [
+                {
+                  id: live.id,
+                  type: live.type,
+                  title: live.title,
+                  year: live.year,
+                  poster: resolveTmdbImage(live.poster, "card", live.id).src,
+                },
+              ],
+            },
+            { status: 200, headers: CORS_HEADERS }
+          );
+        }
+      }
+    }
+
     return NextResponse.json(
       {
         code: 0,
@@ -139,8 +228,12 @@ export async function GET(req: NextRequest) {
           mappedType,
           item.id
         ).catch(() => null);
+        const realMetaId =
+          metaDetail && metaDetail.id !== parseImdbNumericId(item.id)
+            ? metaDetail.id
+            : null;
         return {
-          id: metaDetail?.id || item.id,
+          id: realMetaId || item.id,
           type: mappedType,
           title: item.name,
           year: (item.year || item.releaseInfo || "").slice(0, 4),

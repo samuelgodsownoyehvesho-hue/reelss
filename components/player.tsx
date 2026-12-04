@@ -50,6 +50,16 @@ export function Player({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPlayingState, setIsPlayingState] = useState(true);
   const [elapsedSeconds, setElapsedSeconds] = useState(initialSeconds);
+  const navigatedEpisodeRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setElapsedSeconds(initialSeconds);
+    setActiveDirectIdx(0);
+    setActiveIndex(0);
+    setIframeLoaded(false);
+    setAllFailed(false);
+    navigatedEpisodeRef.current = null;
+  }, [effectiveWatchId, season, episode, initialSeconds, hasDirectStreams]);
 
   const estimatedDurationSeconds = Math.max(
     600,
@@ -205,23 +215,27 @@ export function Player({
       : undefined;
 
   useEffect(() => {
+    const epKey = `${effectiveWatchId}:${season}:${episode}`;
     if (
       title.type === "tv" &&
       nextEpisode &&
       estimatedDurationSeconds > 0 &&
-      elapsedSeconds / estimatedDurationSeconds >= 0.92
+      elapsedSeconds / estimatedDurationSeconds >= 0.92 &&
+      navigatedEpisodeRef.current !== epKey
     ) {
+      navigatedEpisodeRef.current = epKey;
       router.push(
-        `/watch/tv/${title.id}?s=${season}&e=${nextEpisode.episodeNumber}`
+        `/watch/tv/${effectiveWatchId}?s=${season}&e=${nextEpisode.episodeNumber}`
       );
     }
   }, [
+    effectiveWatchId,
     elapsedSeconds,
+    episode,
     estimatedDurationSeconds,
     nextEpisode,
     router,
     season,
-    title.id,
     title.type,
   ]);
 
@@ -365,7 +379,7 @@ export function Player({
         <div className="flex items-center gap-2">
           {nextEpisode && (
             <Link
-              href={`/watch/tv/${title.id}?s=${season}&e=${nextEpisode.episodeNumber}`}
+              href={`/watch/tv/${effectiveWatchId}?s=${season}&e=${nextEpisode.episodeNumber}`}
               aria-label={`Next episode: S${season} E${nextEpisode.episodeNumber}`}
               className="hidden sm:inline-flex h-11 items-center gap-1.5 rounded-[4px] bg-[#141414]/80 px-3 text-xs font-medium text-white hover:bg-[#2a2a2a]"
             >
@@ -496,7 +510,7 @@ export function Player({
 
         {nextEpisode && (
           <Link
-            href={`/watch/tv/${title.id}?s=${season}&e=${nextEpisode.episodeNumber}`}
+            href={`/watch/tv/${effectiveWatchId}?s=${season}&e=${nextEpisode.episodeNumber}`}
             className="min-[720px]:hidden flex h-11 w-full items-center justify-center gap-2 rounded-[4px] bg-white text-sm font-semibold text-black"
           >
             <SkipForward className="h-4 w-4" aria-hidden="true" />

@@ -324,6 +324,43 @@ export function searchLocalCatalog(options: {
           // Ignore malformed FTS expression
         }
       }
+
+      if (candidatesByKey.size === 0 && !orExpr) {
+        const escapedNorm = queryNorm.replace(/[\\%_]/g, "\\$&");
+        const likeNorm = `%${escapedNorm}%`;
+        const tokenPatterns = queryNorm
+          .split(" ")
+          .filter((w) => w.length >= 1)
+          .slice(0, 3)
+          .map((w) => `%${w.replace(/[\\%_]/g, "\\$&")}%`);
+        const tokenClause =
+          tokenPatterns.length > 0
+            ? ` OR (${tokenPatterns
+                .map(() => "search_vector LIKE ? ESCAPE '\\'")
+                .join(" AND ")})`
+            : "";
+
+        const shortTokenRows = sqlite
+          .prepare(
+            `SELECT id, tmdb_id, type, title, original_title, year, popularity,
+                    poster_path, hydrated_at, category, search_vector
+             FROM titles
+             WHERE status = 'active'
+               AND (search_vector LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\'${tokenClause})
+               ${category ? "AND LOWER(category) = ?" : ""}
+             ORDER BY popularity DESC
+             LIMIT 120`
+          )
+          .all(
+            ...([
+              likeNorm,
+              likeNorm,
+              ...tokenPatterns,
+              ...(category ? [category] : []),
+            ] as string[])
+          ) as CandidateRow[];
+        collect(shortTokenRows);
+      }
     }
   }
 

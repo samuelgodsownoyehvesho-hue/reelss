@@ -77,6 +77,7 @@ export function Nav() {
     { href: "/genre/tv", label: "TV" },
     { href: "/genre/christmas", label: "Holiday" },
     { href: "/my-list", label: "My List" },
+    { href: "/downloads", label: "Downloads" },
   ];
 
   return (
@@ -99,10 +100,22 @@ export function Nav() {
         <div className="flex items-center gap-8">
           <Link
             href="/"
-            className="shrink-0 whitespace-nowrap text-2xl font-extrabold tracking-tight text-[#E50914] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-xs"
+            className="relative inline-flex items-center shrink-0 whitespace-nowrap text-2xl font-extrabold tracking-tight text-[#E50914] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-xs"
             aria-label="Reel home"
           >
-            REEL
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 20"
+              className="pointer-events-none absolute -top-2 -left-2 h-4 w-5 -rotate-12 drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)]"
+            >
+              <path
+                d="M3 14 C5 5, 13 2, 19 6 L21 10 C17 9, 14 11, 13 14 Z"
+                fill="#C81E2B"
+              />
+              <circle cx="20.5" cy="9.5" r="2.3" fill="#F8F5EE" />
+              <rect x="2" y="13" width="12.5" height="3.6" rx="1.8" fill="#F8F5EE" />
+            </svg>
+            <span>REEL</span>
           </Link>
 
           <nav
@@ -173,14 +186,14 @@ export function Nav() {
                     value={query}
                     onChange={(e) => handleQueryChange(e.target.value)}
                     placeholder="Titles, people, genres"
-                    className="w-full bg-transparent py-1.5 text-sm text-white placeholder:text-[#b3b3b3] focus:outline-none"
+                    className="w-full bg-transparent py-1.5 text-sm text-white placeholder:text-[#b3b3b3] focus:outline-none [&::-webkit-search-cancel-button]:hidden"
                   />
                   {query ? (
                     <button
                       type="button"
                       aria-label="Clear search"
                       onClick={() => {
-                        setQuery("");
+                        handleQueryChange("");
                         inputRef.current?.focus();
                       }}
                       className="flex h-8 w-8 shrink-0 items-center justify-center text-[#b3b3b3] hover:text-white"
@@ -225,8 +238,20 @@ export function Nav() {
               <Dialog.Overlay className="fixed inset-0 z-50 bg-black/80" />
               <Dialog.Content className="fixed inset-0 z-50 flex flex-col bg-[#141414] p-6 focus:outline-none">
                 <div className="flex items-center justify-between">
-                  <Dialog.Title className="text-2xl font-extrabold tracking-tight text-[#E50914]">
-                    REEL
+                  <Dialog.Title className="relative inline-flex items-center text-2xl font-extrabold tracking-tight text-[#E50914]">
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 20"
+                      className="pointer-events-none absolute -top-2 -left-2 h-4 w-5 -rotate-12"
+                    >
+                      <path
+                        d="M3 14 C5 5, 13 2, 19 6 L21 10 C17 9, 14 11, 13 14 Z"
+                        fill="#C81E2B"
+                      />
+                      <circle cx="20.5" cy="9.5" r="2.3" fill="#F8F5EE" />
+                      <rect x="2" y="13" width="12.5" height="3.6" rx="1.8" fill="#F8F5EE" />
+                    </svg>
+                    <span>REEL</span>
                   </Dialog.Title>
                   <Dialog.Close asChild>
                     <button
@@ -251,7 +276,7 @@ export function Nav() {
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
                       placeholder="Search movies and series"
-                      className="h-11 w-full bg-transparent text-sm text-white placeholder:text-[#b3b3b3] focus:outline-none"
+                      className="h-11 w-full bg-transparent text-sm text-white placeholder:text-[#b3b3b3] focus:outline-none [&::-webkit-search-cancel-button]:hidden"
                     />
                   </div>
                 </form>

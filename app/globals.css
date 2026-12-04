@@ -51,30 +51,6 @@ body {
   text-shadow: 0 2px 16px rgba(0, 0, 0, 0.75);
 }
 
-@media print {
-  body {
-    background: #ffffff !important;
-    color: #141414 !important;
-  }
-
-  body * {
-    visibility: hidden;
-  }
-
-  #printable-holiday-card,
-  #printable-holiday-card * {
-    visibility: visible;
-  }
-
-  #printable-holiday-card {
-    position: fixed;
-    inset: 24px;
-    margin: auto;
-    max-width: 720px;
-    height: fit-content;
-    box-shadow: none !important;
-  }
-}
 
 @media (prefers-reduced-motion: reduce) {
   *,

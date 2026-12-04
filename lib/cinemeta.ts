@@ -116,10 +116,34 @@ export function upsertCinemetaItemToDb(item: CinemetaItem): NormalizedTitle {
     normalized.category
   );
 
+  // When moviedb_id is absent, only update an existing row matching imdb_id;
+  // never insert a forged numeric ID derived from IMDb digits into tmdb_id.
+  let targetTmdbId: number | null =
+    typeof item.moviedb_id === "number" && item.moviedb_id > 0
+      ? item.moviedb_id
+      : null;
+
+  if (!targetTmdbId && normalized.imdbId) {
+    try {
+      const existing = getSqlite()
+        .prepare("SELECT tmdb_id FROM titles WHERE imdb_id = ? AND type = ? LIMIT 1")
+        .get(normalized.imdbId, normalized.type) as { tmdb_id: number } | undefined;
+      if (existing && existing.tmdb_id > 0) {
+        targetTmdbId = existing.tmdb_id;
+      }
+    } catch {
+      // Ignore read failure
+    }
+  }
+
+  if (!targetTmdbId) {
+    return normalized;
+  }
+
   try {
     db.insert(titles)
       .values({
-        tmdbId: normalized.id,
+        tmdbId: targetTmdbId,
         type: normalized.type,
         title: normalized.title,
         originalTitle: normalized.originalTitle,
@@ -164,7 +188,10 @@ export function upsertCinemetaItemToDb(item: CinemetaItem): NormalizedTitle {
     // Non-fatal duplicate or locked DB write
   }
 
-  return normalized;
+  return {
+    ...normalized,
+    id: targetTmdbId,
+  };
 }
 
 export async function fetchCinemetaCatalog(options: {

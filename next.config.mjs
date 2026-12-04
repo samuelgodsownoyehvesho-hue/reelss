@@ -38,6 +38,11 @@ const nextConfig = {
         hostname: "**.hakunaymatata.com",
         pathname: "/**",
       },
+      {
+        protocol: "https",
+        hostname: "**.inmoviebox.com",
+        pathname: "/**",
+      },
     ],
   },
   serverExternalPackages: ["better-sqlite3", "ffmpeg-static"],

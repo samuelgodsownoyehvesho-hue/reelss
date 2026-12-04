@@ -47,7 +47,9 @@ async function probeHost(
           "User-Agent": "ReelHealthProbe/1.0",
         },
       });
-      return res.status >= 200 && res.status < 300;
+      const ok = res.status >= 200 && res.status < 300;
+      void res.body?.cancel().catch(() => {});
+      return ok;
     } catch {
       return false;
     } finally {
@@ -114,7 +116,7 @@ export async function GET(req: NextRequest) {
   const authHeader = req.headers.get("authorization");
   const isAuthorizedCron = Boolean(cronSecret && authHeader === `Bearer ${cronSecret}`);
 
-  if (wantsProbe && cronSecret && !isAuthorizedCron && req.headers.get("x-vercel-cron") !== "1") {
+  if (wantsProbe && cronSecret && !isAuthorizedCron) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 

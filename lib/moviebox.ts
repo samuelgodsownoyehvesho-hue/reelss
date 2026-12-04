@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { evaluateStrictTitleMatch } from "./title-match";
 
 export const MOVIEBOX_HOSTS: ReadonlyArray<string> = [
   "api6.aoneroom.com",
@@ -469,7 +470,6 @@ export function rankMovieboxMatches(
 ): MovieboxSearchItem[] {
   if (!Array.isArray(items) || items.length === 0) return [];
 
-  const targetTitle = normalizeText(query.title);
   const targetTypeCode = query.type === "tv" ? 2 : query.type === "movie" ? 1 : null;
   const targetYear = query.year?.trim().slice(0, 4) || "";
 
@@ -477,10 +477,24 @@ export function rankMovieboxMatches(
 
   for (const item of items) {
     if (!item.subjectId || !item.title) continue;
-    let score = 0;
+
+    const strictMatch = evaluateStrictTitleMatch({
+      queryTitle: query.title,
+      candidateTitle: item.title,
+      type: query.type,
+      queryYear: targetYear || null,
+      candidateYear: item.year || null,
+      maxYearDiff: 3,
+    });
+
+    if (!strictMatch.strong) {
+      continue;
+    }
+
+    let score = strictMatch.score;
 
     if (targetTypeCode !== null) {
-      score += item.subjectType === targetTypeCode ? 60 : -60;
+      score += item.subjectType === targetTypeCode ? 100 : -150;
     }
 
     if (item.hasResource === true) {
@@ -489,27 +503,15 @@ export function rankMovieboxMatches(
       score -= 20;
     }
 
-    const candTitle = normalizeText(item.title);
-    if (candTitle === targetTitle) {
-      score += 120;
-    } else if (
-      targetTitle &&
-      (candTitle.startsWith(targetTitle) || targetTitle.startsWith(candTitle))
-    ) {
-      score += 55;
-    } else if (targetTitle && candTitle.includes(targetTitle)) {
-      score += 25;
-    }
-
     if (!/\[[^\]]+\]/.test(item.title)) {
-      score += 10;
+      score += 15;
     }
 
     if (targetYear && item.year) {
       const yDiff = Math.abs(Number(item.year) - Number(targetYear));
-      if (yDiff === 0) score += 50;
-      else if (yDiff === 1) score += 15;
-      else if (Number.isFinite(yDiff) && yDiff > 2) score -= 25;
+      if (yDiff === 0) score += 80;
+      else if (yDiff === 1) score += 20;
+      else if (Number.isFinite(yDiff) && yDiff > 2) score -= 40;
     }
 
     if (score > 0) {
@@ -537,6 +539,7 @@ export function normalizeMovieboxLinks(
   options: {
     subjectId: string;
     title: string;
+    year?: string | null;
     se?: number;
     ep?: number;
     movieboxSe?: number;
@@ -576,10 +579,8 @@ export function normalizeMovieboxLinks(
       .map((s) => Number.parseInt(s.trim(), 10))
       .filter((n) => Number.isFinite(n) && n > 0);
 
-    const resolution =
-      rawResList.length > 0
-        ? Math.max(...rawResList.filter((r) => r <= maxRes))
-        : 0;
+    const eligibleRes = rawResList.filter((r) => r <= maxRes);
+    const resolution = eligibleRes.length > 0 ? Math.max(...eligibleRes) : 0;
 
     if (!Number.isFinite(resolution) || resolution <= 0 || resolution > maxRes) {
       continue;
@@ -593,12 +594,14 @@ export function normalizeMovieboxLinks(
       !isDecoyUrl(resolvedUrl);
     const size = Number.parseInt(String(raw.size ?? "0"), 10) || 0;
     const quality = `${resolution}p`;
+    const cleanYear = options.year?.trim().slice(0, 4) || "";
 
     const cleanName = sanitizeMp4Filename(`${baseFileName} ${quality}`);
     const streamParams = new URLSearchParams({ u: resolvedUrl });
     if (signCookie) streamParams.set("c", signCookie);
     if (options.subjectId) streamParams.set("mid", options.subjectId);
     if (options.title) streamParams.set("mtitle", options.title.slice(0, 80));
+    if (cleanYear) streamParams.set("myear", cleanYear);
     streamParams.set("mq", String(resolution));
     const actualSe = options.movieboxSe ?? options.se;
     const actualEp = options.movieboxEp ?? options.ep;
@@ -616,6 +619,7 @@ export function normalizeMovieboxLinks(
     if (signCookie) downloadParams.set("c", signCookie);
     if (options.subjectId) downloadParams.set("mid", options.subjectId);
     if (options.title) downloadParams.set("mtitle", options.title.slice(0, 80));
+    if (cleanYear) downloadParams.set("myear", cleanYear);
     downloadParams.set("mq", String(resolution));
     if (actualSe && actualSe > 0 && actualEp && actualEp > 0) {
       downloadParams.set("mse", String(actualSe));
@@ -1261,9 +1265,11 @@ async function queryH5Mirror(
     authToken = (await getH5MirrorToken(mirror.origin, false, signal)) ?? undefined;
   }
 
-  const referer = isPublicMirror
-    ? `${mirror.refererPrefix}/detail/${encodeURIComponent(detailPath)}`
-    : `${mirror.refererPrefix}/`;
+  const cleanDetailPath = detailPath.trim();
+  const referer =
+    isPublicMirror && cleanDetailPath
+      ? `${mirror.refererPrefix}/detail/${encodeURIComponent(cleanDetailPath)}`
+      : `${mirror.refererPrefix}/`;
 
   const makeHeaders = (tok?: string): Record<string, string> => {
     const h: Record<string, string> = {
@@ -1277,15 +1283,19 @@ async function queryH5Mirror(
     return h;
   };
 
+  const detailPathParam = cleanDetailPath
+    ? `&detailPath=${encodeURIComponent(cleanDetailPath)}`
+    : "";
+
   const playUrl =
     `${mirror.origin}/wefeed-h5api-bff/subject/play?` +
     `subjectId=${encodeURIComponent(subjectId)}` +
-    `&se=${se}&ep=${ep}&detailPath=${encodeURIComponent(detailPath)}&streamSignType=1`;
+    `&se=${se}&ep=${ep}${detailPathParam}&streamSignType=1`;
 
   const downloadUrl =
     `${mirror.origin}/wefeed-h5api-bff/subject/download?` +
     `subjectId=${encodeURIComponent(subjectId)}` +
-    `&se=${se}&ep=${ep}&detailPath=${encodeURIComponent(detailPath)}`;
+    `&se=${se}&ep=${ep}${detailPathParam}`;
 
   const fetchEndpoint = async (endpointUrl: string) => {
     let res = await fetch(endpointUrl, { headers: makeHeaders(authToken), signal });
@@ -1354,8 +1364,6 @@ async function fetchH5FallbackStreams(
   ep: number,
   token?: string
 ): Promise<RawMovieboxResourceCandidateWithDuration[]> {
-  if (!detailPath) return [];
-
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 9000);
 
@@ -1444,14 +1452,12 @@ async function resolveSubjectResources(
     { overallMs: 6500, firstHostMs: 3500, maxHosts: 2 }
   );
 
-  const h5Promise = detailPath
-    ? fetchH5FallbackStreams(
-        subjectId,
-        detailPath,
-        se,
-        ep
-      )
-    : Promise.resolve([] as RawMovieboxResourceCandidateWithDuration[]);
+  const h5Promise = fetchH5FallbackStreams(
+    subjectId,
+    detailPath,
+    se,
+    ep
+  );
 
   // Once H5 mirrors resolve with usable streams, give mobile BFF at most 2.5s extra so slow hosts don't stall
   const h5Streams = await h5Promise;
@@ -1678,12 +1684,16 @@ export async function resolveMovieboxLinks(input: {
       return { res, resolvedSe, resolvedEp };
     };
 
+    let effectiveYear = input.year || null;
+
     if (isDirectSubjectId) {
-      const detail = await getMovieboxSubjectDetail(input.id.trim());
+      const initialSubjectId = input.id.trim();
+      const detail = await getMovieboxSubjectDetail(initialSubjectId);
       const resolvedSe = detail?.type === "movie" ? 0 : detail?.type === "tv" ? Math.max(1, se) : se;
       const resolvedEp = detail?.type === "movie" ? 0 : detail?.type === "tv" ? Math.max(1, ep) : ep;
-      targetSubjectId = input.id.trim();
+      targetSubjectId = initialSubjectId;
       targetTitle = targetTitle || detail?.title || "";
+      effectiveYear = effectiveYear || detail?.year || null;
       targetDetailPath = detail?.detailPath || "";
       durationSeconds = detail?.durationSeconds ?? null;
 
@@ -1695,7 +1705,7 @@ export async function resolveMovieboxLinks(input: {
           rankMovieboxMatches(searchItems, {
             title: targetTitle,
             type: input.type,
-            year: input.year,
+            year: effectiveYear,
           })[0];
         if (exactSub?.detailPath) {
           targetDetailPath = exactSub.detailPath;
@@ -1745,6 +1755,43 @@ export async function resolveMovieboxLinks(input: {
           }
         }
       }
+
+      // Fallback to title search if the direct subjectId yielded no usable streams
+      if (rawCandidates.length === 0 && targetTitle && !isPlaceholderMovieboxTitle(targetTitle)) {
+        const altItems = await searchMoviebox(targetTitle, 1, 12);
+        const rankedAlts = rankMovieboxMatches(altItems, {
+          title: targetTitle,
+          type: input.type || detail?.type,
+          year: effectiveYear,
+        })
+          .filter((cand) => cand.subjectId !== initialSubjectId)
+          .slice(0, 2);
+
+        for (const cand of rankedAlts) {
+          const altDetail = cand.detailPath ? null : await getMovieboxSubjectDetail(cand.subjectId);
+          const altDetailPath = cand.detailPath || altDetail?.detailPath || "";
+          const altAttempt = await trySubjectWithAbsFallback(
+            cand.subjectId,
+            altDetailPath,
+            altDetail,
+            resolvedSe,
+            resolvedEp,
+            cand.initialStreams
+          );
+          if (altAttempt.res.rawCandidates.length > 0) {
+            targetSubjectId = cand.subjectId;
+            targetTitle = targetTitle || cand.title;
+            effectiveYear = effectiveYear || altDetail?.year || cand.year || null;
+            targetDetailPath = altAttempt.res.detailPath || altDetailPath;
+            durationSeconds = altDetail?.durationSeconds ?? altAttempt.res.durationSeconds ?? durationSeconds;
+            rawCandidates = altAttempt.res.rawCandidates;
+            movieboxSe = altAttempt.resolvedSe;
+            movieboxEp = altAttempt.resolvedEp;
+            break;
+          }
+        }
+      }
+
       targetTitle = targetTitle || "MovieBox Release";
     } else if (targetTitle && !isPlaceholderMovieboxTitle(targetTitle)) {
       const searchItems = await searchMoviebox(targetTitle, 1, 12);
@@ -1771,6 +1818,7 @@ export async function resolveMovieboxLinks(input: {
         if (attempt.res.rawCandidates.length > 0) {
           targetSubjectId = cand.subjectId;
           targetTitle = targetTitle || cand.title;
+          effectiveYear = effectiveYear || detail?.year || cand.year || null;
           targetDetailPath = attempt.res.detailPath || resolvedDetailPath;
           durationSeconds = detail?.durationSeconds ?? attempt.res.durationSeconds ?? null;
           if (!durationSeconds) {
@@ -1802,6 +1850,7 @@ export async function resolveMovieboxLinks(input: {
             if (dubRes.rawCandidates.length > 0) {
               targetSubjectId = eng.subjectId;
               targetTitle = targetTitle || cand.title;
+              effectiveYear = effectiveYear || detail?.year || cand.year || null;
               targetDetailPath = dubRes.detailPath;
               durationSeconds = detail?.durationSeconds ?? dubRes.durationSeconds ?? null;
               rawCandidates = dubRes.rawCandidates;
@@ -1823,6 +1872,7 @@ export async function resolveMovieboxLinks(input: {
       ? normalizeMovieboxLinks(rawCandidates, {
           subjectId: targetSubjectId,
           title: targetTitle || "MovieBox",
+          year: effectiveYear,
           se: resolvedSeForName,
           ep: resolvedEpForName,
           movieboxSe: movieboxSe > 0 ? movieboxSe : undefined,

@@ -185,11 +185,12 @@ export function pickDataSaverSourceLink(
   const rank = (l: MovieboxLinkItem): number => {
     let score = 0;
     if (l.direct) score += 1000;
-    if (l.resolution === 480) score += 500;
+    if (l.resolution === 360) score += 650;
+    else if (l.resolution > 0 && l.resolution < 360) score += 600;
+    else if (l.resolution === 480) score += 500;
     else if (l.resolution === 720) score += 400;
-    else if (l.resolution === 360) score += 300;
     else if (l.resolution === 1080) score += 200;
-    else if (l.resolution > 0) score += 100 - Math.abs(480 - l.resolution) / 20;
+    else if (l.resolution > 0) score += 100 - Math.abs(360 - l.resolution) / 20;
     return score;
   };
   return [...links].sort((a, b) => rank(b) - rank(a))[0] ?? null;

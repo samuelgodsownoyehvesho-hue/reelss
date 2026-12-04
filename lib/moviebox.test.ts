@@ -158,6 +158,41 @@ test("rankMovieboxMatches prioritizes hasResource:true and unbracketed titles", 
 
   assert.equal(ranked[0].subjectId, "orig-2");
   assert.equal(formatByteSizeLabel(363_984_526), "347.1 MB");
+
+  const homeAloneRanked = rankMovieboxMatches(
+    [
+      {
+        subjectId: "ha1",
+        title: "Home Alone",
+        year: "1990",
+        poster: null,
+        subjectType: 1,
+        type: "movie",
+        hasResource: true,
+      },
+      {
+        subjectId: "ha2",
+        title: "Home Alone 2: Lost in New York",
+        year: "1992",
+        poster: null,
+        subjectType: 1,
+        type: "movie",
+        hasResource: true,
+      },
+      {
+        subjectId: "ha3",
+        title: "Home Alone 3",
+        year: "1997",
+        poster: null,
+        subjectType: 1,
+        type: "movie",
+        hasResource: true,
+      },
+    ],
+    { title: "Home Alone 3", type: "movie", year: "1997" }
+  );
+  assert.equal(homeAloneRanked.length, 1);
+  assert.equal(homeAloneRanked[0].subjectId, "ha3");
 });
 
 test("isPlaceholderMovieboxTitle flags generated fallback labels and accepts real titles", () => {
@@ -240,4 +275,36 @@ test("normalizeH5DetailResponse parses movie and multi-season TV /wefeed-h5api-b
   assert.equal(series.totalEpisode, 62);
   assert.equal(series.backdrop, "https://pbcdnw.aoneroom.com/image/bb-stills.jpg");
   assert.equal(normalizeH5DetailResponse({}, "123"), null);
+});
+
+test("normalizeMovieboxLinks handles all->1080p filtering safely and forwards myear parameter", () => {
+  const only4k = normalizeMovieboxLinks(
+    [
+      {
+        id: "only-4k",
+        url: "https://bcdnxw.hakunaymatata.com/convert-h264/2160.mp4",
+        resolution: 2160,
+        codecName: "h264",
+        size: 4_500_000_000,
+      },
+    ],
+    { subjectId: "999111222333444", title: "Home Alone 3", year: "1997", allow4k: false }
+  );
+  assert.deepEqual(only4k, []);
+
+  const withYear = normalizeMovieboxLinks(
+    [
+      {
+        id: "ha3-360",
+        url: "https://bcdnxw.hakunaymatata.com/convert-h264/360.mp4",
+        resolution: 360,
+        codecName: "h264",
+        size: 180_000_000,
+      },
+    ],
+    { subjectId: "999111222333444", title: "Home Alone 3", year: "1997", allow4k: false }
+  );
+  assert.equal(withYear.length, 1);
+  assert.ok(withYear[0].downloadUrl.includes("myear=1997"));
+  assert.ok(withYear[0].streamUrl.includes("myear=1997"));
 });

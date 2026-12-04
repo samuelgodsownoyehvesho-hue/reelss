@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildSearchVector, getSqlite } from "./db";
+import { upsertCinemetaItemToDb } from "./cinemeta";
 import { scoreCandidate, searchLocalCatalog } from "./search";
 
 test("scoreCandidate honors exact (1000), starts-with (500), similarity>=0.3 (0-400), popularity/100, and hydrated boost", () => {
@@ -97,6 +98,53 @@ test("searchLocalCatalog handles typos ('intersteller', 'spiritted away'), min 2
     removedSearch.results.some((r) => r.id === 999001),
     false
   );
+
+  // Short-token queries (>=3 chars total, only <3-char words) should match via LIKE fallback
+  sqlite
+    .prepare(
+      `INSERT INTO titles (tmdb_id, type, title, original_title, year, popularity, category, status, search_vector, updated_at)
+       VALUES (999002, 'movie', 'A.I. Artificial Intelligence', 'A.I. Artificial Intelligence', '2001', 400, 'sci-fi', 'active', ?, ?)`
+    )
+    .run(buildSearchVector("A.I. Artificial Intelligence", "", "sci-fi"), Date.now());
+
+  const shortTokenRes = searchLocalCatalog({ query: "A.I." });
+  assert.equal(
+    shortTokenRes.results.some((r) => r.id === 999002),
+    true
+  );
+
+  // upsertCinemetaItemToDb must not insert forged numeric IDs from IMDb digits when moviedb_id is missing
+  upsertCinemetaItemToDb({
+    id: "tt8887776",
+    imdb_id: "tt8887776",
+    name: "Forged IMDb Movie",
+    type: "movie",
+    year: "2024",
+  });
+  const forgedRow = sqlite
+    .prepare("SELECT tmdb_id FROM titles WHERE tmdb_id = 8887776")
+    .get();
+  assert.equal(forgedRow, undefined);
+
+  // When an existing row already has imdb_id, upsertCinemetaItemToDb updates that existing tmdb_id
+  sqlite
+    .prepare(
+      `INSERT INTO titles (tmdb_id, imdb_id, type, title, original_title, year, popularity, category, status, search_vector, updated_at)
+       VALUES (999003, 'tt7776665', 'movie', 'Old Title', 'Old Title', '2020', 100, 'movie', 'active', ?, ?)`
+    )
+    .run(buildSearchVector("Old Title", "", "movie"), Date.now());
+  const updated = upsertCinemetaItemToDb({
+    id: "tt7776665",
+    imdb_id: "tt7776665",
+    name: "Updated Known Movie",
+    type: "movie",
+    year: "2020",
+  });
+  assert.equal(updated.id, 999003);
+  const existingUpdated = sqlite
+    .prepare("SELECT title FROM titles WHERE tmdb_id = 999003")
+    .get() as { title: string } | undefined;
+  assert.equal(existingUpdated?.title, "Updated Known Movie");
 
   resetDbGlobals();
   if (prevUrl === undefined) delete process.env.DATABASE_URL;

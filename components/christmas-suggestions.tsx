@@ -7,7 +7,6 @@ import {
   ArrowRight,
   ChevronLeft,
   ChevronRight,
-  Gift,
   Info,
   Play,
   Sparkles,
@@ -23,14 +22,12 @@ import { resolveTmdbImage } from "@/lib/images";
 import { TitleCard } from "./title-card";
 
 interface ChristmasSuggestionsProps {
-  movies: ChristmasMovieEntry[];
-  onSelectForCard?: (movieId: number) => void;
+  movies: readonly ChristmasMovieEntry[];
   showViewAllLink?: boolean;
 }
 
 export function ChristmasSuggestions({
   movies,
-  onSelectForCard,
   showViewAllLink = true,
 }: ChristmasSuggestionsProps) {
   const [mood, setMood] = useState<ChristmasMood>("all");
@@ -92,28 +89,40 @@ export function ChristmasSuggestions({
 
   return (
     <section
-      aria-label="Christmas Movie Suggestions"
+      aria-label="Christmas Movie Selections"
       className="relative px-[4vw] py-4"
     >
-      <div className="relative overflow-hidden rounded-[8px] border border-[#D8B979]/20 bg-gradient-to-b from-[#131c17] via-[#151817] to-[#141414]">
+      <div className="relative overflow-hidden rounded-[8px] border border-[#D8B979]/25 bg-gradient-to-b from-[#131c17] via-[#151817] to-[#141414]">
         <div
           aria-hidden="true"
-          className="h-[2px] w-full bg-gradient-to-r from-transparent via-[#D8B979]/70 to-transparent"
+          className="h-[2px] w-full bg-gradient-to-r from-[#9E1B24]/60 via-[#D8B979]/85 to-[#9E1B24]/60"
         />
 
         <div className="p-5 sm:p-7 space-y-6">
-          <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-2 text-[0.7rem] font-semibold uppercase tracking-[0.16em] text-[#D8B979]">
-                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>December Curation</span>
+          <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+            <div className="flex items-center gap-4 min-w-0">
+              <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-[8px] border border-[#D8B979]/45 bg-[#101412] shadow-lg shadow-black/50 sm:h-24 sm:w-24">
+                <Image
+                  src="/christmas/santa-claus.jpg"
+                  alt="Santa Claus holding a golden cinema film reel"
+                  fill
+                  sizes="96px"
+                  className="object-cover object-top"
+                />
               </div>
-              <h2 className="font-display text-2xl font-semibold tracking-tight text-white sm:text-3xl">
-                Christmas Movie Suggestions
-              </h2>
-              <p className="max-w-2xl text-sm text-[#b3b3b3]">
-                {activeMoodMeta.blurb}
-              </p>
+
+              <div className="space-y-1.5 min-w-0">
+                <div className="flex items-center gap-2 text-[0.7rem] font-semibold uppercase tracking-[0.16em] text-[#D8B979]">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Santa&apos;s December Screening Room</span>
+                </div>
+                <h2 className="font-display text-2xl font-semibold tracking-tight text-white sm:text-3xl">
+                  Christmas Movie Selections
+                </h2>
+                <p className="max-w-2xl text-sm text-[#b3b3b3]">
+                  {activeMoodMeta.blurb}
+                </p>
+              </div>
             </div>
 
             {showViewAllLink && (
@@ -130,7 +139,7 @@ export function ChristmasSuggestions({
           <div
             role="tablist"
             aria-label="Christmas film moods"
-            className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-4"
+            className="no-scrollbar flex items-center gap-2 overflow-x-auto border-b border-white/10 pb-4"
           >
             {CHRISTMAS_MOODS.map((tab) => {
               const active = mood === tab.id;
@@ -141,7 +150,7 @@ export function ChristmasSuggestions({
                   role="tab"
                   aria-selected={active}
                   onClick={() => setMood(tab.id)}
-                  className={`inline-flex h-9 items-center rounded-[4px] px-3.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B979] ${
+                  className={`inline-flex h-9 shrink-0 whitespace-nowrap items-center rounded-[4px] px-3.5 text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B979] ${
                     active
                       ? "bg-[#9E1B24] text-white ring-1 ring-[#D8B979]/35"
                       : "bg-[#1a1f1c] text-[#b3b3b3] hover:bg-[#232b26] hover:text-white"
@@ -183,7 +192,7 @@ export function ChristmasSuggestions({
               <div className="flex flex-col justify-between gap-4 p-5 sm:p-6">
                 <div className="space-y-2.5">
                   <p className="text-[0.6875rem] font-semibold uppercase tracking-[0.14em] text-[#D8B979]">
-                    Tonight&apos;s Spotlight
+                    Santa&apos;s Spotlight Pick
                   </p>
                   <h3 className="font-display text-xl font-semibold text-white sm:text-2xl">
                     {spotlight.title}
@@ -227,24 +236,6 @@ export function ChristmasSuggestions({
                     <Info className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Details &amp; MP4</span>
                   </Link>
-                  {onSelectForCard ? (
-                    <button
-                      type="button"
-                      onClick={() => onSelectForCard(spotlight.id)}
-                      className="inline-flex h-9 items-center gap-2 rounded-[4px] border border-[#D8B979]/35 bg-[#1b241f] px-3.5 text-xs font-semibold text-[#F4E7C8] transition-colors hover:border-[#D8B979]/70 hover:bg-[#24322a] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B979]"
-                    >
-                      <Gift className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Send as Card</span>
-                    </button>
-                  ) : (
-                    <a
-                      href={`#holiday-cards`}
-                      className="inline-flex h-9 items-center gap-2 rounded-[4px] border border-[#D8B979]/35 bg-[#1b241f] px-3.5 text-xs font-semibold text-[#F4E7C8] transition-colors hover:border-[#D8B979]/70 hover:bg-[#24322a] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B979]"
-                    >
-                      <Gift className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Pair with Card</span>
-                    </a>
-                  )}
                 </div>
               </div>
             </div>
@@ -255,7 +246,7 @@ export function ChristmasSuggestions({
               <button
                 type="button"
                 onClick={() => scrollTrack(-1)}
-                aria-label="Scroll Christmas suggestions left"
+                aria-label="Scroll Christmas selections left"
                 className="hidden md:flex absolute left-0 top-1/2 z-30 -translate-y-1/2 h-10 w-10 items-center justify-center rounded-full bg-[#141414]/85 text-white ring-1 ring-[#D8B979]/35 transition-opacity hover:bg-[#141414] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B979]"
               >
                 <ChevronLeft className="h-5 w-5" aria-hidden="true" />
@@ -286,7 +277,7 @@ export function ChristmasSuggestions({
               <button
                 type="button"
                 onClick={() => scrollTrack(1)}
-                aria-label="Scroll Christmas suggestions right"
+                aria-label="Scroll Christmas selections right"
                 className="hidden md:flex absolute right-0 top-1/2 z-30 -translate-y-1/2 h-10 w-10 items-center justify-center rounded-full bg-[#141414]/85 text-white ring-1 ring-[#D8B979]/35 transition-opacity hover:bg-[#141414] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B979]"
               >
                 <ChevronRight className="h-5 w-5" aria-hidden="true" />

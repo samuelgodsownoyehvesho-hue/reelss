@@ -65,6 +65,38 @@ export function triggerBrowserAnchorDownload(url: string, filename: string): voi
   }, 2000);
 }
 
+export interface RecordedDownloadItem {
+  id: string;
+  title: string;
+  type: "movie" | "tv";
+  season?: number;
+  episode?: number;
+  resolution?: string;
+  format: "mp4" | "mkv";
+  fileSizeLabel: string;
+  downloadUrl: string;
+  timestamp: number;
+  poster?: string;
+}
+
+export function recordOfflineDownload(item: Omit<RecordedDownloadItem, "id" | "timestamp">): void {
+  if (typeof window === "undefined") return;
+  try {
+    const raw = localStorage.getItem("reel_downloads_v1");
+    const list: RecordedDownloadItem[] = raw ? JSON.parse(raw) : [];
+    const id = `${item.type}-${item.title}-${item.season ?? 0}-${item.episode ?? 0}-${item.format}`;
+    const cleanItem: RecordedDownloadItem = {
+      ...item,
+      id,
+      timestamp: Date.now(),
+    };
+    const filtered = list.filter((d) => d.id !== id);
+    localStorage.setItem("reel_downloads_v1", JSON.stringify([cleanItem, ...filtered]));
+  } catch {
+    // ignore
+  }
+}
+
 async function runSingleHeadPreflight(
   url: string,
   externalSignal?: AbortSignal
@@ -167,15 +199,48 @@ export async function preflightAndTriggerDownload(options: {
     return { ok: false, error: probe.error };
   }
 
-  // If the server explicitly returned 404 (media does not exist), report error
-  if (!probe.ok && probe.status === 404) {
+  // CRITICAL RESILIENCE: If probe failed for any reason (HTTP error, 404, 500, 502, 503, non-media content-type),
+  // NEVER trigger a browser anchor download. Triggering anchor download on a failed probe causes the browser
+  // to download the 500/502/503 HTML or JSON error document and save it to user disk as a corrupt 10 KB file!
+  if (!probe.ok) {
     return { ok: false, error: probe.error };
   }
 
-  // CRITICAL RESILIENCE: On any transient preflight failure (502, 504, timeout, network error),
-  // NEVER block the user from downloading. Trigger browser download directly so Chrome/mobile
-  // native download manager handles the transfer with full stream support.
-  const finalDownloadUrl = (probe.ok && probe.resolvedUrl) ? probe.resolvedUrl : targetUrl;
+  const finalDownloadUrl = probe.resolvedUrl || targetUrl;
   triggerBrowserAnchorDownload(finalDownloadUrl, options.filename);
   return { ok: true, finalUrl: finalDownloadUrl };
+}
+
+export interface DataSaverJobRequestPayload {
+  format: "mp4" | "mkv";
+  type: "movie" | "tv";
+  id: string;
+  tid?: string;
+  title: string;
+  year?: string;
+  se?: number;
+  ep?: number;
+  absEp?: number;
+  duration?: number;
+  u?: string;
+  c?: string;
+  size?: number;
+  res?: number;
+}
+
+export async function prepareAndTriggerDataSaverDownload(options: {
+  payload: DataSaverJobRequestPayload;
+  fallbackHref: string;
+  filename: string;
+  onProgress?: (pct: number) => void;
+  onRefreshPayload?: () => Promise<Partial<DataSaverJobRequestPayload> | null>;
+  signal?: AbortSignal;
+}): Promise<{ ok: true; finalUrl: string } | { ok: false; error: string }> {
+  // Stream directly on-the-fly: compress as user downloads in one step without slow multi-minute background polling
+  options.onProgress?.(100);
+  return preflightAndTriggerDownload({
+    url: options.fallbackHref,
+    filename: options.filename,
+    signal: options.signal,
+  });
 }

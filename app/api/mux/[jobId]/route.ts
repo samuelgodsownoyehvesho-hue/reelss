@@ -25,6 +25,12 @@ function handleDownloadResponse(req: NextRequest, job: NonNullable<ReturnType<ty
   }
 
   const stat = fs.statSync(job.filePath);
+  if (stat.size <= 0) {
+    return NextResponse.json(
+      { error: "Prepared MP4 file is empty", code: 500 },
+      { status: 500, headers: CORS_HEADERS }
+    );
+  }
   const outHeaders = new Headers(CORS_HEADERS);
   applyChunkedStreamingHeaders(outHeaders, {
     contentType: "video/mp4",
@@ -50,12 +56,26 @@ function handleDownloadResponse(req: NextRequest, job: NonNullable<ReturnType<ty
   if (rangeHeader) {
     const m = rangeHeader.match(/bytes=(\d+)-(\d*)/i);
     if (m) {
-      start = Math.min(stat.size - 1, Number.parseInt(m[1], 10));
-      end = m[2] ? Math.min(stat.size - 1, Number.parseInt(m[2], 10)) : stat.size - 1;
-      if (end >= start) {
-        status = 206;
-        outHeaders.set("Content-Range", `bytes ${start}-${end}/${stat.size}`);
+      const parsedStart = Number.parseInt(m[1], 10);
+      const parsedEnd = m[2] ? Number.parseInt(m[2], 10) : stat.size - 1;
+      if (
+        !Number.isFinite(parsedStart) ||
+        parsedStart >= stat.size ||
+        !Number.isFinite(parsedEnd) ||
+        parsedEnd < parsedStart
+      ) {
+        return new NextResponse(null, {
+          status: 416,
+          headers: {
+            ...CORS_HEADERS,
+            "Content-Range": `bytes */${stat.size}`,
+          },
+        });
       }
+      start = parsedStart;
+      end = Math.min(stat.size - 1, parsedEnd);
+      status = 206;
+      outHeaders.set("Content-Range", `bytes ${start}-${end}/${stat.size}`);
     }
   }
 
@@ -67,8 +87,8 @@ function handleDownloadResponse(req: NextRequest, job: NonNullable<ReturnType<ty
   });
   applySafeContentLengthHeader(outHeaders, safeLen);
 
-  if (status === 206 && safeLen) {
-    const chunkLen = end - start + 1;
+  const chunkLen = end - start + 1;
+  if (status === 206 && safeLen && chunkLen > 0 && chunkLen <= 4 * 1024 * 1024) {
     const buf = Buffer.allocUnsafe(chunkLen);
     const fd = fs.openSync(job.filePath, "r");
     try {

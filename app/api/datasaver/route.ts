@@ -1,4 +1,7 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
+import { Readable } from "node:stream";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -13,6 +16,7 @@ import {
   rewriteUrlHost,
 } from "@/lib/file-resolver";
 import {
+  isServerlessDeployment,
   resolveBraflixCdnFallbackUrl,
   type BraflixCdnFallbackSuccess,
 } from "@/lib/braflix-fallback";
@@ -22,6 +26,14 @@ import {
   openMovieboxRelayResponse,
   openMovieboxRelayUpstreamStream,
 } from "@/lib/moviebox-relay";
+import {
+  findReusableDataSaverJob,
+  getDataSaverJob,
+  probeUrlIsFragmentedMp4,
+  startDataSaverJob,
+  type DataSaverJobCandidate,
+  type DataSaverJobRecord,
+} from "@/lib/datasaver-jobs";
 import {
   buildFfmpegDataSaverArgs,
   computeDataSaver360Plan,
@@ -86,6 +98,7 @@ const datasaverQuerySchema = z.object({
   name: z.string().trim().max(200).optional(),
   duration: z.coerce.number().int().min(0).max(36000).optional(),
   size: z.coerce.number().int().min(0).max(10_000_000_000).optional(),
+  res: z.coerce.number().int().min(0).max(4320).optional(),
 });
 
 type DatasaverParams = z.infer<typeof datasaverQuerySchema>;
@@ -108,6 +121,7 @@ function parseDatasaverParams(sp: URLSearchParams) {
     name: sp.get("name") ?? undefined,
     duration: sp.get("duration") ?? undefined,
     size: sp.get("size") ?? undefined,
+    res: sp.get("res") ?? undefined,
   });
 }
 
@@ -691,12 +705,14 @@ function buildOrderedDatasaverCandidates(
       l.size <= STRICT_DATA_SAVER_MAX_BYTES
     ) {
       score += 800;
+    } else if (l.resolution === 360) {
+      score += 650;
+    } else if (l.resolution > 0 && l.resolution < 360) {
+      score += 600;
     } else if (l.resolution === 480) {
       score += 500;
     } else if (l.resolution === 720) {
       score += 400;
-    } else if (l.resolution === 360) {
-      score += 300;
     } else if (l.resolution === 1080) {
       score += 200;
     }
@@ -782,7 +798,12 @@ async function createPassthroughWebResponse(options: {
   applySafeContentLengthHeader(outHeaders, safeContentLength);
 
   // For small bounded 206 ranges <= 4 MiB, return Uint8Array so NextResponse preserves Content-Length cleanly
-  if (status === 206 && safeContentLength) {
+  const maxBufferedBytes = 4 * 1024 * 1024;
+  if (
+    status === 206 &&
+    safeContentLength &&
+    Number(safeContentLength) <= maxBufferedBytes
+  ) {
     const reader = options.stream.getReader();
     const chunks: Uint8Array[] = [];
     let totalBytes = 0;
@@ -791,6 +812,16 @@ async function createPassthroughWebResponse(options: {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
+          if (totalBytes + value.byteLength > maxBufferedBytes) {
+            const sliceLen = maxBufferedBytes - totalBytes;
+            if (sliceLen > 0) {
+              chunks.push(value.subarray(0, sliceLen));
+              totalBytes += sliceLen;
+            }
+            options.upstreamAbort.abort();
+            void reader.cancel().catch(() => {});
+            break;
+          }
           chunks.push(value);
           totalBytes += value.byteLength;
         }
@@ -1133,7 +1164,181 @@ async function startFfmpegProcessAndWaitFirstChunk(options: {
   };
 }
 
+function serveDataSaverJobDownload(
+  req: NextRequest,
+  job: DataSaverJobRecord
+): NextResponse {
+  if (job.state !== "done" || !job.filePath || !fs.existsSync(job.filePath)) {
+    return NextResponse.json(
+      { error: "Prepared Data Saver file is not ready yet", code: 409 },
+      { status: 409, headers: CORS_HEADERS }
+    );
+  }
+
+  const stat = fs.statSync(job.filePath);
+  if (stat.size <= 0) {
+    return NextResponse.json(
+      { error: "Prepared Data Saver file is empty", code: 500 },
+      { status: 500, headers: CORS_HEADERS }
+    );
+  }
+  if (stat.size > STRICT_DATA_SAVER_MAX_BYTES) {
+    return NextResponse.json(
+      { error: "Prepared file exceeded strict 200 MB limit", code: 500 },
+      { status: 500, headers: CORS_HEADERS }
+    );
+  }
+
+  const outHeaders = new Headers(CORS_HEADERS);
+  applyChunkedStreamingHeaders(outHeaders, {
+    contentType: job.format === "mkv" ? "video/x-matroska" : "video/mp4",
+    attachmentFilename: job.filename,
+    acceptRanges: true,
+  });
+
+  if (req.method.toUpperCase() === "HEAD") {
+    const safeLen = shouldIncludeContentLength({
+      method: "HEAD",
+      status: 200,
+      rawContentLength: stat.size,
+    });
+    applySafeContentLengthHeader(outHeaders, safeLen);
+    return new NextResponse(null, { status: 200, headers: outHeaders });
+  }
+
+  const rangeHeader = req.headers.get("range");
+  let start = 0;
+  let end = stat.size - 1;
+  let status: 200 | 206 = 200;
+
+  if (rangeHeader) {
+    const m = rangeHeader.match(/bytes=(\d+)-(\d*)/i);
+    if (m) {
+      const parsedStart = Number.parseInt(m[1], 10);
+      const parsedEnd = m[2] ? Number.parseInt(m[2], 10) : stat.size - 1;
+      if (
+        !Number.isFinite(parsedStart) ||
+        parsedStart >= stat.size ||
+        !Number.isFinite(parsedEnd) ||
+        parsedEnd < parsedStart
+      ) {
+        return new NextResponse(null, {
+          status: 416,
+          headers: {
+            ...CORS_HEADERS,
+            "Content-Range": `bytes */${stat.size}`,
+          },
+        });
+      }
+      start = parsedStart;
+      end = Math.min(stat.size - 1, parsedEnd);
+      status = 206;
+      outHeaders.set("Content-Range", `bytes ${start}-${end}/${stat.size}`);
+    }
+  }
+
+  const safeLen = shouldIncludeContentLength({
+    method: "GET",
+    status,
+    rawContentLength: end - start + 1,
+    contentRange: outHeaders.get("content-range"),
+  });
+  applySafeContentLengthHeader(outHeaders, safeLen);
+
+  const chunkLen = end - start + 1;
+  if (status === 206 && safeLen && chunkLen > 0 && chunkLen <= 4 * 1024 * 1024) {
+    const buf = Buffer.allocUnsafe(chunkLen);
+    const fd = fs.openSync(job.filePath, "r");
+    try {
+      fs.readSync(fd, buf, 0, chunkLen, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+    applySafeContentLengthHeader(outHeaders, String(chunkLen));
+    return new NextResponse(new Uint8Array(buf), {
+      status: 206,
+      headers: outHeaders,
+    });
+  }
+
+  const nodeStream = fs.createReadStream(job.filePath, { start, end });
+  const destroyStream = () => {
+    if (!nodeStream.destroyed) nodeStream.destroy();
+  };
+  req.signal.addEventListener("abort", destroyStream, { once: true });
+  nodeStream.once("close", () => req.signal.removeEventListener("abort", destroyStream));
+
+  const rawWebStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+  const reader = rawWebStream.getReader();
+  const webStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        if (value) controller.enqueue(value);
+      } catch (err) {
+        destroyStream();
+        controller.error(err);
+      }
+    },
+    cancel() {
+      destroyStream();
+      void reader.cancel().catch(() => {});
+    },
+  });
+
+  return new NextResponse(webStream, {
+    status,
+    headers: outHeaders,
+  });
+}
+
+function handleDataSaverJobLookup(req: NextRequest): NextResponse | null {
+  const jobId = req.nextUrl.searchParams.get("jobId")?.trim();
+  if (!jobId) return null;
+
+  if (!/^[a-f0-9]{16,48}$/i.test(jobId)) {
+    return NextResponse.json(
+      { error: "Invalid jobId", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+
+  const job = getDataSaverJob(jobId);
+  if (!job) {
+    return NextResponse.json(
+      { error: "Data Saver job not found or expired", code: 404 },
+      { status: 404, headers: CORS_HEADERS }
+    );
+  }
+
+  if (req.nextUrl.searchParams.get("download") === "1") {
+    return serveDataSaverJobDownload(req, job);
+  }
+
+  if (req.method.toUpperCase() === "HEAD") {
+    return new NextResponse(null, { status: 200, headers: CORS_HEADERS });
+  }
+
+  return NextResponse.json(
+    {
+      state: job.state,
+      progress: job.progress,
+      url: job.url,
+      error: job.error ?? null,
+      fileSize: job.fileSize ?? null,
+    },
+    { status: 200, headers: CORS_HEADERS }
+  );
+}
+
 export async function HEAD(req: NextRequest) {
+  const jobResponse = handleDataSaverJobLookup(req);
+  if (jobResponse) return jobResponse;
+
   const parsed = parseDatasaverParams(req.nextUrl.searchParams);
   const effectiveId = parsed.success
     ? parsed.data.mid || parsed.data.id || parsed.data.tid
@@ -1407,7 +1612,450 @@ export async function HEAD(req: NextRequest) {
   return new NextResponse(null, { status: 200, headers: outHeaders });
 }
 
+export async function POST(req: NextRequest) {
+  const rateCheck = checkRateLimit(req);
+  if (!rateCheck.allowed) {
+    return NextResponse.json(
+      { error: "Too many requests", code: 429 },
+      {
+        status: 429,
+        headers: {
+          ...CORS_HEADERS,
+          "Retry-After": String(rateCheck.retryAfterSeconds),
+        },
+      }
+    );
+  }
+
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json(
+      { error: "Malformed JSON payload", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+
+  const parsed = datasaverQuerySchema.safeParse(body);
+  const effectiveId = parsed.success
+    ? parsed.data.mid || parsed.data.id || parsed.data.tid
+    : undefined;
+
+  if (!parsed.success || (!effectiveId && !parsed.data.u)) {
+    return NextResponse.json(
+      { error: "Invalid Data Saver parameters", code: 400 },
+      { status: 400, headers: CORS_HEADERS }
+    );
+  }
+
+  const format: DataSaverFormat = parsed.data.format ?? "mp4";
+  const nonSubjectId =
+    parsed.data.id && !/^\d{13,}$/.test(parsed.data.id)
+      ? parsed.data.id
+      : parsed.data.mid && !/^\d{13,}$/.test(parsed.data.mid)
+        ? parsed.data.mid
+        : undefined;
+  const candidateTid = parsed.data.tid || nonSubjectId;
+  const urlDigest = parsed.data.u
+    ? crypto.createHash("sha256").update(parsed.data.u).digest("hex").slice(0, 16)
+    : "u";
+  const cacheKey = `${format}:${parsed.data.type || "movie"}:${candidateTid || effectiveId || urlDigest}:${parsed.data.se || 0}:${parsed.data.ep || 0}:${parsed.data.absEp || 0}`;
+
+  // Fast-path: return finished or in-progress Data Saver job immediately
+  const cachedJob = findReusableDataSaverJob(cacheKey);
+  if (cachedJob) {
+    if (cachedJob.state === "done" && cachedJob.url) {
+      return NextResponse.json(
+        {
+          jobId: cachedJob.jobId,
+          state: "done",
+          progress: 100,
+          url: cachedJob.url,
+        },
+        { status: 200, headers: CORS_HEADERS }
+      );
+    }
+    return NextResponse.json(
+      {
+        jobId: cachedJob.jobId,
+        state: "preparing",
+        progress: cachedJob.progress,
+      },
+      { status: 202, headers: CORS_HEADERS }
+    );
+  }
+
+  let resolvedTitle = !isPlaceholderMovieboxTitle(parsed.data.title)
+    ? parsed.data.title!
+    : "moviebox-video";
+  let durationSeconds: number | null = parsed.data.duration ?? null;
+  let candidateLinks: MovieboxLinkItem[] = [];
+
+  if (parsed.data.u && parsed.data.src !== "fb") {
+    const check = await assertSafeMovieboxRelayUrl(parsed.data.u);
+    if (check.ok) {
+      const passedRes =
+        parsed.data.res && parsed.data.res > 0
+          ? parsed.data.res
+          : parsed.data.size &&
+              parsed.data.size > 0 &&
+              parsed.data.size <= STRICT_DATA_SAVER_MAX_BYTES
+            ? 360
+            : 480;
+      candidateLinks = [
+        {
+          id: "direct-u",
+          quality: `${passedRes}p`,
+          resolution: passedRes,
+          codec: "H264",
+          url: check.url.toString(),
+          size: parsed.data.size || 0,
+          sizeLabel: "Unknown",
+          direct: /\.mp4(\?|$)/i.test(check.url.pathname),
+          signCookie: parsed.data.c || "",
+          streamUrl: "",
+          downloadUrl: "",
+        },
+      ];
+    }
+  }
+
+  if (candidateLinks.length === 0 && effectiveId && parsed.data.src !== "fb") {
+    const resolved = await resolveLinksWithRetry(parsed.data, false);
+    if (resolved && resolved.links.length > 0) {
+      resolvedTitle = resolved.title || resolvedTitle;
+      durationSeconds = durationSeconds || resolved.durationSeconds;
+      candidateLinks = resolved.links;
+    }
+  }
+
+  const cleanFallbackTitle = !isPlaceholderMovieboxTitle(resolvedTitle)
+    ? resolvedTitle.trim()
+    : !isPlaceholderMovieboxTitle(parsed.data.title)
+      ? parsed.data.title!.trim()
+      : undefined;
+
+  const resolveBraflixCand = async (): Promise<BraflixCdnFallbackSuccess | null> => {
+    if (!candidateTid && !cleanFallbackTitle) return null;
+    const res = await resolveBraflixCdnFallbackUrl({
+      tid: candidateTid,
+      title: cleanFallbackTitle,
+      year: parsed.data.year,
+      type: parsed.data.type,
+      se: parsed.data.se,
+      ep: parsed.data.ep,
+      quality: "360p",
+      format,
+      explicitName: parsed.data.name,
+    }).catch(() => ({ ok: false as const }));
+    return res.ok ? res : null;
+  };
+
+  let braflixRes: BraflixCdnFallbackSuccess | null = null;
+  if (parsed.data.src === "fb" || candidateLinks.length === 0) {
+    braflixRes = await resolveBraflixCand();
+  }
+
+  const safeName = buildDatasaverFilename({
+    explicitName: parsed.data.name,
+    title: resolvedTitle,
+    type: parsed.data.type,
+    se: parsed.data.se,
+    ep: parsed.data.ep,
+    format,
+  });
+
+  // Evaluate primary selection for fast zero-wait progressive isom MP4 passthrough
+  const picked = selectSourceForDataSaver360(candidateLinks);
+  if (picked.source) {
+    let initialPlan = computeDataSaver360Plan({
+      durationSeconds,
+      format,
+      sourceResolution: picked.source.resolution,
+      direct360Stream: picked.direct360Stream,
+    });
+
+    if (initialPlan.strategy === "passthrough") {
+      const headerProbe = await probeUrlIsFragmentedMp4({
+        url: picked.source.url,
+        signCookie: picked.source.signCookie || undefined,
+        signal: req.signal,
+      });
+
+      const verifiedTotalOk =
+        headerProbe.size === null || headerProbe.size <= STRICT_DATA_SAVER_MAX_BYTES;
+
+      if (headerProbe.ok && !headerProbe.fragmented && verifiedTotalOk) {
+        const directUrl = buildResolvedDatasaverUrl({
+          format,
+          type: parsed.data.type,
+          id: effectiveId,
+          tid: parsed.data.tid,
+          title: resolvedTitle,
+          year: parsed.data.year,
+          se: parsed.data.se,
+          ep: parsed.data.ep,
+          absEp: parsed.data.absEp,
+          durationSeconds,
+          explicitName: parsed.data.name,
+          source: picked.source,
+        });
+        if (directUrl) {
+          return NextResponse.json(
+            { jobId: "direct", state: "done", progress: 100, url: directUrl },
+            { status: 200, headers: CORS_HEADERS }
+          );
+        }
+      }
+
+      if (headerProbe.ok && headerProbe.fragmented && verifiedTotalOk) {
+        initialPlan = computeDataSaver360Plan({
+          durationSeconds,
+          format,
+          sourceResolution: picked.source.resolution,
+          direct360Stream: picked.direct360Stream
+            ? { ...picked.direct360Stream, isFragmented: true }
+            : null,
+        });
+      }
+    }
+  }
+
+  // On serverless (Vercel/Lambda), background tasks freeze after 202; return direct GET stream URL
+  if (isServerlessDeployment()) {
+    const fallbackDirectUrl = picked.source
+      ? buildResolvedDatasaverUrl({
+          format,
+          type: parsed.data.type,
+          id: effectiveId,
+          tid: parsed.data.tid,
+          title: resolvedTitle,
+          year: parsed.data.year,
+          se: parsed.data.se,
+          ep: parsed.data.ep,
+          absEp: parsed.data.absEp,
+          durationSeconds,
+          explicitName: parsed.data.name,
+          source: picked.source,
+        })
+      : braflixRes
+        ? buildFallbackDatasaverHref({
+            format,
+            params: parsed.data,
+            resolved: braflixRes,
+            durationSeconds: durationSeconds || braflixRes.runtimeSeconds,
+          })
+        : null;
+
+    if (!fallbackDirectUrl) {
+      return NextResponse.json(
+        { error: "No compatible video source found", code: 404 },
+        { status: 404, headers: CORS_HEADERS }
+      );
+    }
+
+    return NextResponse.json(
+      { jobId: "direct", state: "done", progress: 100, url: fallbackDirectUrl },
+      { status: 200, headers: CORS_HEADERS }
+    );
+  }
+
+  // Persistent Node runtime: prepare clean progressive +faststart `isom` MP4 / MKV file <= 199 MB
+  const ffmpegBin = getFfmpegPathOrNull();
+  if (!ffmpegBin) {
+    return NextResponse.json(
+      {
+        error:
+          "FFmpeg binary is unavailable on this runtime for 360p Data Saver preparing",
+        code: 503,
+      },
+      { status: 503, headers: CORS_HEADERS }
+    );
+  }
+
+  // Probe real runtime seconds once if missing so target bitrate stays safely < 200 MB
+  if ((!durationSeconds || durationSeconds <= 0) && picked.source) {
+    const check = await assertSafeMovieboxRelayUrl(picked.source.url);
+    if (check.ok && !isStaticFfmpegBinary(ffmpegBin)) {
+      const probed = await probeMediaDurationSeconds(
+        check.url.toString(),
+        buildMovieboxFfmpegHeaders(picked.source.signCookie || undefined)
+      ).catch(() => null);
+      if (probed && probed > 0) durationSeconds = probed;
+    }
+  } else if ((!durationSeconds || durationSeconds <= 0) && braflixRes?.runtimeSeconds) {
+    durationSeconds = braflixRes.runtimeSeconds;
+  }
+
+  const jobCandidates: DataSaverJobCandidate[] = [];
+
+  if (picked.source) {
+    const orderedLinks = buildOrderedDatasaverCandidates(
+      candidateLinks,
+      picked.source
+    );
+    for (const cand of orderedLinks.slice(0, 3)) {
+      const check = await assertSafeMovieboxRelayUrl(cand.url);
+      if (!check.ok) continue;
+      const isCandMp4 = /\.mp4(\?|$)/i.test(cand.url) || cand.direct;
+      const smallInfo =
+        cand.resolution > 0 &&
+        cand.resolution <= 360 &&
+        cand.size > 0 &&
+        cand.size <= STRICT_DATA_SAVER_MAX_BYTES
+          ? {
+              size: cand.size,
+              codec: cand.codec,
+              isMp4: isCandMp4,
+              // Any MovieBox file queued into a job needs clean isom/faststart remux (e.g. strip bin_data or fix iso5)
+              isFragmented: true,
+            }
+          : null;
+
+      const candPlan = computeDataSaver360Plan({
+        durationSeconds,
+        format,
+        sourceResolution: cand.resolution,
+        direct360Stream: smallInfo,
+      });
+
+      jobCandidates.push({
+        url: check.url.toString(),
+        signCookie: cand.signCookie || undefined,
+        plan: candPlan,
+        isBraflixFallback: false,
+      });
+    }
+  }
+
+  const toBraflixJobCandidate = async (
+    fb: BraflixCdnFallbackSuccess
+  ): Promise<DataSaverJobCandidate> => {
+    const fbLen = fb.contentLength
+      ? Number.parseInt(fb.contentLength, 10)
+      : fb.matchedSize || 0;
+    const fbDur = durationSeconds || fb.runtimeSeconds;
+    const fbProbe = await probeUrlIsFragmentedMp4({
+      url: fb.cdnUrl,
+      isBraflixFallback: true,
+    }).catch(() => ({ ok: false, fragmented: true, size: null }));
+
+    const effectiveFbSize = fbProbe.size || fbLen;
+    const fbPlan = computeDataSaver360Plan({
+      durationSeconds: fbDur,
+      format,
+      sourceResolution: 360,
+      direct360Stream:
+        effectiveFbSize > 0 && effectiveFbSize <= STRICT_DATA_SAVER_MAX_BYTES
+          ? {
+              size: effectiveFbSize,
+              codec: "H264",
+              isMp4: true,
+              // Queued fallback files are remuxed for clean faststart and strict <=200 MB verification
+              isFragmented: true,
+            }
+          : null,
+    });
+
+    return {
+      url: fb.cdnUrl,
+      plan: fbPlan,
+      isBraflixFallback: true,
+    };
+  };
+
+  if (braflixRes) {
+    jobCandidates.push(await toBraflixJobCandidate(braflixRes));
+  }
+
+  if (jobCandidates.length === 0) {
+    return NextResponse.json(
+      { error: "No compatible video source found", code: 404 },
+      { status: 404, headers: CORS_HEADERS }
+    );
+  }
+
+  // Resolve alternate MovieBox links & Braflix lazily ONLY if the primary candidate fails, eliminating 2-5s startup lag
+  const fallbackResolver =
+    !braflixRes
+      ? async (): Promise<DataSaverJobCandidate[]> => {
+          const lazyList: DataSaverJobCandidate[] = [];
+          if (effectiveId && parsed.data.src !== "fb" && parsed.data.u) {
+            const fresh = await resolveLinksWithRetry(parsed.data, true).catch(() => null);
+            if (fresh && fresh.links.length > 0) {
+              const dur = durationSeconds || fresh.durationSeconds;
+              const freshPicked = selectSourceForDataSaver360(fresh.links);
+              if (freshPicked.source) {
+                for (const cand of buildOrderedDatasaverCandidates(fresh.links, freshPicked.source).slice(0, 2)) {
+                  const chk = await assertSafeMovieboxRelayUrl(cand.url);
+                  if (!chk.ok) continue;
+                  lazyList.push({
+                    url: chk.url.toString(),
+                    signCookie: cand.signCookie || undefined,
+                    plan: computeDataSaver360Plan({
+                      durationSeconds: dur,
+                      format,
+                      sourceResolution: cand.resolution,
+                      direct360Stream:
+                        cand.resolution > 0 &&
+                        cand.resolution <= 360 &&
+                        cand.size > 0 &&
+                        cand.size <= STRICT_DATA_SAVER_MAX_BYTES
+                          ? {
+                              size: cand.size,
+                              codec: cand.codec,
+                              isMp4: /\.mp4(\?|$)/i.test(cand.url) || cand.direct,
+                              isFragmented: true,
+                            }
+                          : null,
+                    }),
+                    isBraflixFallback: false,
+                  });
+                }
+              }
+            }
+          }
+          const lazyFb = await resolveBraflixCand().catch(() => null);
+          if (lazyFb) {
+            lazyList.push(await toBraflixJobCandidate(lazyFb));
+          }
+          return lazyList;
+        }
+      : undefined;
+
+  const started = startDataSaverJob({
+    candidates: jobCandidates,
+    fallbackResolver,
+    cacheKey,
+    filename: safeName,
+    format,
+  });
+
+  if (!started.ok) {
+    return NextResponse.json(
+      { error: started.error, code: started.status },
+      { status: started.status, headers: CORS_HEADERS }
+    );
+  }
+
+  if (started.state === "done" && started.url) {
+    return NextResponse.json(
+      { jobId: started.jobId, state: "done", progress: 100, url: started.url },
+      { status: 200, headers: CORS_HEADERS }
+    );
+  }
+
+  return NextResponse.json(
+    { jobId: started.jobId, state: "preparing", progress: started.progress },
+    { status: 202, headers: CORS_HEADERS }
+  );
+}
+
 export async function GET(req: NextRequest) {
+  const jobResponse = handleDataSaverJobLookup(req);
+  if (jobResponse) return jobResponse;
+
   const rateCheck = checkRateLimit(req);
   if (!rateCheck.allowed) {
     return NextResponse.json(

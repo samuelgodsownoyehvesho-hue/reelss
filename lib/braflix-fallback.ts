@@ -11,13 +11,10 @@ import {
 } from "./file-resolver";
 import type { MovieboxLinkItem } from "./moviebox";
 import { titles } from "./schema";
-import {
-  computeTrigramSimilarity,
-  normalizeSearchText,
-  searchLocalCatalog,
-} from "./search";
+import { searchLocalCatalog } from "./search";
 import { formatByteSizeLabel } from "./series-utils";
 import { formatAttachmentContentDisposition, sanitizeMediaFilename } from "./stream-headers";
+import { evaluateStrictTitleMatch } from "./title-match";
 
 const MANIFEST_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -49,43 +46,38 @@ function isValidBraflixId(raw: string | undefined | null): string | null {
 export function evaluateTitleMatchStrength(
   query: string,
   candidateTitle: string,
-  candidateOriginalTitle?: string
+  candidateOriginalTitleOrOptions?:
+    | string
+    | {
+        type?: "movie" | "tv";
+        queryYear?: string | null;
+        candidateYear?: string | null;
+      },
+  maybeOptions?: {
+    type?: "movie" | "tv";
+    queryYear?: string | null;
+    candidateYear?: string | null;
+  }
 ): { strong: boolean; score: number } {
-  const normQuery = normalizeSearchText(query);
-  const normCand = normalizeSearchText(candidateTitle);
-  const normOrig = candidateOriginalTitle
-    ? normalizeSearchText(candidateOriginalTitle)
-    : "";
+  const candidateOriginalTitle =
+    typeof candidateOriginalTitleOrOptions === "string"
+      ? candidateOriginalTitleOrOptions
+      : undefined;
+  const options =
+    typeof candidateOriginalTitleOrOptions === "object" &&
+    candidateOriginalTitleOrOptions !== null
+      ? candidateOriginalTitleOrOptions
+      : maybeOptions;
 
-  if (!normQuery || (!normCand && !normOrig)) {
-    return { strong: false, score: 0 };
-  }
-
-  if (normCand === normQuery || (normOrig !== "" && normOrig === normQuery)) {
-    return { strong: true, score: 1000 };
-  }
-
-  const simCand = computeTrigramSimilarity(normQuery, normCand);
-  const simOrig = normOrig ? computeTrigramSimilarity(normQuery, normOrig) : 0;
-  const maxSim = Math.max(simCand, simOrig);
-
-  const checkContains = (target: string) => {
-    if (!target || normQuery.length < 5) return false;
-    if (!target.includes(normQuery) && !normQuery.includes(target)) return false;
-    const minLen = Math.min(target.length, normQuery.length);
-    const maxLen = Math.max(target.length, normQuery.length);
-    return maxLen > 0 && minLen / maxLen >= 0.45;
-  };
-
-  if (checkContains(normCand) || checkContains(normOrig)) {
-    return { strong: true, score: 700 + Math.round(maxSim * 100) };
-  }
-
-  if (maxSim >= 0.55) {
-    return { strong: true, score: Math.round(maxSim * 600) };
-  }
-
-  return { strong: false, score: Math.round(maxSim * 300) };
+  const result = evaluateStrictTitleMatch({
+    queryTitle: query,
+    candidateTitle,
+    candidateOriginalTitle,
+    type: options?.type,
+    queryYear: options?.queryYear,
+    candidateYear: options?.candidateYear,
+  });
+  return { strong: result.strong, score: result.score };
 }
 
 export interface ResolvedBraflixTarget {
@@ -211,7 +203,11 @@ export async function resolveBraflixTargetId(options: {
 
     const scoredLocal = typeFiltered
       .map((item) => {
-        const evalRes = evaluateTitleMatchStrength(titleQuery, item.title);
+        const evalRes = evaluateTitleMatchStrength(titleQuery, item.title, undefined, {
+          type: item.type,
+          queryYear: options.year,
+          candidateYear: item.year,
+        });
         const yearBonus = options.year && item.year === options.year ? 150 : 0;
         return {
           item,
@@ -248,8 +244,12 @@ export async function resolveBraflixTargetId(options: {
 
     const rankedCine = pool
       .map((hit) => {
-        const evalRes = evaluateTitleMatchStrength(titleQuery, hit.name || "");
         const hitYear = (hit.year || hit.releaseInfo || "").slice(0, 4);
+        const evalRes = evaluateTitleMatchStrength(titleQuery, hit.name || "", undefined, {
+          type: hit.type === "series" ? "tv" : "movie",
+          queryYear: options.year,
+          candidateYear: hitYear,
+        });
         const yearBonus = options.year && hitYear === options.year ? 150 : 0;
         const typeBonus = options.type && hit.type === desiredCineType ? 200 : 0;
         return {

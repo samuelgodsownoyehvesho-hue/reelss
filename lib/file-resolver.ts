@@ -52,6 +52,7 @@ export interface UpstreamDownloadItem {
 }
 
 export interface UpstreamManifestPayload {
+  media?: BraflixMediaMeta;
   downloads?: UpstreamDownloadItem[];
   subtitles?: Array<{ label?: string; lang?: string; vtt?: string; srt?: string }>;
 }

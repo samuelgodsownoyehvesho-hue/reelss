@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Image from "next/image";
 import Link from "next/link";
 import { Suspense } from "react";
 import { notFound } from "next/navigation";
@@ -12,7 +13,7 @@ import type { NormalizedTitle } from "@/lib/seed-catalog";
 import { PlayableFilterBar } from "@/components/playable-filter-bar";
 import { TitleCard } from "@/components/title-card";
 import { SnowfallOverlay } from "@/components/snowfall-overlay";
-import { ChristmasCardsSection } from "@/components/christmas-cards-section";
+import { ChristmasSuggestions } from "@/components/christmas-suggestions";
 import { CHRISTMAS_MOVIES } from "@/lib/christmas";
 
 export const dynamic = "force-dynamic";
@@ -22,11 +23,6 @@ interface GenrePageProps {
   searchParams: Promise<{
     playable?: string;
     refresh?: string;
-    card?: string;
-    movie?: string;
-    to?: string;
-    from?: string;
-    note?: string;
   }>;
 }
 
@@ -47,11 +43,11 @@ export async function generateMetadata({
   return {
     title:
       slug === "christmas"
-        ? "Holiday & Christmas Movies and Screening Cards"
+        ? "Holiday & Christmas Movie Selections"
         : `${genre.name} Movies & Series`,
     description:
       slug === "christmas"
-        ? "Curated Christmas movie suggestions, holiday screening cards, and direct MP4 downloads on Reel."
+        ? "Curated Christmas movie selections and direct MP4 downloads on Reel."
         : `Browse ${genre.name} movies and series on Reel.`,
   };
 }
@@ -61,7 +57,7 @@ export default async function GenrePage({
   searchParams,
 }: GenrePageProps) {
   const [{ slug }, query] = await Promise.all([params, searchParams]);
-  const { playable, refresh, card, movie, to, from, note } = query;
+  const { playable, refresh } = query;
   const playableOnly = playable === "1" || playable === "true";
   const forceRefresh = Boolean(refresh);
   const normalizedSlug = slug.toLowerCase();
@@ -103,33 +99,43 @@ export default async function GenrePage({
       ? "Holiday & Christmas Cinema"
       : genre?.name ?? "Genre";
 
-  const parsedMovieId = movie ? Number(movie) : null;
-
   return (
     <div className="mx-auto max-w-7xl space-y-8 px-[4vw] pb-16 pt-24">
       {isChristmasHub && (
         <section
           aria-label="Winter Cinema Header"
-          className="relative overflow-hidden rounded-[8px] border border-[#D8B979]/25 bg-gradient-to-br from-[#121c17] via-[#161515] to-[#1d1213] p-6 sm:p-9"
+          className="relative overflow-hidden rounded-[8px] border border-[#D8B979]/25 bg-gradient-to-br from-[#121c17] via-[#161515] to-[#1d1213] p-6 sm:p-8"
         >
           <SnowfallOverlay density={22} className="opacity-70" />
-          <div className="relative z-10 flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
-            <div className="max-w-2xl space-y-2">
-              <p className="text-[0.7rem] font-semibold uppercase tracking-[0.18em] text-[#D8B979]">
-                December Seasonal Program
-              </p>
-              <h1 className="font-display text-3xl font-semibold tracking-tight text-white sm:text-5xl">
-                {heading}
-              </h1>
-              <p className="text-sm leading-relaxed text-[#d6d6d6]">
-                Every Christmas film in this program is indexed for instant streaming and clean MP4 downloads—plus custom keepsake screening cards to share with family and friends.
-              </p>
+          <div className="relative z-10 flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-5">
+              <div className="relative h-24 w-24 shrink-0 overflow-hidden rounded-[8px] border border-[#D8B979]/45 bg-[#101412] shadow-xl shadow-black/60 sm:h-28 sm:w-28">
+                <Image
+                  src="/christmas/santa-claus.jpg"
+                  alt="Santa Claus holding a golden cinema film reel"
+                  fill
+                  sizes="112px"
+                  priority
+                  className="object-cover object-top"
+                />
+              </div>
+              <div className="max-w-2xl space-y-2">
+                <p className="text-[0.7rem] font-semibold uppercase tracking-[0.18em] text-[#D8B979]">
+                  December Seasonal Program
+                </p>
+                <h1 className="font-display text-3xl font-semibold tracking-tight text-white sm:text-5xl">
+                  {heading}
+                </h1>
+                <p className="text-sm leading-relaxed text-[#d6d6d6]">
+                  Santa&apos;s December movie selections—indexed for instant streaming and clean MP4 downloads on phone and desktop players.
+                </p>
+              </div>
             </div>
             <a
-              href="#holiday-cards"
+              href="#christmas-selections"
               className="inline-flex h-10 w-fit shrink-0 items-center justify-center rounded-[4px] bg-[#9E1B24] px-4 text-xs font-semibold text-white ring-1 ring-[#D8B979]/35 transition-colors hover:bg-[#b5222c]"
             >
-              Jump to Christmas Cards
+              Browse Christmas Selections
             </a>
           </div>
         </section>
@@ -182,6 +188,15 @@ export default async function GenrePage({
         </nav>
       </div>
 
+      {isChristmasHub && (
+        <div id="christmas-selections" className="-mx-[4vw]">
+          <ChristmasSuggestions
+            movies={CHRISTMAS_MOVIES}
+            showViewAllLink={false}
+          />
+        </div>
+      )}
+
       <div className="-mx-[4vw]">
         <Suspense fallback={null}>
           <PlayableFilterBar
@@ -217,23 +232,6 @@ export default async function GenrePage({
               priority={idx < 4}
             />
           ))}
-        </div>
-      )}
-
-      {isChristmasHub && (
-        <div className="-mx-[4vw] pt-4">
-          <ChristmasCardsSection
-            movies={CHRISTMAS_MOVIES}
-            initialThemeId={card ?? null}
-            initialMovieId={
-              parsedMovieId && Number.isFinite(parsedMovieId)
-                ? parsedMovieId
-                : null
-            }
-            initialRecipient={to ?? null}
-            initialSender={from ?? null}
-            initialNote={note ?? null}
-          />
         </div>
       )}
     </div>

@@ -2,32 +2,9 @@ import type { NormalizedGenre, NormalizedTitle } from "./seed-catalog";
 
 export type ChristmasMood = "all" | "classics" | "family" | "romance" | "action";
 
-export type HolidayCardThemeId =
-  | "midnight-marquee"
-  | "fireside-reel"
-  | "snowbound-express";
-
 export interface ChristmasMovieEntry extends NormalizedTitle {
   mood: Exclude<ChristmasMood, "all">;
   curatedNote: string;
-}
-
-export interface HolidayCardTheme {
-  id: HolidayCardThemeId;
-  name: string;
-  subtitle: string;
-  image: string;
-  frameClass: string;
-  accentColor: string;
-  defaultMovieId: number;
-  defaultHeadline: string;
-}
-
-export interface HolidayGreetingPreset {
-  id: string;
-  label: string;
-  headline: string;
-  message: string;
 }
 
 export const CHRISTMAS_MOODS: ReadonlyArray<{
@@ -168,6 +145,50 @@ export const CHRISTMAS_MOVIES: readonly ChristmasMovieEntry[] = [
     runtime: 103,
     status: "Released",
     releaseDate: "1990-11-16",
+  },
+  {
+    id: 772,
+    imdbId: "tt0104431",
+    type: "movie",
+    title: "Home Alone 2: Lost in New York",
+    originalTitle: "Home Alone 2: Lost in New York",
+    year: "1992",
+    rating: 6.8,
+    popularity: 247,
+    category: "comedy",
+    mood: "classics",
+    curatedNote:
+      "Duncan's Toy Chest, Plaza Hotel room service, and Manhattan dressed in classic December snow.",
+    overview:
+      "One year after Kevin McCallister was left home alone and had to defeat a pair of bumbling burglars, he accidentally finds himself stranded in New York City—and the same criminals are not far behind.",
+    poster: "https://images.metahub.space/poster/small/tt0104431/img",
+    backdrop: "https://images.metahub.space/background/medium/tt0104431/img",
+    genres: makeGenres(["Comedy", "Family", "Adventure"]),
+    runtime: 120,
+    status: "Released",
+    releaseDate: "1992-11-20",
+  },
+  {
+    id: 9714,
+    imdbId: "tt0119303",
+    type: "movie",
+    title: "Home Alone 3",
+    originalTitle: "Home Alone 3",
+    year: "1997",
+    rating: 5.3,
+    popularity: 214,
+    category: "comedy",
+    mood: "family",
+    curatedNote:
+      "Eight-year-old Alex Pruitt outsmarts a ring of international spies hiding a microchip inside a toy car.",
+    overview:
+      "Eight-year-old Alex Pruitt faces down four international spies seeking a top-secret microchip concealed inside a remote-controlled toy car during a snowy Chicago winter.",
+    poster: "https://images.metahub.space/poster/small/tt0119303/img",
+    backdrop: "https://images.metahub.space/background/medium/tt0119303/img",
+    genres: makeGenres(["Comedy", "Family"]),
+    runtime: 102,
+    status: "Released",
+    releaseDate: "1997-12-12",
   },
   {
     id: 10719,
@@ -501,70 +522,6 @@ export const CHRISTMAS_MOVIES: readonly ChristmasMovieEntry[] = [
   },
 ];
 
-export const HOLIDAY_CARD_THEMES: readonly HolidayCardTheme[] = [
-  {
-    id: "midnight-marquee",
-    name: "Midnight Marquee",
-    subtitle: "35mm Winter Premiere",
-    image: "/christmas/midnight-marquee.jpg",
-    frameClass: "border-[#D8B979]/40 bg-[#101412]",
-    accentColor: "#D8B979",
-    defaultMovieId: 1585,
-    defaultHeadline: "Season's Screenings",
-  },
-  {
-    id: "fireside-reel",
-    name: "Fireside Reel",
-    subtitle: "Christmas Eve Hearth Edition",
-    image: "/christmas/fireside-reel.jpg",
-    frameClass: "border-[#C81E2B]/45 bg-[#161110]",
-    accentColor: "#E2C98A",
-    defaultMovieId: 508965,
-    defaultHeadline: "Warm Wishes & Cinema",
-  },
-  {
-    id: "snowbound-express",
-    name: "Snowbound Express",
-    subtitle: "Twilight Alpine Dispatch",
-    image: "/christmas/snowbound-express.jpg",
-    frameClass: "border-[#7EA8A2]/35 bg-[#0D1517]",
-    accentColor: "#9FD1C9",
-    defaultMovieId: 5255,
-    defaultHeadline: "A Winter Watch Night",
-  },
-];
-
-export const HOLIDAY_GREETING_PRESETS: readonly HolidayGreetingPreset[] = [
-  {
-    id: "hearth",
-    label: "Cozy Watch Night",
-    headline: "Season's Screenings",
-    message:
-      "Pour something warm, turn down the lights, and queue this one up for a quiet Christmas night.",
-  },
-  {
-    id: "classic",
-    label: "Timeless Double Feature",
-    headline: "Warm Wishes & Cinema",
-    message:
-      "Wishing you peaceful holidays, glowing lights, and a film worth rewatching every December.",
-  },
-  {
-    id: "family",
-    label: "Family Gathering",
-    headline: "Home for the Holidays",
-    message:
-      "Saving you the best seat on the couch. Open the link below whenever you're ready to press play.",
-  },
-  {
-    id: "action",
-    label: "Late-Night Festive",
-    headline: "Yippee-Ki-Yay, December",
-    message:
-      "Skip the sleepy carols—this is our official Christmas Eve feature presentation.",
-  },
-];
-
 export function filterChristmasMovies(
   movies: readonly ChristmasMovieEntry[],
   mood: ChristmasMood
@@ -602,62 +559,4 @@ export function pickRotatingChristmasPicks(
     pool[j] = tmp;
   }
   return pool.slice(0, Math.min(limit, pool.length));
-}
-
-export function getHolidayCardTheme(
-  id: string | null | undefined
-): HolidayCardTheme {
-  return (
-    HOLIDAY_CARD_THEMES.find((theme) => theme.id === id) ??
-    HOLIDAY_CARD_THEMES[0]
-  );
-}
-
-export function buildHolidayCardSharePath(input: {
-  themeId: HolidayCardThemeId;
-  movieId: number;
-  recipient: string;
-  sender: string;
-  message: string;
-}): string {
-  const params = new URLSearchParams();
-  params.set("card", input.themeId);
-  params.set("movie", String(input.movieId));
-  if (input.recipient.trim()) params.set("to", input.recipient.trim());
-  if (input.sender.trim()) params.set("from", input.sender.trim());
-  if (input.message.trim()) params.set("note", input.message.trim());
-  return `/genre/christmas?${params.toString()}#holiday-cards`;
-}
-
-export function buildHolidayCardShareMessage(input: {
-  recipient: string;
-  sender: string;
-  message: string;
-  movie: Pick<ChristmasMovieEntry, "id" | "title" | "year">;
-  origin: string;
-  themeId: HolidayCardThemeId;
-}): string {
-  const toLine = input.recipient.trim()
-    ? `For ${input.recipient.trim()},`
-    : "Season's Greetings,";
-  const fromLine = input.sender.trim() ? `— ${input.sender.trim()}` : "— Sent via Reel";
-  const baseOrigin = input.origin.replace(/\/+$/, "");
-  const cardUrl = `${baseOrigin}${buildHolidayCardSharePath({
-    themeId: input.themeId,
-    movieId: input.movie.id,
-    recipient: input.recipient,
-    sender: input.sender,
-    message: input.message,
-  })}`;
-  const watchUrl = `${baseOrigin}/title/movie/${input.movie.id}`;
-
-  return [
-    toLine,
-    input.message.trim(),
-    "",
-    `Tonight's Christmas Pick: ${input.movie.title} (${input.movie.year})`,
-    `Open Holiday Card: ${cardUrl}`,
-    `Watch / Download MP4: ${watchUrl}`,
-    fromLine,
-  ].join("\n");
 }

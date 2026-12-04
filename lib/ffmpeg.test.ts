@@ -4,6 +4,7 @@ import {
   buildFfmpegDataSaverArgs,
   computeDataSaver360Plan,
   HARD_FFMPEG_FS_CAP_BYTES,
+  isFragmentedMp4Header,
   isStaticFfmpegBinary,
   selectSourceForDataSaver360,
   STRICT_DATA_SAVER_MAX_BYTES,
@@ -28,11 +29,34 @@ test("verifyFfmpegStartup locates and verifies executable FFmpeg binary (system 
   assert.equal(isStaticFfmpegBinary("/app/node_modules/ffmpeg-static/ffmpeg"), true);
 });
 
+test("isFragmentedMp4Header distinguishes fragmented iso5/moof containers from progressive isom faststart", () => {
+  // Progressive standard ISO MP4: ftyp(isom) + free + moov (no mvex/moof)
+  const ftypIsom = Buffer.alloc(24);
+  ftypIsom.writeUInt32BE(24, 0);
+  ftypIsom.write("ftypisomisomiso2", 4, "ascii");
+  const moovProg = Buffer.alloc(16);
+  moovProg.writeUInt32BE(16, 0);
+  moovProg.write("moovmvhd", 4, "ascii");
+  assert.equal(isFragmentedMp4Header(Buffer.concat([ftypIsom, moovProg])), false);
+
+  // Fragmented iso5 MP4 (e.g. Braflix / empty_moov)
+  const ftypIso5 = Buffer.alloc(24);
+  ftypIso5.writeUInt32BE(24, 0);
+  ftypIso5.write("ftypiso5iso5iso6", 4, "ascii");
+  assert.equal(isFragmentedMp4Header(ftypIso5), true);
+
+  // MP4 with mvex box inside moov
+  const moovFrag = Buffer.alloc(24);
+  moovFrag.writeUInt32BE(24, 0);
+  moovFrag.write("moovmvhdmvex", 4, "ascii");
+  assert.equal(isFragmentedMp4Header(Buffer.concat([ftypIsom, moovFrag])), true);
+});
+
 test("computeDataSaver360Plan uses passthrough/remux only strictly < 200 MB decimal, otherwise transcodes <= 199 MB", () => {
   assert.ok(STRICT_DATA_SAVER_MAX_BYTES < 200_000_000);
   assert.ok(HARD_FFMPEG_FS_CAP_BYTES < 200_000_000);
 
-  // Upstream 360p H.264 MP4 under 199 MB -> zero re-encoding passthrough for MP4, remux for MKV
+  // Upstream progressive 360p H.264 MP4 under 199 MB -> passthrough for MP4, remux for MKV
   const passthroughPlan = computeDataSaver360Plan({
     durationSeconds: 1440,
     format: "mp4",
@@ -40,10 +64,24 @@ test("computeDataSaver360Plan uses passthrough/remux only strictly < 200 MB deci
       size: 105_000_000,
       codec: "H264",
       isMp4: true,
+      isFragmented: false,
     },
   });
   assert.equal(passthroughPlan.strategy, "passthrough");
   assert.equal(passthroughPlan.estimatedBytes, 105_000_000);
+
+  // Upstream fragmented (iso5) 360p H.264 MP4 under 199 MB MUST remux to +faststart isom
+  const fragmentedRemuxPlan = computeDataSaver360Plan({
+    durationSeconds: 1440,
+    format: "mp4",
+    direct360Stream: {
+      size: 105_000_000,
+      codec: "H264",
+      isMp4: true,
+      isFragmented: true,
+    },
+  });
+  assert.equal(fragmentedRemuxPlan.strategy, "remux");
 
   const remuxMkvPlan = computeDataSaver360Plan({
     durationSeconds: 1440,
@@ -106,23 +144,41 @@ test("computeDataSaver360Plan uses passthrough/remux only strictly < 200 MB deci
   }
 });
 
-test("buildFfmpegDataSaverArgs configures 360p scaling, libx264 ultrafast, AAC, and fragmented MP4 / MKV", () => {
+test("buildFfmpegDataSaverArgs emits +faststart isom for outputPath and strips data/subtitles", () => {
   const mp4Plan = computeDataSaver360Plan({
     durationSeconds: 7200,
     format: "mp4",
     direct360Stream: null,
   });
-  const mp4Args = buildFfmpegDataSaverArgs({
+
+  // File output mode -> progressive +faststart ISO MP4 (compatible with all mobile players)
+  const fileArgs = buildFfmpegDataSaverArgs({
+    inputUrl: "https://bcdnxw.hakunaymatata.com/video/480.mp4",
+    headersRaw: "Referer: https://123moviesfree.club/\r\n",
+    plan: mp4Plan,
+    outputPath: "/tmp/test-ds.mp4",
+    progressPipe: true,
+  });
+  assert.ok(fileArgs.includes("-dn"));
+  assert.ok(fileArgs.includes("-sn"));
+  assert.ok(fileArgs.includes("-map_chapters"));
+  assert.ok(fileArgs.includes("+faststart"));
+  assert.ok(!fileArgs.includes("frag_keyframe+empty_moov+default_base_moof"));
+  assert.ok(!fileArgs.includes("zerolatency"));
+  assert.ok(fileArgs.includes("44100"));
+  assert.equal(fileArgs[fileArgs.length - 1], "/tmp/test-ds.mp4");
+
+  // Streaming pipe fallback mode
+  const pipeArgs = buildFfmpegDataSaverArgs({
     inputUrl: "https://bcdnxw.hakunaymatata.com/video/480.mp4",
     headersRaw: "Referer: https://123moviesfree.club/\r\n",
     plan: mp4Plan,
   });
-  assert.ok(mp4Args.includes("scale=-2:360:flags=fast_bilinear"));
-  assert.ok(mp4Args.includes("frag_keyframe+empty_moov+default_base_moof"));
-  assert.ok(mp4Args.includes("ultrafast"));
-  assert.ok(mp4Args.includes("zerolatency"));
-  assert.ok(mp4Args.includes("-threads"));
-  assert.equal(mp4Args[mp4Args.length - 1], "pipe:1");
+  assert.ok(pipeArgs.includes("scale=-2:360:flags=fast_bilinear"));
+  assert.ok(pipeArgs.includes("frag_keyframe+empty_moov+default_base_moof"));
+  assert.ok(pipeArgs.includes("ultrafast"));
+  assert.ok(pipeArgs.includes("-threads"));
+  assert.equal(pipeArgs[pipeArgs.length - 1], "pipe:1");
 
   const mkvPlan = computeDataSaver360Plan({
     durationSeconds: 7200,
@@ -138,16 +194,38 @@ test("buildFfmpegDataSaverArgs configures 360p scaling, libx264 ultrafast, AAC, 
   assert.ok(!mkvArgs.includes("-headers"));
   assert.ok(!mkvArgs.includes("-reconnect"));
   assert.equal(mkvArgs[mkvArgs.length - 1], "pipe:1");
+  // Input already at 360p skips redundant scale filter for faster encoding
+  const plan360 = computeDataSaver360Plan({
+    durationSeconds: 6145,
+    format: "mp4",
+    sourceResolution: 360,
+    direct360Stream: null,
+  });
+  const args360 = buildFfmpegDataSaverArgs({
+    inputUrl: "https://bcdnxw.hakunaymatata.com/video/360.mp4",
+    plan: plan360,
+    outputPath: "/tmp/test-360.mp4",
+    progressPipe: true,
+  });
+  assert.ok(!args360.includes("-vf"));
+  assert.ok(args360.includes("fastdecode"));
 });
 
-test("selectSourceForDataSaver360 prefers <=200MB 360p, else prefers 480p before 720p", () => {
-  const { source, direct360Stream } = selectSourceForDataSaver360([
+test("selectSourceForDataSaver360 prefers <=200MB 360p, else prefers 360p then 480p before 720p", () => {
+  const { source: s480, direct360Stream } = selectSourceForDataSaver360([
     { resolution: 1080, codec: "H264", size: 1_500_000_000, url: "https://cdn.aoneroom.com/1080.mp4", direct: true, signCookie: "" },
     { resolution: 720, codec: "H264", size: 800_000_000, url: "https://cdn.aoneroom.com/720.mp4", direct: true, signCookie: "" },
     { resolution: 480, codec: "H264", size: 420_000_000, url: "https://cdn.aoneroom.com/480.mp4", direct: true, signCookie: "" },
   ]);
   assert.equal(direct360Stream, null);
-  assert.equal(source?.resolution, 480);
+  assert.equal(s480?.resolution, 480);
+
+  const { source: s360 } = selectSourceForDataSaver360([
+    { resolution: 720, codec: "H264", size: 800_000_000, url: "https://cdn.aoneroom.com/720.mp4", direct: true, signCookie: "" },
+    { resolution: 480, codec: "H264", size: 365_000_000, url: "https://cdn.aoneroom.com/480.mp4", direct: true, signCookie: "" },
+    { resolution: 360, codec: "H264", size: 317_000_000, url: "https://cdn.aoneroom.com/360.mp4", direct: true, signCookie: "" },
+  ]);
+  assert.equal(s360?.resolution, 360);
 });
 
 test("shouldIncludeContentLength enforces Cloud Run <= 4 MiB safety limit", () => {
@@ -229,4 +307,29 @@ test("shouldIncludeContentLength enforces Cloud Run <= 4 MiB safety limit", () =
   applySafeContentLengthHeader(hNull, null);
   assert.equal(hNull.get("Content-Length"), null);
   assert.equal(hNull.get(SAFE_CONTENT_LENGTH_HEADER), null);
+});
+
+test("Data Saver enforces reconnect flags for remote URLs and never passthroughs fragmented >200MB sources", () => {
+  const oversizedFragPlan = computeDataSaver360Plan({
+    durationSeconds: 5800,
+    format: "mp4",
+    direct360Stream: {
+      size: 225_000_000,
+      codec: "H264",
+      isMp4: true,
+      isFragmented: true,
+    },
+  });
+  assert.equal(oversizedFragPlan.strategy, "transcode");
+  assert.ok(oversizedFragPlan.estimatedBytes <= STRICT_DATA_SAVER_MAX_BYTES);
+
+  const remoteArgs = buildFfmpegDataSaverArgs({
+    inputUrl: "https://cdn.example.com/stream.mp4",
+    headersRaw: "User-Agent: Test/1.0\r\n",
+    plan: oversizedFragPlan,
+    outputPath: "/tmp/out.mp4",
+  });
+  assert.ok(remoteArgs.includes("-reconnect"));
+  assert.ok(remoteArgs.includes("-reconnect_streamed"));
+  assert.ok(remoteArgs.includes("-reconnect_delay_max"));
 });

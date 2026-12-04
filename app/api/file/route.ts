@@ -9,9 +9,10 @@ import {
   type UpstreamManifestPayload,
 } from "@/lib/file-resolver";
 import {
+  MAX_BUFFERED_CONTENT_LENGTH_BYTES,
   applyChunkedStreamingHeaders,
   applySafeContentLengthHeader,
-  formatAttachmentContentDisposition,
+  shouldIncludeContentLength,
 } from "@/lib/stream-headers";
 
 export const runtime = "nodejs";
@@ -289,22 +290,74 @@ export async function GET(req: NextRequest) {
   // Stream-proxy fallback only if HEAD verification failed (e.g. strict 403)
   const upstreamAbort = new AbortController();
   const onAbort = () => upstreamAbort.abort();
+  const cleanupAbort = () => req.signal.removeEventListener("abort", onAbort);
   req.signal.addEventListener("abort", onAbort, { once: true });
 
   try {
+    const upstreamHeaders: Record<string, string> = {
+      "User-Agent": "ReelDownloader/1.0",
+    };
+    const incomingRange = req.headers.get("range");
+    if (incomingRange) {
+      upstreamHeaders["Range"] = incomingRange;
+    }
+
     const streamRes = await fetch(targetUrl, {
-      headers: { "User-Agent": "ReelDownloader/1.0" },
+      headers: upstreamHeaders,
       redirect: "follow",
       signal: upstreamAbort.signal,
     });
+
+    if (streamRes.status === 416) {
+      void streamRes.body?.cancel().catch(() => {});
+      cleanupAbort();
+      const outHeaders = new Headers(CORS_HEADERS);
+      const cr = streamRes.headers.get("content-range");
+      if (cr) outHeaders.set("Content-Range", cr);
+      return new NextResponse(null, { status: 416, headers: outHeaders });
+    }
 
     if (
       streamRes.ok &&
       streamRes.body &&
       isVideoContentType(streamRes.headers.get("content-type"))
     ) {
+      const contentType =
+        streamRes.headers.get("content-type") ||
+        (format === "mkv" ? "video/x-matroska" : "video/mp4");
+      const contentRange = streamRes.headers.get("content-range");
+      const safeContentLength = shouldIncludeContentLength({
+        method: "GET",
+        status: streamRes.status,
+        rawContentLength: streamRes.headers.get("content-length"),
+        contentRange,
+      });
+
+      const outHeaders = new Headers(CORS_HEADERS);
+      applyChunkedStreamingHeaders(outHeaders, {
+        contentType,
+        attachmentFilename: `${type}-${id}-${quality}.${format}`,
+        acceptRanges: true,
+      });
+      if (contentRange) outHeaders.set("Content-Range", contentRange);
+      applySafeContentLengthHeader(outHeaders, safeContentLength);
+
+      if (
+        streamRes.status === 206 &&
+        safeContentLength &&
+        Number(safeContentLength) <= MAX_BUFFERED_CONTENT_LENGTH_BYTES
+      ) {
+        const smallBuf = new Uint8Array(await streamRes.arrayBuffer());
+        applySafeContentLengthHeader(outHeaders, String(smallBuf.byteLength));
+        cleanupAbort();
+        console.log(
+          `[LOG] type=${type} id=${id} quality=${quality} format=${format} status=206-proxy latency=${Date.now() - startTime}ms`
+        );
+        return new NextResponse(smallBuf, { status: 206, headers: outHeaders });
+      }
+
       console.log(
-        `[LOG] type=${type} id=${id} quality=${quality} format=${format} status=200-proxy latency=${Date.now() - startTime}ms`
+        `[LOG] type=${type} id=${id} quality=${quality} format=${format} status=${streamRes.status}-proxy latency=${Date.now() - startTime}ms`
       );
       const reader = streamRes.body.getReader();
       const webStream = new ReadableStream<Uint8Array>({
@@ -312,40 +365,34 @@ export async function GET(req: NextRequest) {
           try {
             const { done, value } = await reader.read();
             if (done) {
+              cleanupAbort();
               controller.close();
               return;
             }
             if (value) controller.enqueue(value);
           } catch (err) {
             upstreamAbort.abort();
+            cleanupAbort();
             controller.error(err);
           }
         },
         cancel() {
           upstreamAbort.abort();
+          cleanupAbort();
           void reader.cancel().catch(() => {});
         },
       });
       return new NextResponse(webStream, {
-        status: 200,
-        headers: {
-          ...CORS_HEADERS,
-          "Content-Type":
-            streamRes.headers.get("content-type") ||
-            (format === "mkv" ? "video/x-matroska" : "video/mp4"),
-          "Content-Disposition": formatAttachmentContentDisposition(
-            `${type}-${id}-${quality}.${format}`
-          ),
-          "Cache-Control": "no-store, no-transform",
-          "X-Accel-Buffering": "no",
-          "X-Content-Type-Options": "nosniff",
-        },
+        status: streamRes.status,
+        headers: outHeaders,
       });
     }
+
+    void streamRes.body?.cancel().catch(() => {});
+    cleanupAbort();
   } catch {
     upstreamAbort.abort();
-  } finally {
-    req.signal.removeEventListener("abort", onAbort);
+    cleanupAbort();
   }
 
   console.log(

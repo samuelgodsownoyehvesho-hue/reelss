@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Loader2, Play, RotateCw, Wrench, X } from "lucide-react";
 import type { MovieboxLinkItem, MovieboxResolvePayload } from "@/lib/moviebox";
 import {
@@ -10,7 +10,10 @@ import {
   pickDataSaverSourceLink,
   STRICT_DATA_SAVER_MAX_BYTES,
 } from "@/lib/series-utils";
-import { preflightAndTriggerDownload } from "@/lib/client-download";
+import {
+  preflightAndTriggerDownload,
+  recordOfflineDownload,
+} from "@/lib/client-download";
 
 interface MovieboxMp4SectionProps {
   type: "movie" | "tv";
@@ -68,15 +71,47 @@ export function MovieboxMp4Section({
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [dataSaverError, setDataSaverError] = useState<string | null>(null);
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
+  const [dataSaverProgress, setDataSaverProgress] = useState<number | null>(null);
   const [muxStates, setMuxStates] = useState<Record<string, MuxState>>({});
+
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const onLinksChangeRef = useRef(onLinksChange);
+  onLinksChangeRef.current = onLinksChange;
+  const onDurationChangeRef = useRef(onDurationChange);
+  onDurationChangeRef.current = onDurationChange;
+  const onSubjectIdChangeRef = useRef(onSubjectIdChange);
+  onSubjectIdChangeRef.current = onSubjectIdChange;
+  const onTitleChangeRef = useRef(onTitleChange);
+  onTitleChangeRef.current = onTitleChange;
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const selectionKey = `${type}:${id}:${season}:${episode}`;
+  const activeSelectionKeyRef = useRef(selectionKey);
+  activeSelectionKeyRef.current = selectionKey;
+
+  useEffect(() => {
+    setActiveStream(null);
+    setMuxStates({});
+    setRowErrors({});
+    setDataSaverError(null);
+  }, [selectionKey]);
 
   const fetchMovieboxLinksList = useCallback(
     async (forceRefresh: boolean, signal?: AbortSignal) => {
+      const currentTitle = titleRef.current;
       const params = new URLSearchParams({
         type,
         id: String(id),
       });
-      if (title) params.set("title", title);
+      if (currentTitle) params.set("title", currentTitle);
       if (year) params.set("year", year);
       if (type === "tv") {
         params.set("se", String(season));
@@ -104,7 +139,7 @@ export function MovieboxMp4Section({
       }
       return json;
     },
-    [type, id, title, year, season, episode, absEp, allow4k]
+    [type, id, year, season, episode, absEp, allow4k]
   );
 
   const loadLinks = useCallback(
@@ -124,14 +159,14 @@ export function MovieboxMp4Section({
             : null;
         const resolvedSubId = json?.subjectId ?? null;
         if (json?.title && !isPlaceholderUiTitle(json.title)) {
-          onTitleChange?.(json.title);
+          onTitleChangeRef.current?.(json.title);
         }
         setSubjectId(resolvedSubId);
-        onSubjectIdChange?.(resolvedSubId);
+        onSubjectIdChangeRef.current?.(resolvedSubId);
         setDurationSeconds(dur);
-        onDurationChange?.(dur);
+        onDurationChangeRef.current?.(dur);
         setLinks(list);
-        onLinksChange(list);
+        onLinksChangeRef.current(list);
         setLoading(false);
       } catch (err: unknown) {
         if (err instanceof Error && err.name === "AbortError") {
@@ -139,24 +174,17 @@ export function MovieboxMp4Section({
         }
         setLinks([]);
         setSubjectId(null);
-        onSubjectIdChange?.(null);
+        onSubjectIdChangeRef.current?.(null);
         setDurationSeconds(null);
-        onDurationChange?.(null);
-        onLinksChange([]);
+        onDurationChangeRef.current?.(null);
+        onLinksChangeRef.current([]);
         setErrorMsg(
           err instanceof Error ? err.message : "Failed to resolve MovieBox streams"
         );
         setLoading(false);
       }
     },
-    [
-      fetchMovieboxLinksList,
-      refreshToken,
-      onLinksChange,
-      onDurationChange,
-      onSubjectIdChange,
-      onTitleChange,
-    ]
+    [fetchMovieboxLinksList, refreshToken]
   );
 
   useEffect(() => {
@@ -337,6 +365,7 @@ export function MovieboxMp4Section({
     if (verifyingKey === key) return;
     setDataSaverError(null);
     setVerifyingKey(key);
+    setDataSaverProgress(null);
 
     const href = format === "mp4" ? dataSaverMp4Href : dataSaverMkvHref;
     const filename =
@@ -345,10 +374,9 @@ export function MovieboxMp4Section({
     const result = await preflightAndTriggerDownload({
       url: href,
       filename,
-      onRefreshUrl: () =>
-        refreshAndBuildHref((freshLinks, freshSubId, freshDur) => {
+      onRefreshUrl: async () => {
+        return refreshAndBuildHref((freshLinks, freshSubId, freshDur) => {
           const freshSrc = pickDataSaverSourceLink(freshLinks);
-          if (!freshSrc) return null;
           return buildDataSaver360Href({
             format,
             type,
@@ -360,16 +388,29 @@ export function MovieboxMp4Section({
             ep: episode,
             absEp,
             durationSeconds: freshDur ?? durationSeconds,
-            u: freshSrc.url,
-            c: freshSrc.signCookie || undefined,
-            size: freshSrc.size || undefined,
+            u: freshSrc?.url,
+            c: freshSrc?.signCookie || undefined,
+            size: freshSrc?.size || undefined,
           });
-        }),
+        });
+      },
     });
 
     setVerifyingKey(null);
+    setDataSaverProgress(null);
     if (!result.ok) {
       setDataSaverError(result.error);
+    } else {
+      recordOfflineDownload({
+        title,
+        type,
+        season: type === "tv" ? season : undefined,
+        episode: type === "tv" ? episode : undefined,
+        resolution: "360p",
+        format,
+        fileSizeLabel: bestDataSaverSource?.sizeLabel || "360p DataSaver",
+        downloadUrl: result.finalUrl,
+      });
     }
   };
 
@@ -409,6 +450,17 @@ export function MovieboxMp4Section({
     setVerifyingKey(null);
     if (!result.ok) {
       setRowErrors((prev) => ({ ...prev, [link.id]: result.error }));
+    } else {
+      recordOfflineDownload({
+        title,
+        type,
+        season: type === "tv" ? season : undefined,
+        episode: type === "tv" ? episode : undefined,
+        resolution: link.quality,
+        format: ext,
+        fileSizeLabel: link.sizeLabel || "HD",
+        downloadUrl: result.finalUrl,
+      });
     }
   };
 
@@ -441,6 +493,11 @@ export function MovieboxMp4Section({
   };
 
   const handlePrepareMux = async (link: MovieboxLinkItem) => {
+    const startedSelectionKey = selectionKey;
+    const pollDeadline = Date.now() + 10 * 60 * 1000;
+    const isStale = () =>
+      !mountedRef.current || activeSelectionKeyRef.current !== startedSelectionKey;
+
     setMuxStates((prev) => ({
       ...prev,
       [link.id]: { status: "muxing", progress: 15, url: null, error: null },
@@ -468,6 +525,8 @@ export function MovieboxMp4Section({
         error?: string;
       } | null;
 
+      if (isStale()) return;
+
       if (!res.ok || (!json?.jobId && !json?.url)) {
         throw new Error(json?.error || `Prepare failed (${res.status})`);
       }
@@ -487,14 +546,29 @@ export function MovieboxMp4Section({
 
       const jobId = json.jobId!;
       const poll = async () => {
+        if (isStale()) return;
+        if (Date.now() > pollDeadline) {
+          setMuxStates((prev) => ({
+            ...prev,
+            [link.id]: {
+              status: "error",
+              progress: 0,
+              url: null,
+              error: "Prepare timed out",
+            },
+          }));
+          return;
+        }
         try {
           const pRes = await fetch(`/api/mux/${jobId}`);
+          if (isStale()) return;
           const pJson = (await pRes.json().catch(() => null)) as {
             state?: string;
             progress?: number;
             url?: string | null;
             error?: string | null;
           } | null;
+          if (isStale()) return;
           if (!pRes.ok || !pJson) {
             throw new Error("Prepare status check failed");
           }
@@ -522,8 +596,11 @@ export function MovieboxMp4Section({
               error: null,
             },
           }));
-          setTimeout(() => void poll(), 2000);
+          if (!isStale()) {
+            setTimeout(() => void poll(), 2000);
+          }
         } catch (err: unknown) {
+          if (isStale()) return;
           setMuxStates((prev) => ({
             ...prev,
             [link.id]: {
@@ -536,8 +613,11 @@ export function MovieboxMp4Section({
         }
       };
 
-      setTimeout(() => void poll(), 2000);
+      if (!isStale()) {
+        setTimeout(() => void poll(), 2000);
+      }
     } catch (err: unknown) {
+      if (isStale()) return;
       setMuxStates((prev) => ({
         ...prev,
         [link.id]: {
@@ -635,7 +715,9 @@ export function MovieboxMp4Section({
               360p Data Saver · MP4 & MKV
             </p>
             <p className="text-xs text-emerald-300/90 font-mono tabular-nums">
-              {dataSaverLabel}
+              {verifyingKey === "ds-mp4" || verifyingKey === "ds-mkv"
+                ? "Compressing on-the-fly <= 200 MB directly to your browser download"
+                : dataSaverLabel}
             </p>
           </div>
         </div>
@@ -659,7 +741,11 @@ export function MovieboxMp4Section({
                 ) : (
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
-                <span>{verifyingKey === "ds-mp4" ? "Checking..." : "360p .MP4"}</span>
+                <span>
+                  {verifyingKey === "ds-mp4"
+                    ? "Starting..."
+                    : "360p .MP4"}
+                </span>
               </a>
               <a
                 href={dataSaverMkvHref}
@@ -673,7 +759,11 @@ export function MovieboxMp4Section({
                 ) : (
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
-                <span>{verifyingKey === "ds-mkv" ? "Checking..." : "360p .MKV"}</span>
+                <span>
+                  {verifyingKey === "ds-mkv"
+                    ? "Starting..."
+                    : "360p .MKV"}
+                </span>
               </a>
             </>
           )}

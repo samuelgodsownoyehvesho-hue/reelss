@@ -8,6 +8,8 @@ import { Download, Hash, Loader2, Search as SearchIcon } from "lucide-react";
 import type { SearchResultItem } from "@/lib/search";
 import type { MovieboxLinkItem } from "@/lib/moviebox";
 import { resolveTmdbImage } from "@/lib/images";
+import { preflightAndTriggerDownload } from "@/lib/client-download";
+import { buildSafeMediaDownloadFilename } from "@/lib/series-utils";
 
 interface SearchCardItem {
   id: number | string;
@@ -43,6 +45,10 @@ export function SearchClient({
   const urlQuery = searchParams.get("q") ?? initialQuery;
 
   const [input, setInput] = useState(urlQuery);
+  useEffect(() => {
+    setInput(urlQuery);
+  }, [urlQuery]);
+
   const [rawIdInput, setRawIdInput] = useState("");
   const [results, setResults] = useState<SearchCardItem[]>(initialResults);
   const [trending] = useState<SearchCardItem[]>(fallbackTrending);
@@ -235,7 +241,14 @@ export function SearchClient({
           {activeItems.map((item) => {
             const key = `${item.type}-${item.id}`;
             const img = resolveTmdbImage(item.poster, "card", item.id);
-            const detailHref = `/title/${item.type}/${item.id}`;
+            const hasRealTitle =
+              Boolean(item.title?.trim()) &&
+              !/^(Title #|IMDb |movie |tv |MovieBox(?: Release)?$)/i.test(item.title.trim());
+            const hintParams = new URLSearchParams();
+            if (hasRealTitle) hintParams.set("t", item.title.trim());
+            if (item.year) hintParams.set("y", item.year.slice(0, 4));
+            const hintQs = hintParams.toString();
+            const detailHref = `/title/${item.type}/${item.id}${hintQs ? `?${hintQs}` : ""}`;
             const state = cardStates[key];
 
             return (
@@ -285,7 +298,26 @@ export function SearchClient({
                   ) : state?.status === "ready" && state.link ? (
                     <a
                       href={state.link.downloadUrl}
-                      download
+                      download={buildSafeMediaDownloadFilename({
+                        title: item.title,
+                        tag: state.link.quality,
+                        ext: "mp4",
+                        type: item.type,
+                      })}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        const readyLink = state.link;
+                        if (!readyLink) return;
+                        void preflightAndTriggerDownload({
+                          url: readyLink.downloadUrl,
+                          filename: buildSafeMediaDownloadFilename({
+                            title: item.title,
+                            tag: readyLink.quality,
+                            ext: "mp4",
+                            type: item.type,
+                          }),
+                        });
+                      }}
                       className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#E50914] py-1.5 px-2 text-xs font-bold text-white hover:bg-[#c80812] transition-colors"
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
@@ -296,7 +328,6 @@ export function SearchClient({
                   ) : (
                     <button
                       type="button"
-                      onPointerDown={() => void resolveCardSmallestMp4(item)}
                       onClick={() => void resolveCardSmallestMp4(item)}
                       disabled={state?.status === "resolving"}
                       className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-white/10 py-1.5 px-2 text-xs font-semibold text-white hover:bg-[#E50914] transition-colors disabled:opacity-70"

@@ -1,18 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildHolidayCardShareMessage,
-  buildHolidayCardSharePath,
   CHRISTMAS_MOVIES,
   filterChristmasMovies,
   findChristmasMovie,
-  getHolidayCardTheme,
-  HOLIDAY_CARD_THEMES,
   pickRotatingChristmasPicks,
 } from "./christmas";
 
-test("CHRISTMAS_MOVIES has verified unique TMDB & IMDb identifiers and art", () => {
-  assert.ok(CHRISTMAS_MOVIES.length >= 16, "should curate a rich holiday lineup");
+test("CHRISTMAS_MOVIES has verified unique TMDB & IMDb identifiers, art, and Home Alone trilogy", () => {
+  assert.ok(CHRISTMAS_MOVIES.length >= 18, "should curate a rich holiday lineup");
   const seenIds = new Set<number>();
   for (const movie of CHRISTMAS_MOVIES) {
     assert.ok(movie.id > 0, `invalid tmdb id for ${movie.title}`);
@@ -23,6 +19,13 @@ test("CHRISTMAS_MOVIES has verified unique TMDB & IMDb identifiers and art", () 
     assert.ok(movie.overview.length > 20, `missing overview on ${movie.title}`);
     assert.ok(movie.curatedNote.length > 15, `missing curated note on ${movie.title}`);
   }
+
+  assert.equal(findChristmasMovie("movie", 771)?.title, "Home Alone");
+  assert.equal(
+    findChristmasMovie("movie", 772)?.title,
+    "Home Alone 2: Lost in New York"
+  );
+  assert.equal(findChristmasMovie("movie", 9714)?.title, "Home Alone 3");
 });
 
 test("filterChristmasMovies filters by mood and preserves full list for 'all'", () => {
@@ -56,35 +59,4 @@ test("findChristmasMovie resolves movie entries and rejects tv lookups", () => {
   assert.equal(klaus.title, "Klaus");
   assert.equal(findChristmasMovie("tv", 508965), null);
   assert.equal(findChristmasMovie("movie", 99999999), null);
-});
-
-test("holiday card theme lookup and share URL/message builders format cleanly", () => {
-  const fallbackTheme = getHolidayCardTheme("nonexistent");
-  assert.equal(fallbackTheme.id, HOLIDAY_CARD_THEMES[0].id);
-
-  const path = buildHolidayCardSharePath({
-    themeId: "fireside-reel",
-    movieId: 508965,
-    recipient: "Maya",
-    sender: "Alex",
-    message: "Cozy film night awaits.",
-  });
-  assert.ok(path.startsWith("/genre/christmas?"));
-  assert.ok(path.includes("card=fireside-reel"));
-  assert.ok(path.includes("movie=508965"));
-  assert.ok(path.includes("to=Maya"));
-  assert.ok(path.endsWith("#holiday-cards"));
-
-  const msg = buildHolidayCardShareMessage({
-    recipient: "Maya",
-    sender: "Alex",
-    message: "Cozy film night awaits.",
-    movie: { id: 508965, title: "Klaus", year: "2019" },
-    origin: "https://reel.example.com/",
-    themeId: "fireside-reel",
-  });
-  assert.ok(msg.includes("For Maya,"));
-  assert.ok(msg.includes("Klaus (2019)"));
-  assert.ok(msg.includes("https://reel.example.com/title/movie/508965"));
-  assert.ok(msg.includes("— Alex"));
 });

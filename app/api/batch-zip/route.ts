@@ -134,47 +134,89 @@ export async function GET(req: NextRequest) {
 
   const upstreamAbort = new AbortController();
   const onAbort = () => upstreamAbort.abort();
+  const cleanupAbort = () => req.signal.removeEventListener("abort", onAbort);
   req.signal.addEventListener("abort", onAbort, { once: true });
 
-  const entries: StreamingZipEntryInput[] = episodes.map(({ se, ep }) => ({
+  const openEpisodeStream = async (
+    se: number,
+    ep: number
+  ): Promise<ReadableStream<Uint8Array> | null> => {
+    if (upstreamAbort.signal.aborted) return null;
+    const resolved = await resolveMovieboxLinks({
+      id: parsed.data.id,
+      type: "tv",
+      title: parsed.data.title,
+      year: parsed.data.year,
+      se,
+      ep,
+      allow4k,
+    }).catch(() => null);
+
+    const chosen = resolved
+      ? selectBatchLinkByPreference(resolved.links, pref)
+      : null;
+    if (!chosen || !chosen.direct) {
+      return null;
+    }
+
+    const upstream = await openMovieboxRelayUpstreamStream({
+      rawUrl: chosen.url,
+      signCookie: chosen.signCookie || undefined,
+      signal: upstreamAbort.signal,
+    }).catch(() => null);
+
+    if (!upstream || !upstream.ok) {
+      return null;
+    }
+
+    return upstream.stream;
+  };
+
+  let firstAvailableIdx = -1;
+  let firstAvailableStream: ReadableStream<Uint8Array> | null = null;
+
+  for (let i = 0; i < episodes.length; i += 1) {
+    if (upstreamAbort.signal.aborted) break;
+    const candidate = await openEpisodeStream(episodes[i].se, episodes[i].ep);
+    if (candidate) {
+      firstAvailableIdx = i;
+      firstAvailableStream = candidate;
+      break;
+    }
+  }
+
+  if (firstAvailableIdx < 0 || !firstAvailableStream) {
+    upstreamAbort.abort();
+    cleanupAbort();
+    return NextResponse.json(
+      { error: "No downloadable episode streams found", code: 404 },
+      { status: 404, headers: CORS_HEADERS }
+    );
+  }
+
+  const entries: StreamingZipEntryInput[] = episodes.map(({ se, ep }, idx) => ({
     filename: buildEpisodeMp4Filename(parsed.data.title, se, ep, pref),
     openStream: async () => {
-      if (upstreamAbort.signal.aborted) return null;
-      const resolved = await resolveMovieboxLinks({
-        id: parsed.data.id,
-        type: "tv",
-        title: parsed.data.title,
-        year: parsed.data.year,
-        se,
-        ep,
-        allow4k,
-      }).catch(() => null);
-
-      const chosen = resolved
-        ? selectBatchLinkByPreference(resolved.links, pref)
-        : null;
-      if (!chosen || !chosen.direct) {
-        return null;
+      if (idx < firstAvailableIdx) return null;
+      if (idx === firstAvailableIdx) {
+        const cached = firstAvailableStream;
+        firstAvailableStream = null;
+        return cached;
       }
-
-      const upstream = await openMovieboxRelayUpstreamStream({
-        rawUrl: chosen.url,
-        signCookie: chosen.signCookie || undefined,
-        signal: upstreamAbort.signal,
-      }).catch(() => null);
-
-      if (!upstream || !upstream.ok) {
-        return null;
-      }
-
-      return upstream.stream;
+      return openEpisodeStream(se, ep);
     },
   }));
 
-  const zipStream = createStreamingZipStream(entries, () => {
-    upstreamAbort.abort();
-    req.signal.removeEventListener("abort", onAbort);
-  });
+  const zipStream = createStreamingZipStream(
+    entries,
+    () => {
+      void firstAvailableStream?.cancel().catch(() => {});
+      firstAvailableStream = null;
+      upstreamAbort.abort();
+      cleanupAbort();
+    },
+    cleanupAbort
+  );
 
   return new NextResponse(zipStream, {
     status: 200,

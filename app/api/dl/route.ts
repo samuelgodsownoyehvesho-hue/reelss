@@ -78,78 +78,68 @@ async function fetchUpstreamWithRedirects(options: {
   let lastRes: Response | null = null;
 
   for (let i = 0; i < maxProfiles; i += 1) {
-    const headers = buildUpstreamHeaders(options.initialUrl, options.range, i);
-    const connectAbort = new AbortController();
-    const connectTimer = setTimeout(() => connectAbort.abort(), 15_000);
+    let currentUrl = options.initialUrl;
+    let res: Response | null = null;
+    let shouldRetryProfile = false;
 
-    let res: Response;
-    try {
-      res = await fetch(options.initialUrl.toString(), {
-        method: options.method,
-        headers,
-        redirect: "manual",
-        signal: AbortSignal.any([connectAbort.signal, options.signal]),
-      });
-    } catch {
-      clearTimeout(connectTimer);
-      if (options.signal.aborted) {
-        return { ok: false, status: 499, error: "Client aborted download" };
-      }
-      if (i + 1 < maxProfiles) continue;
-      return { ok: false, status: 504, error: "Upstream header timeout" };
-    }
-    clearTimeout(connectTimer);
+    for (let hop = 0; hop < 5; hop += 1) {
+      const headers = buildUpstreamHeaders(currentUrl, options.range, i);
+      const connectAbort = new AbortController();
+      const connectTimer = setTimeout(() => connectAbort.abort(), 15_000);
 
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get("location");
-      void res.body?.cancel().catch(() => {});
-      if (!location) {
-        return { ok: false, status: 502, error: "Upstream redirect missing target" };
-      }
-      const nextUrl = new URL(location, options.initialUrl).toString();
-      const redirectCheck = await assertSafeUpstreamUrl(nextUrl);
-      if (redirectCheck.kind !== "http") {
-        return {
-          ok: false,
-          status: 400,
-          error: "Upstream redirect blocked by security policy",
-        };
-      }
-      const followedHeaders = buildUpstreamHeaders(
-        redirectCheck.url,
-        options.range,
-        i
-      );
-      const followAbort = new AbortController();
-      const followTimer = setTimeout(() => followAbort.abort(), 15_000);
-
-      let followedRes: Response;
       try {
-        followedRes = await fetch(redirectCheck.url.toString(), {
+        res = await fetch(currentUrl.toString(), {
           method: options.method,
-          headers: followedHeaders,
+          headers,
           redirect: "manual",
-          signal: AbortSignal.any([followAbort.signal, options.signal]),
+          signal: AbortSignal.any([connectAbort.signal, options.signal]),
         });
       } catch {
-        clearTimeout(followTimer);
+        clearTimeout(connectTimer);
         if (options.signal.aborted) {
           return { ok: false, status: 499, error: "Client aborted download" };
         }
-        if (i + 1 < maxProfiles) continue;
-        return { ok: false, status: 504, error: "Upstream redirect timeout" };
+        res = null;
+        if (i + 1 < maxProfiles) {
+          shouldRetryProfile = true;
+          break;
+        }
+        return {
+          ok: false,
+          status: 504,
+          error: hop > 0 ? "Upstream redirect timeout" : "Upstream header timeout",
+        };
       }
-      clearTimeout(followTimer);
-      if (
-        isMoviebox &&
-        i + 1 < maxProfiles &&
-        (followedRes.status === 403 || followedRes.status === 429)
-      ) {
-        void followedRes.body?.cancel().catch(() => {});
-        lastRes = followedRes;
+      clearTimeout(connectTimer);
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        void res.body?.cancel().catch(() => {});
+        if (!location) {
+          return { ok: false, status: 502, error: "Upstream redirect missing target" };
+        }
+        const nextUrl = new URL(location, currentUrl).toString();
+        const redirectCheck = await assertSafeUpstreamUrl(nextUrl);
+        if (redirectCheck.kind !== "http") {
+          return {
+            ok: false,
+            status: 400,
+            error: "Upstream redirect blocked by security policy",
+          };
+        }
+        currentUrl = redirectCheck.url;
+        res = null;
         continue;
       }
-      return { ok: true, res: followedRes };
+
+      break;
+    }
+
+    if (shouldRetryProfile) {
+      continue;
+    }
+    if (!res) {
+      return { ok: false, status: 502, error: "Too many upstream redirects" };
     }
 
     if (
@@ -324,8 +314,16 @@ export async function GET(req: NextRequest) {
   }
 
   const upstreamAbort = new AbortController();
+  const cleanupFns: Array<() => void> = [];
+  const cleanupAbort = () => {
+    while (cleanupFns.length > 0) {
+      const fn = cleanupFns.pop();
+      fn?.();
+    }
+  };
   const onClientAbort = () => upstreamAbort.abort();
   req.signal.addEventListener("abort", onClientAbort, { once: true });
+  cleanupFns.push(() => req.signal.removeEventListener("abort", onClientAbort));
 
   try {
     const fetched = await fetchUpstreamWithRedirects({
@@ -336,6 +334,7 @@ export async function GET(req: NextRequest) {
     });
 
     if (!fetched.ok) {
+      cleanupAbort();
       upstreamAbort.abort();
       slot.release();
       return NextResponse.json(
@@ -344,16 +343,18 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    return forwardUpstreamStream(
+    return await forwardUpstreamStream(
       fetched.res,
       payload.fn,
       upstreamAbort,
       slot.release,
-      req
+      req,
+      cleanupAbort
     );
   } catch {
+    cleanupAbort();
+    upstreamAbort.abort();
     slot.release();
-    req.signal.removeEventListener("abort", onClientAbort);
     return NextResponse.json(
       { error: "Upstream download stream failed" },
       { status: 502 }
@@ -361,13 +362,14 @@ export async function GET(req: NextRequest) {
   }
 }
 
-function forwardUpstreamStream(
+async function forwardUpstreamStream(
   upstreamRes: Response,
   filename: string,
   upstreamAbort: AbortController,
   releaseSlot: () => void,
-  req: NextRequest
-): NextResponse | Promise<NextResponse> {
+  req: NextRequest,
+  cleanupAbort: () => void
+): Promise<NextResponse> {
   const contentType = (
     upstreamRes.headers.get("content-type") || "application/octet-stream"
   ).toLowerCase();
@@ -376,7 +378,9 @@ function forwardUpstreamStream(
     contentType.includes("text/html") ||
     contentType.includes("application/xhtml+xml")
   ) {
+    cleanupAbort();
     upstreamAbort.abort();
+    void upstreamRes.body?.cancel().catch(() => {});
     releaseSlot();
     return NextResponse.json(
       { error: "Upstream returned HTML instead of a media stream" },
@@ -385,7 +389,9 @@ function forwardUpstreamStream(
   }
 
   if (!upstreamRes.ok || !upstreamRes.body) {
+    cleanupAbort();
     upstreamAbort.abort();
+    void upstreamRes.body?.cancel().catch(() => {});
     releaseSlot();
     return NextResponse.json(
       { error: `Upstream returned status ${upstreamRes.status}` },
@@ -415,16 +421,25 @@ function forwardUpstreamStream(
   });
   applySafeContentLengthHeader(outHeaders, safeLen);
 
-  if (status === 206 && safeLen) {
-    return upstreamRes.arrayBuffer().then((arr) => {
-      const smallBuf = new Uint8Array(arr);
+  if (status === 206 && safeLen && Number(safeLen) <= 4 * 1024 * 1024) {
+    try {
+      const smallBuf = new Uint8Array(await upstreamRes.arrayBuffer());
       applySafeContentLengthHeader(outHeaders, String(smallBuf.byteLength));
+      cleanupAbort();
       releaseSlot();
       return new NextResponse(smallBuf, {
         status: 206,
         headers: outHeaders,
       });
-    });
+    } catch {
+      cleanupAbort();
+      upstreamAbort.abort();
+      releaseSlot();
+      return NextResponse.json(
+        { error: "Upstream range read failed" },
+        { status: 502 }
+      );
+    }
   }
 
   const reader = upstreamRes.body.getReader();
@@ -433,6 +448,7 @@ function forwardUpstreamStream(
       try {
         const { done, value } = await reader.read();
         if (done) {
+          cleanupAbort();
           releaseSlot();
           controller.close();
           return;
@@ -441,27 +457,19 @@ function forwardUpstreamStream(
           controller.enqueue(value);
         }
       } catch (err) {
+        cleanupAbort();
         upstreamAbort.abort();
         releaseSlot();
         controller.error(err);
       }
     },
     cancel() {
+      cleanupAbort();
       upstreamAbort.abort();
       void reader.cancel().catch(() => {});
       releaseSlot();
     },
   });
-
-  req.signal.addEventListener(
-    "abort",
-    () => {
-      upstreamAbort.abort();
-      void reader.cancel().catch(() => {});
-      releaseSlot();
-    },
-    { once: true }
-  );
 
   return new NextResponse(stream, {
     status,

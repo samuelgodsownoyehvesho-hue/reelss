@@ -24,6 +24,7 @@ export interface DataSaverPlan {
   strategy: "passthrough" | "remux" | "transcode";
   format: DataSaverFormat;
   durationSeconds: number;
+  sourceResolution?: number;
   videoKbps: number;
   audioKbps: number;
   maxrateKbps: number;
@@ -144,13 +145,84 @@ export function getFfmpegPathOrNull(): string | null {
   return status.available ? status.path : null;
 }
 
+const FRAGMENTED_BRANDS = new Set(["iso5", "iso6", "dash", "msdh", "msix"]);
+
+/**
+ * Inspects initial bytes of an MP4 stream/file to detect fragmented MP4
+ * (`iso5`/`iso6`/`dash`/`moof`/`mvex` without standalone progressive `isom` seek tables).
+ * Stock mobile players often treat fragmented MP4 like an unseekable WebM stream.
+ */
+export function isFragmentedMp4Header(sample: Buffer | Uint8Array): boolean {
+  if (!sample || sample.byteLength < 12) return false;
+  const buf = Buffer.isBuffer(sample) ? sample : Buffer.from(sample);
+
+  let offset = 0;
+  while (offset + 8 <= buf.byteLength) {
+    let size = buf.readUInt32BE(offset);
+    const type = buf.toString("ascii", offset + 4, offset + 8);
+    let headerSize = 8;
+
+    if (size === 1 && offset + 16 <= buf.byteLength) {
+      const bigSize = Number(buf.readBigUInt64BE(offset + 8));
+      size = Number.isFinite(bigSize) && bigSize > 16 ? bigSize : 0;
+      headerSize = 16;
+    } else if (size === 0) {
+      size = buf.byteLength - offset;
+    }
+
+    if (size < 8) break;
+
+    if (type === "ftyp") {
+      const boxEnd = Math.min(buf.byteLength, offset + size);
+      if (offset + 12 <= boxEnd) {
+        const major = buf.toString("ascii", offset + 8, offset + 12);
+        if (FRAGMENTED_BRANDS.has(major)) {
+          return true;
+        }
+      }
+      for (let b = offset + 16; b + 4 <= boxEnd; b += 4) {
+        const compat = buf.toString("ascii", b, b + 4);
+        if (FRAGMENTED_BRANDS.has(compat)) {
+          return true;
+        }
+      }
+    }
+
+    if (type === "moof" || type === "styp" || type === "sidx") {
+      return true;
+    }
+
+    if (type === "moov") {
+      const moovEnd = Math.min(buf.byteLength, offset + size);
+      const moovSlice = buf.subarray(offset + headerSize, moovEnd);
+      if (moovSlice.includes(Buffer.from("mvex", "ascii"))) {
+        return true;
+      }
+      // Standard moov with no mvex seen -> progressive MP4 unless truncated later
+      return false;
+    }
+
+    if (offset + size <= offset) break;
+    offset += size;
+  }
+
+  // Fallback ASCII scan for truncated probe buffers inside nested headers
+  if (buf.includes(Buffer.from("moof", "ascii")) || buf.includes(Buffer.from("mvex", "ascii"))) {
+    return true;
+  }
+
+  return false;
+}
+
 export function computeDataSaver360Plan(options: {
   durationSeconds?: number | null;
   format: DataSaverFormat;
+  sourceResolution?: number | null;
   direct360Stream?: {
     size: number;
     codec: string;
     isMp4: boolean;
+    isFragmented?: boolean;
   } | null;
 }): DataSaverPlan {
   const durationSeconds =
@@ -163,7 +235,7 @@ export function computeDataSaver360Plan(options: {
   const s360 = options.direct360Stream;
   if (s360 && s360.size > 0 && s360.size <= STRICT_DATA_SAVER_MAX_BYTES) {
     const isH264 = s360.codec.toUpperCase() === "H264";
-    if (options.format === "mp4" && s360.isMp4 && isH264) {
+    if (options.format === "mp4" && s360.isMp4 && isH264 && !s360.isFragmented) {
       return {
         strategy: "passthrough",
         format: options.format,
@@ -177,7 +249,7 @@ export function computeDataSaver360Plan(options: {
       };
     }
 
-    if (s360.isMp4 && s360.size <= MAX_MKV_REMUX_SOURCE_BYTES) {
+    if (s360.isMp4 && isH264 && s360.size <= MAX_MKV_REMUX_SOURCE_BYTES) {
       return {
         strategy: "remux",
         format: options.format,
@@ -213,10 +285,18 @@ export function computeDataSaver360Plan(options: {
     Math.round(((videoKbps + audioKbps) * 1000 * durationSeconds) / 8 * 1.04)
   );
 
+  const sourceResolution =
+    options.sourceResolution && options.sourceResolution > 0
+      ? options.sourceResolution
+      : options.direct360Stream
+        ? 360
+        : undefined;
+
   return {
     strategy: "transcode",
     format: options.format,
     durationSeconds,
+    sourceResolution,
     videoKbps,
     audioKbps,
     maxrateKbps,
@@ -230,6 +310,8 @@ export function buildFfmpegDataSaverArgs(options: {
   inputUrl: string;
   headersRaw?: string;
   plan: DataSaverPlan;
+  outputPath?: string;
+  progressPipe?: boolean;
 }): string[] {
   const args: string[] = [
     "-hide_banner",
@@ -237,6 +319,14 @@ export function buildFfmpegDataSaverArgs(options: {
     "error",
     "-nostdin",
   ];
+
+  if (options.outputPath) {
+    args.push("-y");
+  }
+
+  if (options.progressPipe && options.outputPath) {
+    args.push("-progress", "pipe:1");
+  }
 
   const isPipeInput = options.inputUrl === "pipe:0";
 
@@ -257,26 +347,32 @@ export function buildFfmpegDataSaverArgs(options: {
 
   args.push("-i", options.inputUrl);
 
+  // Strip non-AV tracks (e.g. MovieBox bin_data), subtitles, and broken chapters so stock mobile players parse cleanly
+  args.push("-map", "0:v:0", "-map", "0:a:0?", "-dn", "-sn", "-map_chapters", "-1");
+
   if (options.plan.strategy === "remux") {
     args.push("-threads", "0", "-c", "copy");
   } else {
+    const alreadyAtOrBelow360 =
+      typeof options.plan.sourceResolution === "number" &&
+      options.plan.sourceResolution > 0 &&
+      options.plan.sourceResolution <= 360;
+
+    if (!alreadyAtOrBelow360) {
+      args.push("-vf", "scale=-2:360:flags=fast_bilinear");
+    }
+
     args.push(
-      "-map",
-      "0:v:0",
-      "-map",
-      "0:a:0?",
-      "-vf",
-      "scale=-2:360:flags=fast_bilinear",
       "-c:v",
       "libx264",
       "-preset",
       "ultrafast",
       "-tune",
-      "zerolatency",
+      "fastdecode",
       "-g",
-      "48",
+      "96",
       "-keyint_min",
-      "24",
+      "48",
       "-sc_threshold",
       "0",
       "-pix_fmt",
@@ -291,6 +387,8 @@ export function buildFfmpegDataSaverArgs(options: {
       "0",
       "-c:a",
       "aac",
+      "-ar",
+      "44100",
       "-b:a",
       `${options.plan.audioKbps}k`,
       "-ac",
@@ -300,8 +398,12 @@ export function buildFfmpegDataSaverArgs(options: {
 
   args.push("-fs", String(HARD_FFMPEG_FS_CAP_BYTES));
 
+  const target = options.outputPath || "pipe:1";
   if (options.plan.format === "mkv") {
-    args.push("-f", "matroska", "pipe:1");
+    args.push("-f", "matroska", target);
+  } else if (options.outputPath) {
+    // Progressive standard ISO MP4 (`isom` with moov + seek tables at byte ~36) for full mobile & desktop player compatibility
+    args.push("-f", "mp4", "-movflags", "+faststart", target);
   } else {
     args.push(
       "-f",
@@ -360,15 +462,16 @@ export function selectSourceForDataSaver360<T extends DataSaverCandidateLink>(
     };
   }
 
-  // 2. Otherwise pick best source to downscale cleanly: 480p first, then 720p, then lowest >= 360p, then any
+  // 2. Otherwise pick smallest direct source first (360p -> 480p -> 720p -> 1080p) so encoding & download are as fast as possible
   const rank = (l: T): number => {
     let score = 0;
     if (l.direct) score += 1000;
-    if (l.resolution === 480) score += 500;
+    if (l.resolution === 360) score += 650;
+    else if (l.resolution > 0 && l.resolution < 360) score += 600;
+    else if (l.resolution === 480) score += 500;
     else if (l.resolution === 720) score += 400;
-    else if (l.resolution === 360) score += 300;
     else if (l.resolution === 1080) score += 200;
-    else if (l.resolution > 0) score += 100 - Math.abs(480 - l.resolution) / 20;
+    else if (l.resolution > 0) score += 100 - Math.abs(360 - l.resolution) / 20;
     return score;
   };
 

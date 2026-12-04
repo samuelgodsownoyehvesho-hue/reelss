@@ -1,0 +1,16 @@
+{
+  "name": "Reel MovieBox",
+  "version": "1.0.0",
+  "package": "com.reel.moviebox.apk",
+  "minSdkVersion": 26,
+  "targetSdkVersion": 34,
+  "fileSize": "18.4 MB",
+  "downloadUrl": "./Reel-MovieBox-v1.0.0.apk",
+  "checksum": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "features": [
+    "VLC-grade universal codec player",
+    "Offline video encoding (< 200 MB Data Saver)",
+    "Hierarchical Downloads Vault (Series / Season / Episode)",
+    "Ad-free playback & host failover"
+  ]
+}
