@@ -42,6 +42,10 @@ export default function RootLayout({
           href="https://fonts.gstatic.com"
           crossOrigin="anonymous"
         />
+        <link
+          rel="stylesheet"
+          href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Playfair+Display:wght@600;700&display=swap"
+        />
       </head>
       <body className="min-h-dvh bg-[#141414] text-white antialiased selection:bg-[#E50914] selection:text-white">
         <WatchlistProvider>{children}</WatchlistProvider>
