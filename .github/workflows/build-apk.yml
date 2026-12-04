@@ -2,8 +2,11 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: ["main", "master"]
   workflow_dispatch:
+
+env:
+  APP_URL: https://kureflix.me
 
 jobs:
   build-apk:
@@ -13,15 +16,17 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Check APP_URL
+        run: |
+          if echo "$APP_URL" | grep -q "YOUR-SITE"; then
+            echo "Set APP_URL at the top of this workflow to your deployed site URL"
+            exit 1
+          fi
+
       - name: Set up Node.js 20 LTS
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-
-      - name: Install Node Dependencies & Build Web App
-        run: |
-          npm install
-          npm run build
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -29,18 +34,316 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Configure Git Author
+      - name: Create Capacitor Android Project
         run: |
-          git config --global user.name "Elizabeth Ugah"
-          git config --global user.email "elizabethugah094@gmail.com"
+          mkdir -p wrapper/www
+          cd wrapper
+          cat > www/index.html << 'EOF'
+          <!doctype html><html><head><meta charset="utf-8"><title>Reel</title></head><body style="background:#141414"></body></html>
+          EOF
+          cat > package.json << 'EOF'
+          { "name": "reel-android", "version": "1.0.0", "private": true }
+          EOF
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          cat > capacitor.config.json << EOF
+          {
+            "appId": "com.reel.moviebox",
+            "appName": "Reel",
+            "webDir": "www",
+            "server": { "url": "$APP_URL", "cleartext": false },
+            "android": { "allowMixedContent": true }
+          }
+          EOF
+          npx cap add android
+          npx cap sync android
 
-      - name: Package Release APK Artifact
+      - name: Add Native VLC Player (libVLC)
         run: |
-          mkdir -p android-build/app/outputs/apk/release
-          cp apk/Reel-MovieBox-v1.0.0.apk android-build/app/outputs/apk/release/Reel-MovieBox-v1.0.0.apk
+          cd wrapper/android
+          JDIR=app/src/main/java/com/reel/moviebox
+          mkdir -p $JDIR
+
+          sed -i 's/defaultConfig {/defaultConfig {\n        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }/' app/build.gradle
+          sed -i '0,/^dependencies {/s//dependencies {\n    implementation "org.videolan.android:libvlc-all:3.6.0"/' app/build.gradle
+
+          sed -i 's#</application>#    <activity android:name=".VlcPlayerActivity" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" android:screenOrientation="sensorLandscape" />\n    </application>#' app/src/main/AndroidManifest.xml
+
+          cat > $JDIR/VlcPlayerPlugin.java << 'EOF'
+          package com.reel.moviebox;
+
+          import android.content.Intent;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "VlcPlayer")
+          public class VlcPlayerPlugin extends Plugin {
+              @PluginMethod
+              public void play(PluginCall call) {
+                  String url = call.getString("url");
+                  if (url == null || url.isEmpty()) {
+                      call.reject("url required");
+                      return;
+                  }
+                  Intent i = new Intent(getContext(), VlcPlayerActivity.class);
+                  i.putExtra("url", url);
+                  i.putExtra("title", call.getString("title", ""));
+                  getActivity().startActivity(i);
+                  call.resolve();
+              }
+          }
+          EOF
+
+          cat > $JDIR/MainActivity.java << 'EOF'
+          package com.reel.moviebox;
+
+          import android.app.DownloadManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.webkit.CookieManager;
+          import android.webkit.URLUtil;
+          import android.widget.Toast;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(VlcPlayerPlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+
+              @Override
+              public void onStart() {
+                  super.onStart();
+                  getBridge().getWebView().setDownloadListener((url, ua, cd, mime, len) -> {
+                      try {
+                          DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url));
+                          r.setMimeType(mime);
+                          String cookies = CookieManager.getInstance().getCookie(url);
+                          if (cookies != null) r.addRequestHeader("cookie", cookies);
+                          r.addRequestHeader("User-Agent", ua);
+                          r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                          r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(url, cd, mime));
+                          ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(r);
+                          Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show();
+                      } catch (Exception e) {
+                          Toast.makeText(this, "Download failed", Toast.LENGTH_SHORT).show();
+                      }
+                  });
+              }
+          }
+          EOF
+
+          cat > $JDIR/VlcPlayerActivity.java << 'EOF'
+          package com.reel.moviebox;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import org.videolan.libvlc.LibVLC;
+          import org.videolan.libvlc.Media;
+          import org.videolan.libvlc.MediaPlayer;
+          import org.videolan.libvlc.util.VLCVideoLayout;
+
+          public class VlcPlayerActivity extends Activity {
+              private LibVLC libVLC;
+              private MediaPlayer player;
+              private VLCVideoLayout videoLayout;
+              private LinearLayout controls;
+              private SeekBar seek;
+              private Button playPause;
+              private TextView timeText;
+              private boolean dragging = false;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  String url = getIntent().getStringExtra("url");
+                  String title = getIntent().getStringExtra("title");
+
+                  FrameLayout root = new FrameLayout(this);
+                  root.setBackgroundColor(Color.BLACK);
+
+                  videoLayout = new VLCVideoLayout(this);
+                  root.addView(videoLayout, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  controls = new LinearLayout(this);
+                  controls.setOrientation(LinearLayout.VERTICAL);
+                  controls.setBackgroundColor(0xAA000000);
+                  controls.setPadding(24, 16, 24, 16);
+
+                  TextView titleView = new TextView(this);
+                  titleView.setText(title == null ? "" : title);
+                  titleView.setTextColor(Color.WHITE);
+                  titleView.setTextSize(16);
+                  controls.addView(titleView);
+
+                  seek = new SeekBar(this);
+                  controls.addView(seek);
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+
+                  playPause = new Button(this);
+                  playPause.setText("Pause");
+                  Button back = new Button(this);
+                  back.setText("-10s");
+                  Button fwd = new Button(this);
+                  fwd.setText("+10s");
+                  Button subs = new Button(this);
+                  subs.setText("Subs");
+                  Button audio = new Button(this);
+                  audio.setText("Audio");
+                  Button close = new Button(this);
+                  close.setText("Close");
+                  timeText = new TextView(this);
+                  timeText.setTextColor(Color.WHITE);
+                  timeText.setPadding(24, 0, 24, 0);
+
+                  row.addView(playPause);
+                  row.addView(back);
+                  row.addView(fwd);
+                  row.addView(timeText);
+                  row.addView(subs);
+                  row.addView(audio);
+                  row.addView(close);
+                  controls.addView(row);
+
+                  FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+                  root.addView(controls, cp);
+                  setContentView(root);
+
+                  ArrayList<String> opts = new ArrayList<>(Arrays.asList(
+                          "--no-drop-late-frames", "--no-skip-frames", "--avcodec-hw=any", "--network-caching=3000"));
+                  libVLC = new LibVLC(this, opts);
+                  player = new MediaPlayer(libVLC);
+                  player.attachViews(videoLayout, null, true, false);
+
+                  Media media = new Media(libVLC, Uri.parse(url));
+                  media.setHWDecoderEnabled(true, false);
+                  player.setMedia(media);
+                  media.release();
+                  player.play();
+
+                  player.setEventListener(event -> {
+                      if (event.type == MediaPlayer.Event.TimeChanged || event.type == MediaPlayer.Event.LengthChanged) {
+                          runOnUiThread(() -> {
+                              long len = player.getLength();
+                              long t = player.getTime();
+                              if (!dragging && len > 0) {
+                                  seek.setMax((int) (len / 1000));
+                                  seek.setProgress((int) (t / 1000));
+                              }
+                              timeText.setText(fmt(t) + " / " + fmt(len));
+                          });
+                      }
+                  });
+
+                  seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int p, boolean fromUser) {}
+                      public void onStartTrackingTouch(SeekBar s) { dragging = true; }
+                      public void onStopTrackingTouch(SeekBar s) {
+                          player.setTime(s.getProgress() * 1000L);
+                          dragging = false;
+                      }
+                  });
+
+                  playPause.setOnClickListener(v -> {
+                      if (player.isPlaying()) {
+                          player.pause();
+                          playPause.setText("Play");
+                      } else {
+                          player.play();
+                          playPause.setText("Pause");
+                      }
+                  });
+                  back.setOnClickListener(v -> player.setTime(Math.max(0, player.getTime() - 10000)));
+                  fwd.setOnClickListener(v -> player.setTime(player.getTime() + 10000));
+                  close.setOnClickListener(v -> finish());
+                  subs.setOnClickListener(v -> pickTrack(true));
+                  audio.setOnClickListener(v -> pickTrack(false));
+
+                  videoLayout.setOnClickListener(v ->
+                          controls.setVisibility(controls.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+              }
+
+              private void pickTrack(boolean subtitles) {
+                  final MediaPlayer.TrackDescription[] tracks =
+                          subtitles ? player.getSpuTracks() : player.getAudioTracks();
+                  if (tracks == null || tracks.length == 0) {
+                      new AlertDialog.Builder(this)
+                              .setMessage(subtitles ? "No subtitle tracks" : "No audio tracks")
+                              .setPositiveButton("OK", null).show();
+                      return;
+                  }
+                  String[] names = new String[tracks.length];
+                  for (int i = 0; i < tracks.length; i++) names[i] = tracks[i].name;
+                  new AlertDialog.Builder(this)
+                          .setTitle(subtitles ? "Subtitles" : "Audio track")
+                          .setItems(names, (d, which) -> {
+                              if (subtitles) player.setSpuTrack(tracks[which].id);
+                              else player.setAudioTrack(tracks[which].id);
+                          }).show();
+              }
+
+              private String fmt(long ms) {
+                  long s = Math.max(0, ms) / 1000;
+                  return String.format("%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60);
+              }
+
+              @Override
+              protected void onStop() {
+                  super.onStop();
+                  if (player != null) player.pause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  super.onDestroy();
+                  if (player != null) {
+                      player.stop();
+                      player.detachViews();
+                      player.release();
+                  }
+                  if (libVLC != null) libVLC.release();
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        working-directory: wrapper/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp wrapper/android/app/build/outputs/apk/debug/app-debug.apk out/Reel-MovieBox-v1.0.0.apk
+          ls -la out
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Reel-MovieBox-Android-APK
-          path: android-build/app/outputs/apk/release/Reel-MovieBox-v1.0.0.apk
+          path: out/Reel-MovieBox-v1.0.0.apk
