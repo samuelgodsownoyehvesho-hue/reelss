@@ -47,10 +47,9 @@ class LibVlcEngine(
         player.setEventListener { event ->
             when (event.type) {
                 MediaPlayer.Event.Buffering -> {
-                    val buffering = event.buffering < 99.5f
                     onStateChanged(
                         player.isPlaying,
-                        buffering,
+                        event.buffering < 99.5f,
                         player.time,
                         lastDurationMs
                     )
@@ -59,7 +58,6 @@ class LibVlcEngine(
                 MediaPlayer.Event.Playing -> {
                     lastDurationMs = player.length.coerceAtLeast(0L)
                     publishTracks(player)
-
                     onStateChanged(
                         true,
                         false,
@@ -121,19 +119,14 @@ class LibVlcEngine(
         attachedLayout = layout
 
         mediaPlayer?.let { player ->
-            runCatching {
-                player.detachViews()
-            }
-
+            runCatching { player.detachViews() }
             player.attachViews(layout, null, false, false)
         }
     }
 
     fun detachVideoLayout() {
         mediaPlayer?.let { player ->
-            runCatching {
-                player.detachViews()
-            }
+            runCatching { player.detachViews() }
         }
 
         attachedLayout = null
@@ -183,18 +176,18 @@ class LibVlcEngine(
         }
     }
 
+    /**
+     * Attach an external subtitle using the LibVLC 3.x
+     * subtitle slave type.
+     */
     fun attachExternalSubtitle(uri: Uri) {
         val player = mediaPlayer ?: return
 
         runCatching {
-            player.addSlave(
-                MediaPlayer.Slave.Type.Subtitle,
-                uri,
-                true
-            )
-        }.onFailure {
+            player.addSlave(0, uri, true)
+        }.onFailure { error ->
             onError(
-                "Unable to load external subtitles: ${it.message}"
+                "Unable to load external subtitles: ${error.message}"
             )
         }
     }
@@ -239,9 +232,7 @@ class LibVlcEngine(
         mediaPlayer = null
 
         libVlc?.let { vlc ->
-            runCatching {
-                vlc.release()
-            }
+            runCatching { vlc.release() }
         }
 
         libVlc = null
@@ -251,9 +242,7 @@ class LibVlcEngine(
 
     private fun closePfd() {
         activePfd?.let { pfd ->
-            runCatching {
-                pfd.close()
-            }
+            runCatching { pfd.close() }
         }
 
         activePfd = null
