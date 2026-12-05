@@ -17,6 +17,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -57,6 +58,16 @@ fun ReelNavHost(startTab: String? = null) {
 
     val showBottomBar = BottomTab.entries.any { it.route == currentRoute }
     val startDestination = if (startTab == "downloads") BottomTab.DOWNLOADS.route else BottomTab.HOME.route
+
+    LaunchedEffect(startTab) {
+        if (startTab == "downloads" && currentRoute != BottomTab.DOWNLOADS.route) {
+            navController.navigate(BottomTab.DOWNLOADS.route) {
+                popUpTo(BottomTab.HOME.route) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+    }
 
     fun navigateToDetail(type: String, id: String) {
         navController.navigate("detail/$type/${Uri.encode(id)}")

@@ -56,9 +56,10 @@ fun SettingsScreen(
     val settings by viewModel.settings.collectAsState()
     val healthStatus by viewModel.healthStatus.collectAsState()
     var urlInput by remember { mutableStateOf(settings.backendBaseUrl) }
+    var hasEditedUrl by remember { mutableStateOf(false) }
 
     LaunchedEffect(settings.backendBaseUrl) {
-        if (urlInput.isBlank()) urlInput = settings.backendBaseUrl
+        if (!hasEditedUrl) urlInput = settings.backendBaseUrl
     }
 
     Column(
@@ -83,7 +84,10 @@ fun SettingsScreen(
                 Text("Reel Backend Server", style = MaterialTheme.typography.titleMedium, color = Color.White)
                 OutlinedTextField(
                     value = urlInput,
-                    onValueChange = { urlInput = it },
+                    onValueChange = {
+                        urlInput = it
+                        hasEditedUrl = true
+                    },
                     label = { Text("Server URL") },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -96,7 +100,10 @@ fun SettingsScreen(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
-                        onClick = { viewModel.updateBackendUrl(urlInput) },
+                        onClick = {
+                            hasEditedUrl = false
+                            viewModel.updateBackendUrl(urlInput)
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = ReelRed),
                         modifier = Modifier.weight(1f)
                     ) {

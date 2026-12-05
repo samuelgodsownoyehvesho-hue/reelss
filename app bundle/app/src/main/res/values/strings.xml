@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Reel</string>
+    <string name="download_channel_name">Offline Downloads</string>
+    <string name="download_channel_description">Shows active movie and TV episode download progress</string>
+</resources>

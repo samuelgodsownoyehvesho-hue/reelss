@@ -33,10 +33,12 @@ class ExoPlayerEngine(
     private val appContext = context.applicationContext
     private val trackSelector = DefaultTrackSelector(appContext)
     private var mediaSession: MediaSession? = null
+    private var activeSignCookie: String = ""
+
+    private val httpFactory: OkHttpDataSource.Factory = OkHttpDataSource.Factory(okHttpClient)
+        .setUserAgent("ReelAndroid/1.0")
 
     val player: ExoPlayer = run {
-        val httpFactory = OkHttpDataSource.Factory(okHttpClient)
-            .setUserAgent("ReelAndroid/1.0")
         val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val renderersFactory = DefaultRenderersFactory(appContext)
@@ -103,8 +105,13 @@ class ExoPlayerEngine(
         uriString: String,
         startPositionMs: Long,
         speed: Float,
-        externalSubtitleUri: Uri?
+        externalSubtitleUri: Uri?,
+        signCookie: String = ""
     ) {
+        activeSignCookie = signCookie
+        httpFactory.setDefaultRequestProperties(
+            if (signCookie.isNotBlank()) mapOf("Cookie" to signCookie) else emptyMap()
+        )
         val builder = MediaItem.Builder().setUri(Uri.parse(uriString))
         if (externalSubtitleUri != null) {
             val mimeType = detectSubtitleMime(externalSubtitleUri.toString())
@@ -131,7 +138,7 @@ class ExoPlayerEngine(
         val currentPos = player.currentPosition
         val currentSpeed = player.playbackParameters.speed
         val currentUri = player.currentMediaItem?.localConfiguration?.uri?.toString() ?: return
-        load(currentUri, currentPos, currentSpeed, uri)
+        load(currentUri, currentPos, currentSpeed, uri, activeSignCookie)
     }
 
     fun selectAudioTrack(option: MediaTrackOption) {

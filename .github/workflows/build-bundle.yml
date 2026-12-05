@@ -21,6 +21,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify Android project structure
+        working-directory: app bundle
+        run: |
+          REQUIRED_FILES=(
+            "settings.gradle.kts"
+            "build.gradle.kts"
+            "gradle.properties"
+            "gradle/wrapper/gradle-wrapper.properties"
+            "app/build.gradle.kts"
+            "app/proguard-rules.pro"
+            "app/src/main/AndroidManifest.xml"
+            "app/src/main/res/values/strings.xml"
+            "app/src/main/res/values/themes.xml"
+            "app/src/main/res/xml/file_paths.xml"
+            "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"
+          )
+          missing=0
+          for f in "${REQUIRED_FILES[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing required Android build file: app bundle/$f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Push all files inside 'app bundle/' before running the Android App Bundle workflow."
+            exit 1
+          fi
+
       - name: Set up Node.js 20 LTS (without npm lockfile requirement)
         uses: actions/setup-node@v4
         with:
@@ -72,7 +100,7 @@ jobs:
         working-directory: app bundle
         run: gradle bundleRelease --no-daemon
 
-      - name: Verify Bundle Output
+      - name: Verify Bundle Output (.aab only)
         working-directory: app bundle
         run: |
           ls -lh app/build/outputs/bundle/release/

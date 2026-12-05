@@ -116,7 +116,13 @@ class PlayerViewModel @Inject constructor(
                     errorMessage = null
                 )
             }
-            loadOnActiveEngine(chosenEngine, request.streamUrl, resumeMs, settings.defaultPlaybackSpeed)
+            loadOnActiveEngine(
+                chosenEngine,
+                request.streamUrl,
+                resumeMs,
+                settings.defaultPlaybackSpeed,
+                request.signCookie
+            )
             startProgressTicker()
         }
     }
@@ -125,11 +131,12 @@ class PlayerViewModel @Inject constructor(
         engine: ActivePlaybackEngine,
         url: String,
         startMs: Long,
-        speed: Float
+        speed: Float,
+        signCookie: String = ""
     ) {
         if (engine == ActivePlaybackEngine.EXOPLAYER) {
             vlcEngine.pause()
-            exoEngine.load(url, startMs, speed, externalSubUri)
+            exoEngine.load(url, startMs, speed, externalSubUri, signCookie)
         } else {
             exoEngine.pause()
             vlcEngine.load(url, startMs, speed, externalSubUri)
@@ -149,7 +156,7 @@ class PlayerViewModel @Inject constructor(
                 subtitleTracks = emptyList()
             )
         }
-        loadOnActiveEngine(target, req.streamUrl, currentPos, speed)
+        loadOnActiveEngine(target, req.streamUrl, currentPos, speed, req.signCookie)
     }
 
     fun togglePlayPause() {
@@ -260,7 +267,7 @@ class PlayerViewModel @Inject constructor(
         val req = currentRequest ?: return
         val engine = _uiState.value.activeEngine
         _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-        loadOnActiveEngine(engine, req.streamUrl, currentPositionMs(), _uiState.value.playbackSpeed)
+        loadOnActiveEngine(engine, req.streamUrl, currentPositionMs(), _uiState.value.playbackSpeed, req.signCookie)
     }
 
     fun persistProgressNow() {

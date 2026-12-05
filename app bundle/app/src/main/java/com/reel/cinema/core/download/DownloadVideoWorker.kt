@@ -44,8 +44,9 @@ class DownloadVideoWorker @AssistedInject constructor(
         val notificationId = abs(downloadId.hashCode()).coerceAtLeast(1001)
 
         val partialDir = File(applicationContext.filesDir, "partial").apply { mkdirs() }
+        val safePartName = downloadId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val partialFile = File(
-            entity.partialFilePath ?: File(partialDir, "${downloadId.replace(":", "_")}.part").absolutePath
+            entity.partialFilePath ?: File(partialDir, "$safePartName.part").absolutePath
         )
 
         val displayTitle = if (entity.mediaType == "tv") {

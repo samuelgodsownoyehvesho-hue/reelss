@@ -17,16 +17,26 @@ class DynamicBaseUrlInterceptor @Inject constructor(
     @Volatile
     private var cachedBaseUrl: String = BuildConfig.DEFAULT_BACKEND_URL.trimEnd('/')
 
+    @Volatile
+    private var initializedFromPrefs: Boolean = false
+
     fun updateCachedBaseUrl(url: String) {
         cachedBaseUrl = AppPreferences.normalizeBackendUrl(url)
+        initializedFromPrefs = true
     }
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
-        val configured = runCatching {
-            runBlocking { appPreferences.getBackendBaseUrl() }
-        }.getOrDefault(cachedBaseUrl)
-        cachedBaseUrl = configured
+        val configured = if (initializedFromPrefs) {
+            cachedBaseUrl
+        } else {
+            val loaded = runCatching {
+                runBlocking { appPreferences.getBackendBaseUrl() }
+            }.getOrDefault(cachedBaseUrl)
+            cachedBaseUrl = loaded
+            initializedFromPrefs = true
+            loaded
+        }
 
         val targetHttpUrl = configured.toHttpUrlOrNull()
         val defaultHost = BuildConfig.DEFAULT_BACKEND_URL.toHttpUrlOrNull()?.host
