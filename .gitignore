@@ -14,3 +14,9 @@ reel.db*
 *.db-shm
 .playwright-cli/
 data/
+app bundle/.gradle/
+app bundle/app/build/
+app bundle/local.properties
+app bundle/keystore.properties
+*.jks
+*.keystore

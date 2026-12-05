@@ -1,0 +1,222 @@
+package com.reel.cinema.core.repository
+
+import com.reel.cinema.core.database.CachedCatalogDao
+import com.reel.cinema.core.database.CachedCatalogEntity
+import com.reel.cinema.core.database.WatchHistoryDao
+import com.reel.cinema.core.database.WatchHistoryEntity
+import com.reel.cinema.core.datastore.AppPreferences
+import com.reel.cinema.core.network.CompleteSeriesResponse
+import com.reel.cinema.core.network.EpisodeDto
+import com.reel.cinema.core.network.GenreCatalogResponse
+import com.reel.cinema.core.network.HealthResponse
+import com.reel.cinema.core.network.HomeCatalogResponse
+import com.reel.cinema.core.network.MovieboxResolveResponse
+import com.reel.cinema.core.network.ProgressPostRequest
+import com.reel.cinema.core.network.ReelApiService
+import com.reel.cinema.core.network.SearchResultDto
+import com.reel.cinema.core.network.TitleDetailDto
+import com.reel.cinema.core.network.TitleMetaPayload
+import com.reel.cinema.core.network.WatchlistItemDto
+import com.reel.cinema.core.network.WatchlistRequest
+import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class ReelRepository @Inject constructor(
+    private val api: ReelApiService,
+    private val appPreferences: AppPreferences,
+    private val watchHistoryDao: WatchHistoryDao,
+    private val cachedCatalogDao: CachedCatalogDao,
+    private val json: Json
+) {
+    suspend fun fetchHomeCatalog(forceRefresh: Boolean = false): Result<HomeCatalogResponse> {
+        return runCatching {
+            val remote = api.getHomeCatalog(refresh = if (forceRefresh) "1" else null)
+            cachedCatalogDao.upsert(
+                CachedCatalogEntity(
+                    cacheKey = "home",
+                    jsonPayload = json.encodeToString(remote)
+                )
+            )
+            remote
+        }.recoverCatching { err ->
+            val cached = cachedCatalogDao.getByKey("home")
+                ?: throw err
+            json.decodeFromString<HomeCatalogResponse>(cached.jsonPayload)
+        }
+    }
+
+    suspend fun fetchGenreCatalog(
+        genreSlug: String,
+        forceRefresh: Boolean = false
+    ): Result<GenreCatalogResponse> {
+        val cacheKey = "genre:$genreSlug"
+        return runCatching {
+            val remote = api.getGenreCatalog(
+                genre = genreSlug,
+                refresh = if (forceRefresh) "1" else null
+            )
+            cachedCatalogDao.upsert(
+                CachedCatalogEntity(
+                    cacheKey = cacheKey,
+                    jsonPayload = json.encodeToString(remote)
+                )
+            )
+            remote
+        }.recoverCatching { err ->
+            val cached = cachedCatalogDao.getByKey(cacheKey)
+                ?: throw err
+            json.decodeFromString<GenreCatalogResponse>(cached.jsonPayload)
+        }
+    }
+
+    suspend fun fetchTitleDetail(type: String, id: String): Result<TitleDetailDto> = runCatching {
+        val res = api.getTitleDetail(type = type, id = id)
+        res.detail ?: error(res.error ?: "Title details unavailable")
+    }
+
+    suspend fun search(query: String): Result<List<SearchResultDto>> = runCatching {
+        if (query.isBlank()) return@runCatching emptyList()
+        api.searchTitles(query.trim()).results
+    }
+
+    suspend fun fetchCompleteSeries(
+        id: String,
+        title: String? = null,
+        year: String? = null,
+        imdbId: String? = null
+    ): Result<CompleteSeriesResponse> = runCatching {
+        api.getCompleteSeries(id = id, title = title, year = year, imdbId = imdbId)
+    }
+
+    suspend fun fetchSeasonEpisodes(id: String, season: Int): Result<List<EpisodeDto>> = runCatching {
+        api.getSeasonEpisodes(id = id, season = season).episodes
+    }
+
+    suspend fun resolvePlayableLinks(
+        type: String,
+        id: String,
+        title: String?,
+        year: String?,
+        season: Int?,
+        episode: Int?,
+        allow4k: Boolean = false,
+        forceRefresh: Boolean = false
+    ): Result<MovieboxResolveResponse> = runCatching {
+        api.resolveMovieboxLinks(
+            type = type,
+            id = id,
+            title = title,
+            year = year,
+            season = if (type == "tv") season else null,
+            episode = if (type == "tv") episode else null,
+            allow4k = if (allow4k) "1" else "0",
+            refresh = if (forceRefresh) "1" else null
+        )
+    }
+
+    suspend fun getWatchlist(): List<WatchlistItemDto> {
+        val deviceId = appPreferences.getOrCreateDeviceId()
+        return runCatching { api.getWatchlist(deviceId).items }.getOrDefault(emptyList())
+    }
+
+    suspend fun setWatchlistSaved(detail: TitleDetailDto, saved: Boolean): Boolean {
+        val numericId = detail.id.toLongOrNull() ?: return false
+        val deviceId = appPreferences.getOrCreateDeviceId()
+        return runCatching {
+            if (saved) {
+                api.addToWatchlist(
+                    WatchlistRequest(
+                        deviceId = deviceId,
+                        tmdbId = numericId,
+                        type = detail.type,
+                        titleMeta = TitleMetaPayload(
+                            title = detail.title,
+                            year = detail.year,
+                            runtime = detail.runtime,
+                            rating = detail.rating,
+                            overview = detail.overview,
+                            backdrop = detail.backdrop,
+                            poster = detail.poster,
+                            imdbId = detail.imdbId
+                        )
+                    )
+                ).saved
+            } else {
+                api.removeFromWatchlist(deviceId, numericId, detail.type).removed
+            }
+        }.getOrDefault(false)
+    }
+
+    fun observeLocalWatchHistory(): Flow<List<WatchHistoryEntity>> =
+        watchHistoryDao.observeRecentHistory()
+
+    suspend fun getResumePositionMs(historyKey: String): Long {
+        return watchHistoryDao.getByKey(historyKey)?.positionMs ?: 0L
+    }
+
+    suspend fun savePlaybackProgress(
+        historyKey: String,
+        titleId: String,
+        mediaType: String,
+        title: String,
+        posterUrl: String?,
+        season: Int,
+        episode: Int,
+        positionMs: Long,
+        durationMs: Long,
+        localUri: String?
+    ) {
+        watchHistoryDao.upsert(
+            WatchHistoryEntity(
+                historyKey = historyKey,
+                titleId = titleId,
+                mediaType = mediaType,
+                title = title,
+                posterUrl = posterUrl,
+                seasonNumber = season,
+                episodeNumber = episode,
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = durationMs.coerceAtLeast(0L),
+                localUri = localUri,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+
+        val numericId = titleId.toLongOrNull() ?: return
+        val deviceId = appPreferences.getOrCreateDeviceId()
+        runCatching {
+            api.saveProgress(
+                ProgressPostRequest(
+                    deviceId = deviceId,
+                    tmdbId = numericId,
+                    type = mediaType,
+                    season = if (mediaType == "tv") season.coerceAtLeast(1) else 0,
+                    episode = if (mediaType == "tv") episode.coerceAtLeast(1) else 0,
+                    seconds = (positionMs / 1000L).toInt().coerceAtLeast(0),
+                    duration = (durationMs / 1000L).toInt().coerceAtLeast(0),
+                    titleMeta = TitleMetaPayload(
+                        title = title,
+                        poster = posterUrl
+                    )
+                )
+            )
+        }
+    }
+
+    suspend fun checkServerHealth(): Result<HealthResponse> = runCatching {
+        api.getHealth()
+    }
+
+    suspend fun resolveAbsoluteUrl(relativeOrAbsolute: String): String {
+        if (relativeOrAbsolute.startsWith("http://") || relativeOrAbsolute.startsWith("https://")) {
+            return relativeOrAbsolute
+        }
+        val base = appPreferences.getBackendBaseUrl().trimEnd('/')
+        val path = if (relativeOrAbsolute.startsWith("/")) relativeOrAbsolute else "/$relativeOrAbsolute"
+        return "$base$path"
+    }
+}

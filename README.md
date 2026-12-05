@@ -1,128 +1,117 @@
-# Reel — MovieBox Android APK & Cinema Streamer
+# Reel — Native Android Movie & TV App + Cinema Web Platform
 
-A cinema-grade movie and TV discovery front-end built with Next.js 15 App Router, Tailwind CSS v4, Drizzle ORM (SQLite), and Zod. Featuring an advanced **VLC-grade universal codec player**, **Data Saver offline encoding (< 200 MB)**, and a **well-arranged Downloads Vault** (organized by Show Name ➔ Season ➔ Episodes).
-
-## 📱 Download Android APK
-You can download and install the official Reel Android APK directly with one click:
-* **📥 [Download Reel APK v1.0.0 (Direct Binary)](./apk/Reel-MovieBox-v1.0.0.apk)**
-* **📥 [Download via Live Web App Endpoint](/api/apk)**
-* **[View APK Release Guide & Instructions](./apk/README.md)**
+Reel pairs a Next.js 15 cinema backend & web app with a **100% genuine native Android application** (Kotlin, Jetpack Compose, Material 3, Android 7.0+ / API 24–35) stored inside the [`app bundle/`](./app%20bundle/) folder.
 
 ---
 
-## Local Setup
+## Download Android App Bundle (`.aab`)
 
-1. Copy `.env.example` to `.env.local` and configure your server-only secrets:
+> **Important:** This repository distributes **source code + build configuration for an Android App Bundle (`.aab`)**—not a WebView wrapper and not a prebuilt `.apk`.
+
+- **Source Project Folder:** [`app bundle/`](./app%20bundle/)
+- **Automated GitHub Actions Bundle Build (`.aab`):** [Download Latest `reel-android-app-bundle` Artifact](https://github.com/samuelgodsownoyehvesho-hue/reelss/actions/workflows/build-bundle.yml)
+- **GitHub Releases (when tagged):** [Latest Release `.aab`](https://github.com/samuelgodsownoyehvesho-hue/reelss/releases/latest)
+- **Raw Repository Tree:** [Browse `app bundle/` on GitHub](https://github.com/samuelgodsownoyehvesho-hue/reelss/tree/main/app%20bundle)
+
+---
+
+## Native Android Features (Android 7.0+ / API 24–35)
+
+- **True Native Kotlin + Jetpack Compose Architecture:** Hilt DI, Retrofit + OkHttp + Kotlinx Serialization, Room offline database, DataStore preferences, Coil 3, and 5 Material 3 bottom tabs (`Home`, `Movies`, `TV Series`, `Downloads`, `Settings`).
+- **Dual-Engine Cinema Video Player:**
+  - **Primary:** AndroidX Media3 ExoPlayer (`media3-exoplayer`, HLS/DASH, `OkHttpDataSource`, `MediaSession` lock screen controls).
+  - **Complementary Codec Fallback:** `LibVLC` (`org.videolan.android:libvlc-all:3.6.0`) with auto-fallback and manual one-tap switcher for broader container/audio compatibility (H.264, H.265/HEVC, VP9, AV1 where hardware/device-supported; AAC, MP3, AC3, E-AC3, FLAC, Opus; MKV/AVI/MP4).
+  - **Player Controls:** Subtitles (`.srt`/`.vtt`/`.ttml` + external document picker), audio track selection, `0.5x–2.0x` playback speed, left/right brightness & volume swipe gestures, double-tap `±10s` seek, lock controls, landscape/portrait fullscreen, and Picture-in-Picture on Android 8.0+ (gracefully skipped on Android 7).
+- **Native Background Download Manager & Organized Offline Vault:**
+  - WorkManager + `dataSync` foreground service with HTTP `Range` pause/resume, network retry, `StatFs` storage checks, MP4 header verification, and real-time speed/ETA notifications.
+  - Saves directly into your phone's **`Movies/Reel/`** library (`MediaStore` on Android 10+; `Environment.DIRECTORY_MOVIES/Reel` + `MediaScannerConnection` on Android 7–9) so standard phone Gallery and external video players play them directly.
+  - **Optional Data Saver (`<= 200 MB`):** Uses the backend `/api/datasaver` FFmpeg encoding pipeline before saving the compact MP4 offline.
+  - **Organized Offline Vault:** Hierarchical **TV Series → Season X → Ordered Episodes** grouping plus Movies, storage breakdown, search, offline playback, external player launch, and single-episode or full-season deletion.
+
+---
+
+## How to Build the Android App Bundle (`.aab`)
+
+### Prerequisites
+- **JDK 17** (Eclipse Temurin or Android Studio embedded JDK)
+- **Android Studio Ladybug / Meerkat** (recommended) **or** Android SDK CLI with **API 35 Platform** and **Build-Tools 35.0.0**
+- Internet access on first build to download Gradle 8.11.1 & Maven dependencies (Media3, LibVLC, Compose, Hilt, Room)
+
+### Option A: Build with Android Studio (Easiest)
+1. Clone the repository:
+   ```bash
+   git clone https://github.com/samuelgodsownoyehvesho-hue/reelss.git
+   ```
+2. Open Android Studio → **Open** → select the `reelss/app bundle` folder.
+3. Let Android Studio sync Gradle automatically.
+4. Go to **Build → Generate Signed Bundle / APK...** → choose **Android App Bundle** → select or create a `.jks` keystore → choose **release** → **Create**.
+5. Output `.aab` path:
+   ```text
+   app bundle/app/build/outputs/bundle/release/app-release.aab
+   ```
+
+### Option B: Build from Command Line (Windows, macOS, Linux)
+
+1. Navigate into the Android project directory (**quote the folder name because of the space**):
+
+   **macOS / Linux:**
+   ```bash
+   cd "app bundle"
+   chmod +x gradlew
+   ```
+   **Windows PowerShell:**
+   ```powershell
+   cd "app bundle"
+   ```
+
+2. *(Optional)* Configure release signing by copying `keystore.properties.example` to `keystore.properties`:
+   ```properties
+   storeFile=app/release.jks
+   storePassword=YOUR_STORE_PASSWORD
+   keyAlias=YOUR_KEY_ALIAS
+   keyPassword=YOUR_KEY_PASSWORD
+   ```
+   *(Do **not** commit `keystore.properties` or `.jks` files to Git.)*
+
+3. Bootstrap Gradle wrapper once if `gradle/wrapper/gradle-wrapper.jar` is not yet present (requires local `gradle` 8.11+ or use `gradle` directly):
+   ```bash
+   gradle wrapper --gradle-version 8.11.1
+   ```
+
+4. Build the release Android App Bundle (`.aab`):
+   ```bash
+   ./gradlew bundleRelease
+   ```
+   *(On Windows: `.\gradlew.bat bundleRelease`)*
+
+5. Your compiled `.aab` is generated at:
+   ```text
+   app bundle/app/build/outputs/bundle/release/app-release.aab
+   ```
+
+> **Tip:** To test installing a `.aab` onto a connected Android 7+ phone before uploading to Google Play, use Google's `bundletool`:
+> ```bash
+> bundletool build-apks --bundle=app/build/outputs/bundle/release/app-release.aab --output=reel.apks --connected-device
+> bundletool install-apks --apks=reel.apks
+> ```
+
+### Option C: Build Automatically on GitHub Actions
+1. Push your repository to `main` on GitHub (`https://github.com/samuelgodsownoyehvesho-hue/reelss`).
+2. Open **Actions → Build Android App Bundle (.aab) → Run workflow**.
+3. Download **`reel-android-app-bundle`** from the finished workflow run's **Artifacts** section.
+4. *(Optional)* Add `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` under **Settings → Secrets and variables → Actions** for signed release bundles.
+
+---
+
+## Backend Website Setup (Next.js 15)
+
+The native Android app connects to the existing Reel Next.js APIs (`/api/catalog`, `/api/title-detail`, `/api/search`, `/api/series`, `/api/seasons/[id]/[season]`, `/api/moviebox`, `/api/stream`, `/api/download`, `/api/datasaver`, `/api/watchlist`, `/api/progress`, `/api/health`).
 
 ```bash
 cp .env.example .env.local
-```
-
-| Variable | Required | Description |
-| --- | --- | --- |
-| `TMDB_API_KEY` | Required for live TMDB | Server-only TMDB v3 API key (never exposed to browser) |
-| `OMDB_API_KEY` | Optional | Fallback TMDB → IMDb ID lookup when TMDB lacks `imdb_id` |
-| `COBALT_URL` | Optional | Base URL of a self-hosted Cobalt instance for direct downloads |
-| `REAL_DEBRID_TOKEN` | Optional | Server-only token to unrestrict top magnets into HTTP links |
-| `DATABASE_URL` | Optional | SQLite path (defaults to `file:./reel.db`) |
-| `CRON_SECRET` | Optional | Bearer secret protecting `/api/health` cron invocations |
-
-2. Install dependencies and run migrations:
-
-```bash
 npm install
 npm run db:migrate
-```
-
-3. Start the development server on port 3000:
-
-```bash
 npm run dev
 ```
 
-When `TMDB_API_KEY` is omitted, Reel serves a deterministic local demo catalog so browsing, detail pages, search, watchlist, progress tracking, and host failover work immediately.
-
-## Seeding & Host Ranking
-
-On first database boot, `lib/db.ts` automatically runs SQLite migrations and seeds the `hosts` table idempotently in rank order:
-
-1. `bingeapi.st` (`ad_free = 1`, `weight = 600`)
-2. `embedwave.cc` (`ad_free = 1`, `weight = 500`)
-3. `vidsrc.mov` (`ad_free = 0`, `weight = 400`)
-4. `vidlink.pro` (`ad_free = 0`, `weight = 300`, TMDB ID only)
-5. `vidcore.io` (`ad_free = 0`, `weight = 200`)
-6. `2embed.cc` (`ad_free = 0`, `weight = 100`)
-
-Score formula per host:
-
-```text
-score = (adFree ? 1000 : 0) + weight - downCount * 5 + (lastOkAt within 1h ? 50 : 0) - (disabled ? 10000 : 0)
-```
-
-Ad-free hosts always precede ad-supported hosts in the resolved tab order. The player starts a 12-second watchdog on each iframe mount and silently advances on timeout or error.
-
-## Swapping Dead Hosts (Data, Not Code)
-
-Embed host URLs and path templates live in the `hosts` table—no React component hardcodes host lists. You can add, re-weight, disable, or re-enable hosts directly in SQLite without redeploying code:
-
-```sql
--- Update a broken host's domain or template
-UPDATE hosts
-SET base_url = 'https://new-embed-mirror.example',
-    movie_template = '/embed/movie/{id}',
-    tv_template = '/embed/tv/{id}/{s}/{e}',
-    disabled = 0,
-    consecutive_fails = 0,
-    down_count = 0
-WHERE name = 'vidsrc.mov';
-
--- Add a new ad-free host at the top of the failover chain
-INSERT INTO hosts (name, base_url, movie_template, tv_template, ad_free, weight)
-VALUES ('cleanmirror.tv', 'https://cleanmirror.tv', '/embed/movie/{id}', '/embed/tv/{id}/{s}/{e}', 1, 700);
-```
-
-To manually probe and re-enable a disabled host via HTTP:
-
-```bash
-curl -X POST http://localhost:3000/api/health \
-  -H "Content-Type: application/json" \
-  -d '{"hostId": 1}'
-```
-
-## Cron Setup (`/api/health`)
-
-`vercel.json` schedules `/api/health` every 10 minutes (`*/10 * * * *`). Each run probes every host with a 5-second `AbortController` timeout against known-good titles (`movie/27205` and `tv/1396/1/1`), updating `last_ok_at` on `2xx` or incrementing `down_count` and disabling after 3 consecutive failures.
-
-## Auth Swap Point
-
-Watchlist and playback progress currently scope to a browser-generated UUID stored in `localStorage` (`lib/device.ts`) and persisted in SQLite (`watchlist` and `progress` tables indexed by `device_id`). To add user accounts later, swap `getOrCreateDeviceId()` for an authenticated session `userId` while keeping the same API contracts.
-
-## Docker Build
-
-```dockerfile
-FROM node:22-alpine AS builder
-WORKDIR /app
-RUN apk add --no-cache python3 make g++
-COPY package*.json ./
-RUN npm ci
-COPY . .
-RUN npm run build
-
-FROM node:22-alpine AS runner
-WORKDIR /app
-ENV NODE_ENV=production
-COPY --from=builder /app/.next ./.next
-COPY --from=builder /app/public ./public
-COPY --from=builder /app/package*.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/drizzle ./drizzle
-EXPOSE 3000
-CMD ["npm", "run", "start"]
-```
-
-## Vercel + Custom Domain
-
-1. Push the repository to GitHub and import into Vercel.
-2. Add `TMDB_API_KEY` (and optional `OMDB_API_KEY`, `COBALT_URL`, `REAL_DEBRID_TOKEN`, `CRON_SECRET`) in **Project Settings → Environment Variables**.
-3. For serverless Vercel deployments, swap the SQLite driver in `lib/db.ts` and `lib/schema.ts` to Vercel Postgres / Neon using Drizzle (`pgTable`) so `watchlist`, `progress`, `hosts`, and `reports` persist across serverless invocations.
-4. Attach your custom domain under **Project Settings → Domains** and set `APP_URL=https://your-domain.com` for canonical OpenGraph and sitemap generation.
+You can change the backend server URL at any time inside the Android app under **Settings → Reel Backend Server** and verify connectivity with **Test Server**.
