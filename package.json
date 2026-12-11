@@ -3,11 +3,14 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "scripts": {
     "dev": "sh -c 'port=3000; host=0.0.0.0; while [ \"$#\" -gt 0 ]; do case \"$1\" in --port=*) port=\"${1#*=}\";; -p|--port) shift; port=\"${1:-3000}\";; --host=*) host=\"${1#*=}\";; -H|--host) shift; host=\"${1:-0.0.0.0}\";; esac; shift; done; exec ./node_modules/.bin/next dev -p \"$port\" -H \"$host\"' _",
     "build": "sh -c 'if [ ! -x ./node_modules/.bin/next ]; then if command -v bun >/dev/null 2>&1; then bun install --no-frozen-lockfile; else npm install; fi; fi; exec env NODE_ENV=production ./node_modules/.bin/next build'",
-    "start": "sh -c 'if [ ! -f .next/BUILD_ID ]; then if [ ! -x ./node_modules/.bin/next ]; then if command -v bun >/dev/null 2>&1; then bun install --no-frozen-lockfile; else npm install; fi; fi; NODE_ENV=production ./node_modules/.bin/next build; fi; exec node server.ts'",
-    "preview": "sh -c 'if [ ! -f .next/BUILD_ID ]; then if [ ! -x ./node_modules/.bin/next ]; then if command -v bun >/dev/null 2>&1; then bun install --no-frozen-lockfile; else npm install; fi; fi; NODE_ENV=production ./node_modules/.bin/next build; fi; exec node server.ts'",
+    "start": "sh -c 'if [ ! -f .next/BUILD_ID ]; then if [ ! -x ./node_modules/.bin/next ]; then if command -v bun >/dev/null 2>&1; then bun install --no-frozen-lockfile; else npm install; fi; fi; NODE_ENV=production ./node_modules/.bin/next build; fi; if node -e \"const [maj,min]=process.versions.node.split(\\x27.\\x27).map(Number); process.exit(maj>22||(maj===22&&min>=18)?0:1)\" 2>/dev/null; then exec env NODE_ENV=production node server.ts; elif [ -x ./node_modules/.bin/tsx ]; then exec env NODE_ENV=production ./node_modules/.bin/tsx server.ts; else exec env NODE_ENV=production node --experimental-strip-types server.ts; fi'",
+    "preview": "sh -c 'if [ ! -f .next/BUILD_ID ]; then if [ ! -x ./node_modules/.bin/next ]; then if command -v bun >/dev/null 2>&1; then bun install --no-frozen-lockfile; else npm install; fi; fi; NODE_ENV=production ./node_modules/.bin/next build; fi; if node -e \"const [maj,min]=process.versions.node.split(\\x27.\\x27).map(Number); process.exit(maj>22||(maj===22&&min>=18)?0:1)\" 2>/dev/null; then exec env NODE_ENV=production node server.ts; elif [ -x ./node_modules/.bin/tsx ]; then exec env NODE_ENV=production ./node_modules/.bin/tsx server.ts; else exec env NODE_ENV=production node --experimental-strip-types server.ts; fi'",
     "clean": "rm -rf .next dist",
     "lint": "tsc --noEmit && next lint",
     "db:generate": "drizzle-kit generate",
