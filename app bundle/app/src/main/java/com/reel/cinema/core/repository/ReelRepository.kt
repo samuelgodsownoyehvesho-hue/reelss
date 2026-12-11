@@ -18,15 +18,25 @@ import com.reel.cinema.core.network.TitleDetailDto
 import com.reel.cinema.core.network.TitleMetaPayload
 import com.reel.cinema.core.network.WatchlistItemDto
 import com.reel.cinema.core.network.WatchlistRequest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import javax.inject.Inject
 import javax.inject.Singleton
+
+data class HealthCheckResult(
+    val health: HealthResponse,
+    val resolvedBaseUrl: String
+)
 
 @Singleton
 class ReelRepository @Inject constructor(
     private val api: ReelApiService,
+    private val okHttpClient: OkHttpClient,
     private val appPreferences: AppPreferences,
     private val watchHistoryDao: WatchHistoryDao,
     private val cachedCatalogDao: CachedCatalogDao,
@@ -207,8 +217,37 @@ class ReelRepository @Inject constructor(
         }
     }
 
-    suspend fun checkServerHealth(): Result<HealthResponse> = runCatching {
-        api.getHealth()
+    suspend fun checkServerHealth(candidateBaseUrl: String? = null): Result<HealthCheckResult> = runCatching {
+        withContext(Dispatchers.IO) {
+            val base = if (!candidateBaseUrl.isNullOrBlank()) {
+                AppPreferences.normalizeBackendUrl(candidateBaseUrl)
+            } else {
+                appPreferences.getBackendBaseUrl().trimEnd('/')
+            }
+            val request = Request.Builder()
+                .url("$base/api/health")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+
+            okHttpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    error("HTTP ${response.code}")
+                }
+                val bodyText = response.body?.string().orEmpty()
+                if (bodyText.isBlank()) error("Empty health response")
+                val parsed = json.decodeFromString<HealthResponse>(bodyText)
+                val finalUrl = response.request.url
+                val defaultPort = (finalUrl.scheme == "https" && finalUrl.port == 443) ||
+                    (finalUrl.scheme == "http" && finalUrl.port == 80)
+                val canonicalBase = if (defaultPort) {
+                    "${finalUrl.scheme}://${finalUrl.host}"
+                } else {
+                    "${finalUrl.scheme}://${finalUrl.host}:${finalUrl.port}"
+                }
+                HealthCheckResult(health = parsed, resolvedBaseUrl = canonicalBase)
+            }
+        }
     }
 
     suspend fun resolveAbsoluteUrl(relativeOrAbsolute: String): String {

@@ -35,22 +35,26 @@ class SettingsViewModel @Inject constructor(
 
     fun updateBackendUrl(url: String) {
         viewModelScope.launch {
-            appPreferences.setBackendBaseUrl(url)
-            baseUrlInterceptor.updateCachedBaseUrl(url)
-            _healthStatus.value = "Saved backend URL"
+            val normalized = AppPreferences.normalizeBackendUrl(url)
+            appPreferences.setBackendBaseUrl(normalized)
+            baseUrlInterceptor.updateCachedBaseUrl(normalized)
+            _healthStatus.value = "Saved backend URL ($normalized)"
         }
     }
 
-    fun testConnection() {
+    fun testConnection(candidateUrl: String? = null) {
         viewModelScope.launch {
             _healthStatus.value = "Checking backend..."
-            repository.checkServerHealth()
-                .onSuccess { res ->
-                    _healthStatus.value = if (res.ok) {
+            repository.checkServerHealth(candidateUrl)
+                .onSuccess { result ->
+                    val res = result.health
+                    if (res.ok) {
+                        appPreferences.setBackendBaseUrl(result.resolvedBaseUrl)
+                        baseUrlInterceptor.updateCachedBaseUrl(result.resolvedBaseUrl)
                         val ff = if (res.ffmpeg) "FFmpeg Data Saver Ready" else "FFmpeg unavailable (passthrough only)"
-                        "Connected • $ff"
+                        _healthStatus.value = "Connected & Saved (${result.resolvedBaseUrl}) • $ff"
                     } else {
-                        res.error ?: "Server reported unhealthy state"
+                        _healthStatus.value = res.error ?: "Server reported unhealthy state"
                     }
                 }
                 .onFailure { err ->

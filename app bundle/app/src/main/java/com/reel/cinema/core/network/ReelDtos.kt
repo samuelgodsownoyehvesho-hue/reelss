@@ -317,3 +317,16 @@ data class HealthResponse(
     val error: String? = null,
     val checkedAt: Long = 0L
 )
+
+fun resolveMediaImageUrl(raw: String?, tmdbWidth: String = "w500"): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
+    if (trimmed.startsWith("//")) return "https:$trimmed"
+    return if (trimmed.startsWith("/")) {
+        "https://image.tmdb.org/t/p/$tmdbWidth$trimmed"
+    } else {
+        "https://image.tmdb.org/t/p/$tmdbWidth/$trimmed"
+    }
+}
+

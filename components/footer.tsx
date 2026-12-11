@@ -52,6 +52,24 @@ export function Footer() {
                   Search
                 </Link>
               </li>
+              <li>
+                <Link
+                  href="/downloads"
+                  className="hover:text-white transition-colors"
+                >
+                  Downloads
+                </Link>
+              </li>
+              <li>
+                <a
+                  href="https://drive.google.com/file/d/1ViMAaSi8NC-wBiZpe645EV6wnLiQPcpK/view?usp=sharing"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[#E50914] font-semibold hover:text-[#ff3b47] transition-colors"
+                >
+                  Android App (.apk)
+                </a>
+              </li>
             </ul>
           </div>
 

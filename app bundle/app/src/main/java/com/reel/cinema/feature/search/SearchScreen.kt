@@ -12,7 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -120,7 +120,10 @@ fun SearchScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(state.results, key = { "${it.type}:${it.id}:${it.subjectId ?: ""}" }) { item ->
+                    itemsIndexed(
+                        state.results,
+                        key = { index, item -> "${index}:${item.type}:${item.id}:${item.subjectId ?: ""}" }
+                    ) { _, item ->
                         val routeId = item.subjectId?.takeIf { it.isNotBlank() } ?: item.id
                         PosterCard(
                             title = TitleDto(

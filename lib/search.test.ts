@@ -5,7 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { buildSearchVector, getSqlite } from "./db";
 import { upsertCinemetaItemToDb } from "./cinemeta";
-import { scoreCandidate, searchLocalCatalog } from "./search";
+import {
+  dedupeSearchResultsByKey,
+  scoreCandidate,
+  searchLocalCatalog,
+} from "./search";
 
 test("scoreCandidate honors exact (1000), starts-with (500), similarity>=0.3 (0-400), popularity/100, and hydrated boost", () => {
   const exactHydrated = scoreCandidate("inception", {
@@ -152,3 +156,24 @@ test("searchLocalCatalog handles typos ('intersteller', 'spiritted away'), min 2
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test("dedupeSearchResultsByKey removes duplicate seasonal MovieBox rows sharing type and subjectId", () => {
+  const deduped = dedupeSearchResultsByKey([
+    { id: "5344", subjectId: "5344", type: "tv", title: "Batman S3" },
+    { id: "5344", subjectId: "5344", type: "tv", title: "Batman S2" },
+    { id: "5344", subjectId: "5344", type: "tv", title: "Batman S1" },
+    { id: "2372", subjectId: "2372", type: "movie", title: "The Batman" },
+    { id: "5344", subjectId: "5344", type: "movie", title: "Batman Movie" },
+  ]);
+
+  assert.equal(deduped.length, 3);
+  assert.deepEqual(
+    deduped.map((d) => `${d.type}:${d.subjectId}:${d.title}`),
+    [
+      "tv:5344:Batman S3",
+      "movie:2372:The Batman",
+      "movie:5344:Batman Movie",
+    ]
+  );
+});
+

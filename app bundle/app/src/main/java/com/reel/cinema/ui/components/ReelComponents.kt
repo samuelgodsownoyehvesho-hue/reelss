@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.reel.cinema.core.network.TitleDto
+import com.reel.cinema.core.network.resolveMediaImageUrl
 import com.reel.cinema.ui.theme.ReelGold
 import com.reel.cinema.ui.theme.ReelRed
 import com.reel.cinema.ui.theme.ReelSurface
@@ -92,9 +93,10 @@ fun PosterCard(
                 .clip(RoundedCornerShape(10.dp))
                 .background(ReelSurfaceElevated)
         ) {
-            if (!title.poster.isNullOrBlank()) {
+            val posterModel = resolveMediaImageUrl(title.poster, "w342")
+            if (posterModel != null) {
                 AsyncImage(
-                    model = title.poster,
+                    model = posterModel,
                     contentDescription = title.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -200,8 +202,11 @@ fun HeroBillboard(
             .background(ReelSurface)
             .clickable(onClick = onOpenDetails)
     ) {
-        val imageUrl = item.backdrop?.takeIf { it.isNotBlank() } ?: item.poster
-        if (!imageUrl.isNullOrBlank()) {
+        val imageUrl = resolveMediaImageUrl(
+            item.backdrop?.takeIf { it.isNotBlank() } ?: item.poster,
+            tmdbWidth = if (!item.backdrop.isNullOrBlank()) "w1280" else "w500"
+        )
+        if (imageUrl != null) {
             AsyncImage(
                 model = imageUrl,
                 contentDescription = item.title,

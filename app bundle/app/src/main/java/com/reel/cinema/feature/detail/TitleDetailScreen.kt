@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -67,6 +68,7 @@ import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import coil.compose.AsyncImage
 import com.reel.cinema.core.network.MovieboxLinkDto
+import com.reel.cinema.core.network.resolveMediaImageUrl
 import com.reel.cinema.feature.player.PlaybackRequest
 import com.reel.cinema.ui.components.ErrorStateBox
 import com.reel.cinema.ui.components.LoadingStateBox
@@ -157,8 +159,11 @@ fun TitleDetailScreen(
                                 .fillMaxWidth()
                                 .height(290.dp)
                         ) {
-                            val heroImg = detail.backdrop?.takeIf { it.isNotBlank() } ?: detail.poster
-                            if (!heroImg.isNullOrBlank()) {
+                            val heroImg = resolveMediaImageUrl(
+                                detail.backdrop?.takeIf { it.isNotBlank() } ?: detail.poster,
+                                tmdbWidth = if (!detail.backdrop.isNullOrBlank()) "w1280" else "w500"
+                            )
+                            if (heroImg != null) {
                                 AsyncImage(
                                     model = heroImg,
                                     contentDescription = detail.title,
@@ -513,7 +518,10 @@ fun TitleDetailScreen(
                                     contentPadding = PaddingValues(horizontal = 16.dp),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    items(detail.similar, key = { "${it.type}:${it.id}" }) { sim ->
+                                    itemsIndexed(
+                                        detail.similar,
+                                        key = { index, sim -> "${index}:${sim.type}:${sim.id}:${sim.subjectId ?: ""}" }
+                                    ) { _, sim ->
                                         val simId = sim.subjectId?.takeIf { it.isNotBlank() } ?: sim.id
                                         PosterCard(
                                             title = sim,

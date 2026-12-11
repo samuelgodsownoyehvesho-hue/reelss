@@ -70,6 +70,7 @@ import com.reel.cinema.core.database.DownloadedMediaEntity
 import com.reel.cinema.core.download.DownloadOrganizer
 import com.reel.cinema.core.download.SeasonDownloadGroup
 import com.reel.cinema.core.download.SeriesDownloadGroup
+import com.reel.cinema.core.network.resolveMediaImageUrl
 import com.reel.cinema.feature.player.PlaybackRequest
 import com.reel.cinema.ui.theme.ReelBlack
 import com.reel.cinema.ui.theme.ReelGold
@@ -358,9 +359,10 @@ private fun SeriesVaultCard(
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (!group.posterUrl.isNullOrBlank()) {
+                val seriesPoster = resolveMediaImageUrl(group.posterUrl, "w342")
+                if (seriesPoster != null) {
                     AsyncImage(
-                        model = group.posterUrl,
+                        model = seriesPoster,
                         contentDescription = group.seriesName,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -476,9 +478,10 @@ private fun CompletedMovieCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (!item.posterUrl.isNullOrBlank()) {
+            val moviePoster = resolveMediaImageUrl(item.posterUrl, "w342")
+            if (moviePoster != null) {
                 AsyncImage(
-                    model = item.posterUrl,
+                    model = moviePoster,
                     contentDescription = item.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier

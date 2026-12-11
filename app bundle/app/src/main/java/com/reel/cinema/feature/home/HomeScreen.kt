@@ -229,7 +229,10 @@ private fun HorizontalTitleSection(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            items(items, key = { "${it.type}:${it.id}:${it.subjectId ?: ""}" }) { item ->
+            itemsIndexed(
+                items,
+                key = { index, item -> "${index}:${item.type}:${item.id}:${item.subjectId ?: ""}" }
+            ) { _, item ->
                 val routeId = item.subjectId?.takeIf { it.isNotBlank() } ?: item.id
                 PosterCard(
                     title = item,

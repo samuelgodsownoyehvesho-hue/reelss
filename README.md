@@ -4,14 +4,18 @@ Reel pairs a Next.js 15 cinema backend & web app with a **100% genuine native An
 
 ---
 
-## Download Android App Bundle (`.aab`)
+## 📱 Direct Android Downloads
 
-> **Important:** This repository distributes **source code + build configuration for an Android App Bundle (`.aab`)**—not a WebView wrapper and not a prebuilt `.apk`.
+[![Download Reel APK](https://img.shields.io/badge/Download_APK-Google_Drive-34A853?style=for-the-badge&logo=googledrive&logoColor=white)](https://drive.google.com/file/d/1ViMAaSi8NC-wBiZpe645EV6wnLiQPcpK/view?usp=sharing)
+[![GitHub Releases](https://img.shields.io/badge/GitHub_Releases-Latest_APK-E50914?style=for-the-badge&logo=android&logoColor=white)](https://github.com/samuelgodsownoyehvesho-hue/reelss/releases/latest)
 
-- **Source Project Folder:** [`app bundle/`](./app%20bundle/)
-- **Automated GitHub Actions Bundle Build (`.aab`):** [Download Latest `reel-android-app-bundle` Artifact](https://github.com/samuelgodsownoyehvesho-hue/reelss/actions/workflows/build-bundle.yml)
-- **GitHub Releases (when tagged):** [Latest Release `.aab`](https://github.com/samuelgodsownoyehvesho-hue/reelss/releases/latest)
-- **Raw Repository Tree:** [Browse `app bundle/` on GitHub](https://github.com/samuelgodsownoyehvesho-hue/reelss/tree/main/app%20bundle)
+| Package Type | Download Link | Notes |
+| :--- | :--- | :--- |
+| **Direct APK (Google Drive)** | [⬇️ **Download Reel APK (`app-debug.apk`)**](https://drive.google.com/file/d/1ViMAaSi8NC-wBiZpe645EV6wnLiQPcpK/view?usp=sharing) | Ready-to-install APK on any Android 7.0+ device |
+| **GitHub Releases (`.apk`)** | [📦 Latest GitHub Release APK](https://github.com/samuelgodsownoyehvesho-hue/reelss/releases/latest/download/app-release.apk) | Direct install from GitHub Releases |
+| **All Releases & History** | [🏷️ View All Releases](https://github.com/samuelgodsownoyehvesho-hue/reelss/releases) | Release notes, changelog & assets |
+| **App Bundle (`.aab`)** | [⚙️ GitHub Actions Latest AAB Artifact](https://github.com/samuelgodsownoyehvesho-hue/reelss/actions/workflows/build-bundle.yml) | For Google Play Store distribution |
+| **Source Project** | [`app bundle/`](./app%20bundle/) | Complete native Android Studio project |
 
 ---
 

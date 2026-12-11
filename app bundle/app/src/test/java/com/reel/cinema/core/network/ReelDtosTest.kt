@@ -78,4 +78,17 @@ class ReelDtosTest {
         assertTrue(resolved.links.first().direct)
         assertEquals("720p", resolved.links.first().quality)
     }
+
+    @Test
+    fun `resolves relative TMDB paths while preserving full CDN URLs`() {
+        assertEquals(
+            "https://image.tmdb.org/t/p/w342/abc.jpg",
+            resolveMediaImageUrl("/abc.jpg", "w342")
+        )
+        assertEquals(
+            "https://pbcdnw.aoneroom.com/image/poster.jpg",
+            resolveMediaImageUrl("https://pbcdnw.aoneroom.com/image/poster.jpg", "w342")
+        )
+        assertEquals(null, resolveMediaImageUrl("  ", "w500"))
+    }
 }

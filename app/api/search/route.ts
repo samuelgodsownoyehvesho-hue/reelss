@@ -5,6 +5,7 @@ import { getMovieboxSubjectDetail, searchMoviebox } from "@/lib/moviebox";
 import { getSqlite } from "@/lib/db";
 import { resolveTmdbImage } from "@/lib/images";
 import { getTitleDetail } from "@/lib/tmdb";
+import { dedupeSearchResultsByKey } from "@/lib/search";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -183,18 +184,21 @@ export async function GET(req: NextRequest) {
   try {
     const mbItems = await searchMoviebox(q, 1, 20);
     if (mbItems.length > 0) {
+      const results = dedupeSearchResultsByKey(
+        mbItems.map((item) => ({
+          id: item.subjectId,
+          subjectId: item.subjectId,
+          type: item.type,
+          title: item.title,
+          year: item.year,
+          poster: item.poster,
+          detailPath: item.detailPath,
+        }))
+      );
       return NextResponse.json(
         {
           code: 0,
-          results: mbItems.map((item) => ({
-            id: item.subjectId,
-            subjectId: item.subjectId,
-            type: item.type,
-            title: item.title,
-            year: item.year,
-            poster: item.poster,
-            detailPath: item.detailPath,
-          })),
+          results,
         },
         {
           status: 200,
@@ -243,7 +247,7 @@ export async function GET(req: NextRequest) {
     );
 
     return NextResponse.json(
-      { code: 0, results: resolved },
+      { code: 0, results: dedupeSearchResultsByKey(resolved) },
       { status: 200, headers: CORS_HEADERS }
     );
   }
@@ -290,7 +294,7 @@ export async function GET(req: NextRequest) {
       }));
 
     return NextResponse.json(
-      { code: 0, results },
+      { code: 0, results: dedupeSearchResultsByKey(results) },
       { status: 200, headers: CORS_HEADERS }
     );
   } catch {

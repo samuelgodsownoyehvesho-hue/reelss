@@ -96,8 +96,17 @@ export default function DownloadsPage() {
               </p>
             </div>
 
-            {downloads.length > 0 && (
-              <div className="flex items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <a
+                href="https://drive.google.com/file/d/1ViMAaSi8NC-wBiZpe645EV6wnLiQPcpK/view?usp=sharing"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-2 rounded-xl bg-[#E50914] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#c80812] transition-colors shadow-lg"
+              >
+                <Download className="h-4 w-4" />
+                <span>Download Android APK</span>
+              </a>
+              {downloads.length > 0 && (
                 <button
                   type="button"
                   onClick={clearAllDownloads}
@@ -106,8 +115,8 @@ export default function DownloadsPage() {
                   <Trash2 className="h-4 w-4 text-red-400" />
                   <span>Clear Vault</span>
                 </button>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </div>
 

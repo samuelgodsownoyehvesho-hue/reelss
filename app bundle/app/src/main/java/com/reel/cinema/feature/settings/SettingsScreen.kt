@@ -110,7 +110,10 @@ fun SettingsScreen(
                         Text("Save URL")
                     }
                     OutlinedButton(
-                        onClick = { viewModel.testConnection() },
+                        onClick = {
+                            hasEditedUrl = false
+                            viewModel.testConnection(urlInput)
+                        },
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("Test Server", color = Color.White)

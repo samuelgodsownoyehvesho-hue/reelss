@@ -35,7 +35,7 @@ android {
         buildConfigField(
             "String",
             "DEFAULT_BACKEND_URL",
-            "\"https://ais-pre-vdtyzdosletu5sp3zf4tbg-754343304410.europe-west1.run.app\""
+            "\"https://www.kureflix.me\""
         )
     }
 

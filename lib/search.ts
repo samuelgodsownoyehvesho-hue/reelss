@@ -399,3 +399,23 @@ export function searchLocalCatalog(options: {
     hasMore,
   };
 }
+
+export function dedupeSearchResultsByKey<
+  T extends { id: string | number; subjectId?: string | null; type: string }
+>(items: ReadonlyArray<T>): T[] {
+  const seen = new Set<string>();
+  const unique: T[] = [];
+  for (const item of items) {
+    const rawId =
+      item.subjectId && String(item.subjectId).trim()
+        ? String(item.subjectId).trim()
+        : String(item.id);
+    const key = `${item.type}:${rawId}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(item);
+    }
+  }
+  return unique;
+}
+

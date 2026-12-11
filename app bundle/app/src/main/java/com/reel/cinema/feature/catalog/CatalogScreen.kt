@@ -13,7 +13,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
@@ -121,7 +121,10 @@ fun CatalogScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(s.items, key = { "${it.type}:${it.id}:${it.subjectId ?: ""}" }) { item ->
+                    itemsIndexed(
+                        s.items,
+                        key = { index, item -> "${index}:${item.type}:${item.id}:${item.subjectId ?: ""}" }
+                    ) { _, item ->
                         val effectiveType = if (isTvSeriesMode) "tv" else item.type
                         val routeId = item.subjectId?.takeIf { it.isNotBlank() } ?: item.id
                         PosterCard(
