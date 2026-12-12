@@ -115,13 +115,17 @@ export async function GET(req: NextRequest) {
 
   // Spec MovieBox resolve mode: /api/resolve?id=<subjectId>&se=&ep= or ?mode=moviebox
   if (id && (sp.get("mode") === "moviebox" || !typeParam || /^\d{13,}$/.test(id))) {
-    const cleanType =
-      typeParam === "tv" || typeParam === "movie" ? typeParam : undefined;
-    const cleanTitle = sp.get("title") ?? undefined;
-    const cleanYear = sp.get("year") ?? undefined;
     const se = seRaw ? Number.parseInt(seRaw, 10) : undefined;
     const ep = epRaw ? Number.parseInt(epRaw, 10) : undefined;
     const absEp = absEpRaw ? Number.parseInt(absEpRaw, 10) : undefined;
+    const cleanType: "tv" | "movie" | undefined =
+      typeParam === "tv" || typeParam === "movie"
+        ? typeParam
+        : (se && se > 0) || (ep && ep > 0) || (absEp && absEp > 0)
+        ? "tv"
+        : undefined;
+    const cleanTitle = sp.get("title") ?? undefined;
+    const cleanYear = sp.get("year") ?? undefined;
 
     if (
       isServerlessDeployment() &&

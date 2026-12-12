@@ -16,6 +16,7 @@ import {
   buildSafeMediaDownloadFilename,
   computeEpisodeAbsoluteNumber,
   estimateDataSaver360Bytes,
+  generateSafeEpisodeId,
   pickDataSaverSourceLink,
   STRICT_DATA_SAVER_MAX_BYTES,
 } from "./series-utils";
@@ -276,3 +277,24 @@ test("buildSafeMediaDownloadFilename, pickDataSaverSourceLink, and client downlo
     "94567954"
   );
 });
+
+test("generateSafeEpisodeId generates stable IDs strictly bounded within 32-bit signed int limit", () => {
+  const KOTLIN_INT_MAX = 2_147_483_647;
+
+  // The exact crashing case reported by user: titleId 288672, S1 E1
+  const idSuperman = generateSafeEpisodeId(288672, 1, 1);
+  assert.equal(idSuperman, 867201001);
+  assert.ok(idSuperman <= KOTLIN_INT_MAX);
+  assert.ok(idSuperman > 0);
+
+  // Maximum possible outputs
+  const idMax = generateSafeEpisodeId(99999999, 99, 999);
+  assert.ok(idMax <= 1_999_999_999);
+  assert.ok(idMax <= KOTLIN_INT_MAX);
+
+  // IMDB string id
+  const idImdb = generateSafeEpisodeId("tt2886720", 2, 5);
+  assert.ok(idImdb <= KOTLIN_INT_MAX);
+  assert.ok(idImdb > 0);
+});
+

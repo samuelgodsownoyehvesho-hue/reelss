@@ -1,5 +1,6 @@
 import { buildSearchVector, getDb, getSqlite } from "./db";
 import { titles } from "./schema";
+import { generateSafeEpisodeId } from "./series-utils";
 import type {
   NormalizedCastMember,
   NormalizedEpisode,
@@ -321,7 +322,7 @@ function extractCinemetaSeasonsAndEpisodes(
 
     const list = bySeason.get(se) ?? [];
     list.push({
-      id: titleId * 10000 + se * 100 + ep,
+      id: generateSafeEpisodeId(titleId, se, ep),
       episodeNumber: ep,
       seasonNumber: se,
       name: (v.name || v.title || "").trim() || `Episode ${ep}`,

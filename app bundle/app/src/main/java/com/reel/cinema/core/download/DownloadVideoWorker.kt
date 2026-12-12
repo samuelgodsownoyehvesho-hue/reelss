@@ -28,6 +28,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import kotlin.math.abs
 
 @HiltWorker
@@ -97,6 +98,7 @@ class DownloadVideoWorker @AssistedInject constructor(
             }
 
             // 2. Open HTTP stream (Range resume if partial exists)
+            var activeTotalBytes = entity.totalBytes
             val requestBuilder = Request.Builder()
                 .url(entity.sourceUrl)
                 .header("Accept", "*/*")
@@ -131,12 +133,17 @@ class DownloadVideoWorker @AssistedInject constructor(
                 val isResumed206 = response.code == 206 && initialExistingBytes > 0L
                 val body = response.body ?: error("Empty download response body")
                 val contentType = response.header("Content-Type")
-                val contentLength = body.contentLength()
-                val resolvedTotalBytes = when {
-                    isResumed206 && contentLength > 0L -> initialExistingBytes + contentLength
-                    contentLength > 0L -> contentLength
-                    else -> entity.totalBytes
-                }
+                val safeContentLength = response.header("X-Safe-Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+                val contentRangeTotal = DownloadOrganizer.parseContentRangeTotal(response.header("Content-Range"))
+                val bodyContentLength = body.contentLength().takeIf { it > 0L }
+                val fullTotalFromHeaders = contentRangeTotal
+                    ?: safeContentLength
+                    ?: bodyContentLength?.let { if (isResumed206) initialExistingBytes + it else it }
+
+                val resolvedTotalBytes = fullTotalFromHeaders
+                    ?: entity.totalBytes.takeIf { it > 0L }
+                    ?: 0L
+                activeTotalBytes = resolvedTotalBytes
 
                 if (!isResumed206 && partialFile.exists()) {
                     partialFile.delete()
@@ -240,6 +247,13 @@ class DownloadVideoWorker @AssistedInject constructor(
                     error("Downloaded file too small (${DownloadOrganizer.formatBytes(finalSize)}) — invalid video")
                 }
 
+                // Guard against premature stream EOF: do not mark complete if bytes are missing
+                if (resolvedTotalBytes > 0L && finalSize < (resolvedTotalBytes - 64L * 1024L)) {
+                    val missingBytes = resolvedTotalBytes - finalSize
+                    val msg = "Premature stream termination: received ${DownloadOrganizer.formatBytes(finalSize)} of ${DownloadOrganizer.formatBytes(resolvedTotalBytes)} (${DownloadOrganizer.formatBytes(missingBytes)} remaining)"
+                    throw IOException(msg)
+                }
+
                 // 3. Export cleanly to device public Movies library (API 24-28 vs API 29+)
                 val savedLocation = exportToDeviceMoviesLibrary(entity, partialFile)
                 partialFile.delete()
@@ -270,7 +284,7 @@ class DownloadVideoWorker @AssistedInject constructor(
                 downloadId = downloadId,
                 status = DownloadStatus.FAILED,
                 bytesDownloaded = existing,
-                totalBytes = entity.totalBytes,
+                totalBytes = if (activeTotalBytes > 0L) activeTotalBytes else if (entity.totalBytes > 0L) entity.totalBytes else existing,
                 speedBps = 0L,
                 etaSec = -1L,
                 errorMessage = msg

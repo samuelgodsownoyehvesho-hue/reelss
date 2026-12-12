@@ -226,4 +226,16 @@ object DownloadOrganizer {
         val secs = seconds % 60L
         return if (mins > 0L) "${mins}m ${secs}s left" else "${secs}s left"
     }
+
+    fun parseContentRangeTotal(header: String?): Long? {
+        if (header.isNullOrBlank()) return null
+        val slashIndex = header.lastIndexOf('/')
+        if (slashIndex != -1 && slashIndex + 1 < header.length) {
+            val totalStr = header.substring(slashIndex + 1).trim()
+            if (totalStr != "*") {
+                return totalStr.toLongOrNull()?.takeIf { it > 0L }
+            }
+        }
+        return null
+    }
 }

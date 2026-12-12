@@ -54,6 +54,7 @@ class TitleDetailViewModel @Inject constructor(
     private var currentType: String = "movie"
     private var currentId: String = ""
     private var offlineObserverJob: Job? = null
+    private var resolveLinksJob: Job? = null
 
     fun load(type: String, id: String) {
         if (currentType == type && currentId == id && _uiState.value.detail != null) return
@@ -147,8 +148,16 @@ class TitleDetailViewModel @Inject constructor(
 
     fun selectSeasonAndEpisode(season: Int, episode: Int) {
         val detail = _uiState.value.detail ?: return
+        resolveLinksJob?.cancel()
         _uiState.update {
-            it.copy(selectedSeason = season, selectedEpisode = episode, statusBanner = null)
+            it.copy(
+                selectedSeason = season,
+                selectedEpisode = episode,
+                links = emptyList(),
+                isResolvingLinks = true,
+                linksError = null,
+                statusBanner = null
+            )
         }
         observeOfflineDownload("tv", currentId, season, episode)
         resolveLinks(detail, season, episode, forceRefresh = false)
@@ -176,10 +185,17 @@ class TitleDetailViewModel @Inject constructor(
         episode: Int,
         forceRefresh: Boolean
     ) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isResolvingLinks = true, linksError = null) }
+        resolveLinksJob?.cancel()
+        resolveLinksJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isResolvingLinks = true,
+                    links = emptyList(),
+                    linksError = null
+                )
+            }
             val lookupId = detail.subjectId?.takeIf { it.isNotBlank() } ?: detail.id.ifBlank { currentId }
-            repository.resolvePlayableLinks(
+            val result = repository.resolvePlayableLinks(
                 type = detail.type,
                 id = lookupId,
                 title = detail.title,
@@ -188,20 +204,30 @@ class TitleDetailViewModel @Inject constructor(
                 episode = episode,
                 allow4k = false,
                 forceRefresh = forceRefresh
-            ).onSuccess { res ->
-                _uiState.update {
-                    it.copy(
-                        isResolvingLinks = false,
-                        links = res.links,
-                        linksError = if (res.links.isEmpty()) "No streams available for this selection yet." else null
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isResolvingLinks = false,
-                        linksError = err.localizedMessage ?: "Failed to resolve media links"
-                    )
+            )
+
+            val current = _uiState.value
+            // Race condition guard: only update links if user is still on this season and episode
+            val isCurrentSelection = detail.type != "tv" ||
+                (current.selectedSeason == season && current.selectedEpisode == episode)
+
+            if (isCurrentSelection) {
+                result.onSuccess { res ->
+                    _uiState.update {
+                        it.copy(
+                            isResolvingLinks = false,
+                            links = res.links,
+                            linksError = if (res.links.isEmpty()) "No streams available for this selection yet." else null
+                        )
+                    }
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isResolvingLinks = false,
+                            links = emptyList(),
+                            linksError = err.localizedMessage ?: "Failed to resolve media links"
+                        )
+                    }
                 }
             }
         }

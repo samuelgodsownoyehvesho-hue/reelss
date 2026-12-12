@@ -42,6 +42,26 @@ export function formatSeriesEpisodeCode(se: number, ep: number): string {
   return `S${s}E${e}`;
 }
 
+/**
+ * Generates a stable numeric episode ID guaranteed to fit strictly into a
+ * signed 32-bit integer (max 2,147,483,647), preventing mobile client deserialization crashes.
+ * Max calculation: 19999 * 100000 + 99 * 1000 + 999 = 1,999,999,999 <= 2,147,483,647.
+ */
+export function generateSafeEpisodeId(
+  titleId: number | string,
+  seasonNumber: number,
+  episodeNumber: number
+): number {
+  const numTitle =
+    typeof titleId === "number"
+      ? titleId
+      : Number.parseInt(String(titleId).replace(/\D/g, ""), 10) || 1;
+  const safeBase = (Math.abs(numTitle) % 20000) * 100000;
+  const safeSeason = (Math.max(1, Number(seasonNumber) || 1) % 100) * 1000;
+  const safeEp = Math.max(1, Number(episodeNumber) || 1) % 1000;
+  return safeBase + safeSeason + safeEp;
+}
+
 export function selectBatchLinkByPreference(
   links: MovieboxLinkItem[],
   preference: BatchQualityPreference = "smallest"

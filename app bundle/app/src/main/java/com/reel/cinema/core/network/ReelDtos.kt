@@ -101,7 +101,7 @@ data class SeasonSummaryDto(
 
 @Serializable
 data class EpisodeDto(
-    val id: Int = 0,
+    val id: Long = 0L,
     val episodeNumber: Int = 1,
     val seasonNumber: Int = 1,
     val name: String = "",

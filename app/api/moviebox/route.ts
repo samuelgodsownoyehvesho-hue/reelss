@@ -101,7 +101,13 @@ export async function GET(req: NextRequest) {
   }
 
   const { id, se, ep, absEp } = parsed.data;
-  const type = parsed.data.type;
+  const rawType = parsed.data.type;
+  const type: "movie" | "tv" | undefined =
+    rawType === "tv" || rawType === "movie"
+      ? rawType
+      : ((se && se > 0) || (ep && ep > 0) || (absEp && absEp > 0))
+      ? "tv"
+      : undefined;
   const isDirectSubjectId = /^\d{13,}$/.test(id);
   const isImdb = /^tt\d{5,10}$/.test(id);
 

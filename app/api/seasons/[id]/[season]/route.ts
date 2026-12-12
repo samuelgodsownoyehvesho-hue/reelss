@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getTvSeasonEpisodes, hasLiveTmdbKey } from "@/lib/tmdb";
 import { getCompleteSeriesCatalog } from "@/lib/series";
+import { generateSafeEpisodeId } from "@/lib/series-utils";
 
 export const runtime = "nodejs";
 
@@ -37,7 +38,7 @@ export async function GET(
     );
     if (matchedSeason) {
       episodes = matchedSeason.episodes.map((ep) => ({
-        id: tmdbId * 10000 + seasonNumber * 100 + ep.episode,
+        id: generateSafeEpisodeId(tmdbId, seasonNumber, ep.episode),
         episodeNumber: ep.episode,
         seasonNumber: ep.season,
         name: ep.name,
