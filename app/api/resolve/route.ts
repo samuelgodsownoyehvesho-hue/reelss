@@ -9,7 +9,16 @@ import {
   type HostRecord,
 } from "@/lib/hosts";
 import { getTitleDetail } from "@/lib/tmdb";
-import { resolveMovieboxLinks } from "@/lib/moviebox";
+import {
+  isPlaceholderMovieboxTitle,
+  resolveMovieboxLinks,
+  type MovieboxResolvePayload,
+} from "@/lib/moviebox";
+import {
+  fetchBraflixAsMovieboxLinks,
+  isServerlessDeployment,
+} from "@/lib/braflix-fallback";
+import { getRemuxServerOrigin, proxyToRemuxServer } from "@/lib/remux-proxy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -104,27 +113,95 @@ export async function GET(req: NextRequest) {
   const absEpRaw = sp.get("absEp");
   const allow4k = sp.get("allow4k") === "1" || sp.get("allow4k") === "true";
 
-  // Spec MovieBox resolve mode: /api/resolve?id=<subjectId>&se=&ep=
-  if (id && (!typeParam || /^\d{13,}$/.test(id))) {
+  // Spec MovieBox resolve mode: /api/resolve?id=<subjectId>&se=&ep= or ?mode=moviebox
+  if (id && (sp.get("mode") === "moviebox" || !typeParam || /^\d{13,}$/.test(id))) {
+    const cleanType =
+      typeParam === "tv" || typeParam === "movie" ? typeParam : undefined;
+    const cleanTitle = sp.get("title") ?? undefined;
+    const cleanYear = sp.get("year") ?? undefined;
+    const se = seRaw ? Number.parseInt(seRaw, 10) : undefined;
+    const ep = epRaw ? Number.parseInt(epRaw, 10) : undefined;
+    const absEp = absEpRaw ? Number.parseInt(absEpRaw, 10) : undefined;
+
+    if (
+      isServerlessDeployment() &&
+      getRemuxServerOrigin() &&
+      req.headers.get("x-reel-remux-proxy") !== "1"
+    ) {
+      const proxied = await proxyToRemuxServer(req, { timeoutMs: 10_000 });
+      if (proxied && proxied.ok) {
+        const cloneJson = (await proxied
+          .clone()
+          .json()
+          .catch(() => null)) as MovieboxResolvePayload | null;
+        if (cloneJson && Array.isArray(cloneJson.links) && cloneJson.links.length > 0) {
+          return NextResponse.json(cloneJson, {
+            status: 200,
+            headers: { ...CORS_HEADERS, "Cache-Control": "no-store" },
+          });
+        }
+      }
+    }
+
     try {
-      const se = seRaw ? Number.parseInt(seRaw, 10) : undefined;
-      const ep = epRaw ? Number.parseInt(epRaw, 10) : undefined;
-      const absEp = absEpRaw ? Number.parseInt(absEpRaw, 10) : undefined;
       const payload = await resolveMovieboxLinks({
         id,
-        type: typeParam === "tv" || typeParam === "movie" ? typeParam : undefined,
-        title: sp.get("title") ?? undefined,
-        year: sp.get("year") ?? undefined,
+        type: cleanType,
+        title: cleanTitle,
+        year: cleanYear,
         se: Number.isFinite(se) ? se : undefined,
         ep: Number.isFinite(ep) ? ep : undefined,
         absEp: absEp && Number.isFinite(absEp) ? absEp : undefined,
         allow4k,
       });
+
+      if (payload.links.length === 0) {
+        const braflixTitle = !isPlaceholderMovieboxTitle(payload.title)
+          ? payload.title
+          : cleanTitle;
+        const braflixLinks = await fetchBraflixAsMovieboxLinks({
+          id,
+          type: cleanType,
+          title: braflixTitle,
+          year: cleanYear,
+          se: Number.isFinite(se) ? se : undefined,
+          ep: Number.isFinite(ep) ? ep : undefined,
+        }).catch(() => []);
+        if (braflixLinks.length > 0) {
+          payload.links = braflixLinks;
+        }
+      }
+
       return NextResponse.json(payload, {
         status: 200,
         headers: { ...CORS_HEADERS, "Cache-Control": "no-store" },
       });
     } catch {
+      const braflixLinks = await fetchBraflixAsMovieboxLinks({
+        id,
+        type: cleanType,
+        title: cleanTitle,
+        year: cleanYear,
+        se: Number.isFinite(se) ? se : undefined,
+        ep: Number.isFinite(ep) ? ep : undefined,
+      }).catch(() => []);
+      if (braflixLinks.length > 0) {
+        return NextResponse.json<MovieboxResolvePayload>(
+          {
+            code: 0,
+            subjectId: null,
+            detailPath: null,
+            title: cleanTitle || "MovieBox",
+            durationSeconds: null,
+            links: braflixLinks,
+          },
+          {
+            status: 200,
+            headers: { ...CORS_HEADERS, "Cache-Control": "no-store" },
+          }
+        );
+      }
+
       return NextResponse.json(
         { error: "MovieBox resolution failed", code: 502 },
         { status: 502, headers: CORS_HEADERS }

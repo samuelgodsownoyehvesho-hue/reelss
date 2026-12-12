@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { matchTmdbAllowlist } from "./tmdb-allowlist";
 import { resolveTmdbImage } from "./images";
-import { cinemetaItemToNormalizedTitle } from "./cinemeta";
+import {
+  cinemetaItemToNormalizedTitle,
+  fetchCinemetaTitleDetail,
+} from "./cinemeta";
 import { rotateAndMixList, toRelativeTmdbPath } from "./tmdb";
 
 test("matchTmdbAllowlist permits only allowlisted paths and assigns revalidate TTL", () => {
@@ -115,4 +118,56 @@ test("cinemetaItemToNormalizedTitle preserves IMDb IDs, TMDB IDs, and external p
     resolveTmdbImage(mapped.poster, "card", mapped.id).src,
     "https://images.metahub.space/poster/medium/tt18224594/img"
   );
+});
+
+test("fetchCinemetaTitleDetail extracts TV seasons/episodes and ignores unreachable DB", async () => {
+  const originalFetch = globalThis.fetch;
+  const prevTurso = process.env.TURSO_DATABASE_URL;
+  process.env.TURSO_DATABASE_URL = "https://invalid.turso.local";
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        meta: {
+          id: "tt0903747",
+          imdb_id: "tt0903747",
+          moviedb_id: 1396,
+          name: "Breaking Bad",
+          type: "series",
+          releaseInfo: "2008-2013",
+          cast: ["Bryan Cranston", "Aaron Paul"],
+          videos: [
+            { season: 2, episode: 1, title: "Seven Thirty-Seven" },
+            { season: 1, episode: 2, title: "Cat's in the Bag..." },
+            { season: 1, episode: 1, title: "Pilot" },
+          ],
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    )) as typeof fetch;
+
+  try {
+    const detail = await fetchCinemetaTitleDetail("tv", "tt0903747");
+    assert.ok(detail);
+    assert.equal(detail.id, 1396);
+    assert.equal(detail.title, "Breaking Bad");
+    assert.equal(detail.seasons.length, 2);
+    assert.deepEqual(
+      detail.seasons.map((s) => ({ n: s.seasonNumber, count: s.episodeCount })),
+      [
+        { n: 1, count: 2 },
+        { n: 2, count: 1 },
+      ]
+    );
+    assert.deepEqual(
+      detail.initialEpisodes.map((e) => ({ ep: e.episodeNumber, name: e.name })),
+      [
+        { ep: 1, name: "Pilot" },
+        { ep: 2, name: "Cat's in the Bag..." },
+      ]
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevTurso === undefined) delete process.env.TURSO_DATABASE_URL;
+    else process.env.TURSO_DATABASE_URL = prevTurso;
+  }
 });

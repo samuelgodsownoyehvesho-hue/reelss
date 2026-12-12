@@ -65,6 +65,71 @@ const seasonEpisodesInflight = new Map<
   Promise<NormalizedEpisode[]>
 >();
 
+const recentNormalizedTitlesMap = new Map<string, NormalizedTitle>();
+const MAX_RECENT_TITLES_MEMORY = 600;
+
+function rememberNormalizedTitles(items: NormalizedTitle[]): void {
+  for (const item of items) {
+    if (!item || !item.id || !item.title) continue;
+    const key = `${item.type}:${item.id}`;
+    if (recentNormalizedTitlesMap.has(key)) {
+      recentNormalizedTitlesMap.delete(key);
+    }
+    recentNormalizedTitlesMap.set(key, item);
+  }
+  while (recentNormalizedTitlesMap.size > MAX_RECENT_TITLES_MEMORY) {
+    const oldestKey = recentNormalizedTitlesMap.keys().next().value;
+    if (!oldestKey) break;
+    recentNormalizedTitlesMap.delete(oldestKey);
+  }
+}
+
+function findInMemoryCatalogTitle(
+  type: "movie" | "tv",
+  tmdbId: number
+): NormalizedTitle | null {
+  const key = `${type}:${tmdbId}`;
+  const direct = recentNormalizedTitlesMap.get(key);
+  if (direct) return direct;
+
+  if (homeCatalogCache?.data) {
+    const pools: NormalizedTitle[][] = [
+      homeCatalogCache.data.billboard,
+      homeCatalogCache.data.trending,
+      homeCatalogCache.data.newReleases,
+      homeCatalogCache.data.topTen,
+      ...homeCatalogCache.data.genreRows.map((g) => g.items),
+    ];
+    for (const pool of pools) {
+      const hit = pool.find((x) => x.id === tmdbId && x.type === type);
+      if (hit) return hit;
+    }
+  }
+
+  for (const entry of genreTitlesCache.values()) {
+    const hit = entry.data.find((x) => x.id === tmdbId && x.type === type);
+    if (hit) return hit;
+  }
+
+  return null;
+}
+
+function scheduleBackgroundTask(promise: Promise<unknown>): void {
+  const safeTask = promise.catch(() => {});
+  void import("@opennextjs/cloudflare")
+    .then((mod) => {
+      try {
+        const cf = mod.getCloudflareContext?.();
+        if (cf?.ctx && typeof cf.ctx.waitUntil === "function") {
+          cf.ctx.waitUntil(safeTask);
+        }
+      } catch {
+        // Not inside Cloudflare Workers request context
+      }
+    })
+    .catch(() => {});
+}
+
 const genreTitlesCache = new Map<
   string,
   { expiresAt: number; data: NormalizedTitle[] }
@@ -327,10 +392,84 @@ async function lookupOmdbImdbId(
   }
 }
 
+export async function upsertCachedTitlesBatch(
+  items: NormalizedTitle[],
+  options: { markHydrated?: boolean } = {}
+): Promise<void> {
+  const unique = dedupeTitles(items);
+  if (unique.length === 0) return;
+  rememberNormalizedTitles(unique);
+
+  try {
+    const sqlite = await getSqlite();
+    const now = Date.now();
+    const upsertSql = `INSERT INTO titles (
+        tmdb_id, type, title, original_title, year, popularity,
+        runtime, rating, overview, backdrop_path, poster_path,
+        imdb_id, genres, hydrated_at, category, status, search_vector, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+      ON CONFLICT(tmdb_id, type) DO UPDATE SET
+        title = excluded.title,
+        original_title = excluded.original_title,
+        year = COALESCE(excluded.year, titles.year),
+        popularity = COALESCE(excluded.popularity, titles.popularity),
+        runtime = COALESCE(excluded.runtime, titles.runtime),
+        rating = COALESCE(excluded.rating, titles.rating),
+        overview = CASE WHEN excluded.overview != '' THEN excluded.overview ELSE titles.overview END,
+        backdrop_path = COALESCE(excluded.backdrop_path, titles.backdrop_path),
+        poster_path = COALESCE(excluded.poster_path, titles.poster_path),
+        imdb_id = COALESCE(excluded.imdb_id, titles.imdb_id),
+        genres = CASE WHEN excluded.genres != '[]' THEN excluded.genres ELSE titles.genres END,
+        hydrated_at = COALESCE(excluded.hydrated_at, titles.hydrated_at),
+        category = excluded.category,
+        status = 'active',
+        search_vector = excluded.search_vector,
+        updated_at = excluded.updated_at`;
+
+    const statements = unique.map((item) => {
+      const category = item.category || inferCategory(item.type, item.genres);
+      const originalTitle = (item.originalTitle || item.title).trim();
+      const searchVector = buildSearchVector(item.title, originalTitle, category);
+      const posterPath = toRelativeTmdbPath(item.poster);
+      const backdropPath = toRelativeTmdbPath(item.backdrop);
+      const hydratedAt = options.markHydrated ? now : item.hydratedAt ?? null;
+      return {
+        sql: upsertSql,
+        params: [
+          item.id,
+          item.type,
+          item.title,
+          originalTitle,
+          item.year || null,
+          item.popularity ?? 0,
+          item.runtime ?? null,
+          item.rating ?? null,
+          item.overview || "",
+          backdropPath?.startsWith("/demo/") ? null : backdropPath,
+          posterPath?.startsWith("/demo/") ? null : posterPath,
+          item.imdbId ?? null,
+          JSON.stringify(item.genres ?? []),
+          hydratedAt,
+          category,
+          searchVector,
+          now,
+        ],
+      };
+    });
+
+    for (let i = 0; i < statements.length; i += 40) {
+      await sqlite.batch(statements.slice(i, i + 40));
+    }
+  } catch {
+    // Non-fatal batch cache write error
+  }
+}
+
 export async function upsertCachedTitle(
   item: NormalizedTitle,
   options: { markHydrated?: boolean } = {}
 ): Promise<void> {
+  rememberNormalizedTitles([item]);
   try {
     const db = await getDb();
     const now = Date.now();
@@ -703,11 +842,10 @@ export async function proxyTmdbPath(
           .map(cinemetaItemToNormalizedTitle)
       );
       if (combined.length > 0) {
-        void (async () => {
-          for (const item of combined.slice(0, 30)) {
-            await upsertCachedTitle(item, { markHydrated: true });
-          }
-        })().catch(() => {});
+        rememberNormalizedTitles(combined);
+        scheduleBackgroundTask(
+          upsertCachedTitlesBatch(combined.slice(0, 30), { markHydrated: true })
+        );
         const seed = searchParams.refresh
           ? (Date.now() ^ Math.floor(Math.random() * 1_000_000)) >>> 0
           : Math.floor(Date.now() / HOME_CACHE_TTL_MS);
@@ -730,79 +868,83 @@ async function getLocalCatalogRows(options: {
   category?: string;
   limit?: number;
 }): Promise<NormalizedTitle[]> {
-  const sqlite = await getSqlite();
-  const limit = options.limit ?? 20;
-  const clauses = ["status = 'active'"];
-  const params: Array<string | number> = [];
+  try {
+    const sqlite = await getSqlite();
+    const limit = options.limit ?? 20;
+    const clauses = ["status = 'active'"];
+    const params: Array<string | number> = [];
 
-  if (options.type) {
-    clauses.push("type = ?");
-    params.push(options.type);
-  }
-  if (options.category) {
-    clauses.push("LOWER(category) = ?");
-    params.push(options.category.toLowerCase());
-  }
-  params.push(limit);
-
-  const rows = await sqlite.all<{
-    id: number;
-    type: "movie" | "tv";
-    title: string;
-    originalTitle: string;
-    year: string | null;
-    popularity: number;
-    rating: number | null;
-    overview: string;
-    backdrop: string | null;
-    poster: string | null;
-    imdbId: string | null;
-    genres: string;
-    runtime: number | null;
-    category: string;
-    hydratedAt: number | null;
-  }>(
-    `SELECT tmdb_id as id, type, title, original_title as originalTitle,
-            year, popularity, rating, overview, backdrop_path as backdrop,
-            poster_path as poster, imdb_id as imdbId, genres, runtime,
-            category, hydrated_at as hydratedAt
-     FROM titles
-     WHERE ${clauses.join(" AND ")}
-     ORDER BY popularity DESC
-     LIMIT ?`,
-    ...params
-  );
-
-  const useAi = isAiCoversEnabled();
-  return rows.map((r) => {
-    const seedMatch = useAi
-      ? SEED_CATALOG.find((s) => s.id === r.id && s.type === r.type)
-      : undefined;
-    let parsedGenres: NormalizedGenre[] = [];
-    try {
-      const parsed = JSON.parse(r.genres);
-      if (Array.isArray(parsed)) parsedGenres = parsed as NormalizedGenre[];
-    } catch {
-      parsedGenres = [];
+    if (options.type) {
+      clauses.push("type = ?");
+      params.push(options.type);
     }
-    return {
-      id: r.id,
-      imdbId: r.imdbId,
-      type: r.type,
-      title: r.title,
-      originalTitle: r.originalTitle,
-      year: r.year ?? "",
-      rating: r.rating ?? 0,
-      popularity: r.popularity,
-      category: r.category,
-      overview: r.overview,
-      backdrop: seedMatch?.aiCover ?? r.backdrop,
-      poster: seedMatch?.aiCover ?? r.poster,
-      genres: parsedGenres,
-      runtime: r.runtime,
-      hydratedAt: r.hydratedAt,
-    };
-  });
+    if (options.category) {
+      clauses.push("LOWER(category) = ?");
+      params.push(options.category.toLowerCase());
+    }
+    params.push(limit);
+
+    const rows = await sqlite.all<{
+      id: number;
+      type: "movie" | "tv";
+      title: string;
+      originalTitle: string;
+      year: string | null;
+      popularity: number;
+      rating: number | null;
+      overview: string;
+      backdrop: string | null;
+      poster: string | null;
+      imdbId: string | null;
+      genres: string;
+      runtime: number | null;
+      category: string;
+      hydratedAt: number | null;
+    }>(
+      `SELECT tmdb_id as id, type, title, original_title as originalTitle,
+              year, popularity, rating, overview, backdrop_path as backdrop,
+              poster_path as poster, imdb_id as imdbId, genres, runtime,
+              category, hydrated_at as hydratedAt
+       FROM titles
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY popularity DESC
+       LIMIT ?`,
+      ...params
+    );
+
+    const useAi = isAiCoversEnabled();
+    return rows.map((r) => {
+      const seedMatch = useAi
+        ? SEED_CATALOG.find((s) => s.id === r.id && s.type === r.type)
+        : undefined;
+      let parsedGenres: NormalizedGenre[] = [];
+      try {
+        const parsed = JSON.parse(r.genres);
+        if (Array.isArray(parsed)) parsedGenres = parsed as NormalizedGenre[];
+      } catch {
+        parsedGenres = [];
+      }
+      return {
+        id: r.id,
+        imdbId: r.imdbId,
+        type: r.type,
+        title: r.title,
+        originalTitle: r.originalTitle,
+        year: r.year ?? "",
+        rating: r.rating ?? 0,
+        popularity: r.popularity,
+        category: r.category,
+        overview: r.overview,
+        backdrop: seedMatch?.aiCover ?? r.backdrop,
+        poster: seedMatch?.aiCover ?? r.poster,
+        genres: parsedGenres,
+        runtime: r.runtime,
+        hydratedAt: r.hydratedAt,
+      };
+    });
+  } catch {
+    return [];
+  }
 }
 
 export async function getHomeCatalog(
@@ -940,11 +1082,10 @@ export async function getHomeCatalog(
         ...genreRows.flatMap((g) => g.items.slice(0, 8)),
       ]);
       if (itemsToPersist.length > 0) {
-        void (async () => {
-          for (const item of itemsToPersist) {
-            await upsertCachedTitle(item, { markHydrated: true });
-          }
-        })().catch(() => {});
+        rememberNormalizedTitles(itemsToPersist);
+        scheduleBackgroundTask(
+          upsertCachedTitlesBatch(itemsToPersist, { markHydrated: true })
+        );
       }
 
       const data: HomeCatalogData = {
@@ -1049,12 +1190,21 @@ export async function getHomeCatalog(
       CHRISTMAS_MOVIES.length
     );
 
-    // Defer SQLite cache writes so the initial page render returns immediately
-    void (async () => {
-      for (const item of [...trending, ...newReleases, ...christmas]) {
-        await upsertCachedTitle(item, { markHydrated: true });
-      }
-    })().catch(() => {});
+    // Batch SQLite/Turso cache writes via waitUntil so initial page render returns immediately
+    const tmdbItemsToPersist = dedupeTitles([
+      ...billboard,
+      ...trending,
+      ...newReleases,
+      ...topTen,
+      ...christmas,
+      ...genreRows.flatMap((g) => g.items.slice(0, 8)),
+    ]);
+    if (tmdbItemsToPersist.length > 0) {
+      rememberNormalizedTitles(tmdbItemsToPersist);
+      scheduleBackgroundTask(
+        upsertCachedTitlesBatch(tmdbItemsToPersist, { markHydrated: true })
+      );
+    }
 
     const data: HomeCatalogData = {
       billboard,
@@ -1155,23 +1305,32 @@ export async function getTitleDetail(
         return result;
       }
 
-      // If cached row has an IMDb ID and needs richer overview/cast/images, enrich via Cinemeta
-      if (cachedRow) {
-        if (cachedRow.imdbId && (!cachedRow.overview || !cachedRow.backdrop)) {
+      // Check Turso/SQLite cached row OR in-memory catalog cache (for cold/no-DB Workers)
+      const resolveFromRow = async (
+        row: NormalizedTitle
+      ): Promise<NormalizedTitleDetail> => {
+        if (
+          row.imdbId &&
+          (!row.overview || !row.backdrop || type === "tv")
+        ) {
           const cineEnriched = await fetchCinemetaTitleDetail(
             type,
-            cachedRow.imdbId
+            row.imdbId
           ).catch(() => null);
           if (cineEnriched) {
             const similarRows = await getLocalCatalogRows({
-              category: cineEnriched.category || cachedRow.category || type,
+              category: cineEnriched.category || row.category || type,
               limit: 8,
-            });
+            }).catch(() => []);
             const merged: NormalizedTitleDetail = {
               ...cineEnriched,
-              id: cachedRow.id,
+              id: row.id,
+              title: row.title || cineEnriched.title,
+              year: row.year || cineEnriched.year,
+              poster: cineEnriched.poster || row.poster,
+              backdrop: cineEnriched.backdrop || row.backdrop,
               similar: similarRows.filter(
-                (x) => !(x.id === cachedRow.id && x.type === cachedRow.type)
+                (x) => !(x.id === row.id && x.type === row.type)
               ),
             };
             titleDetailCache.set(cacheKey, {
@@ -1184,14 +1343,15 @@ export async function getTitleDetail(
 
         const sameCategorySimilar = (
           await getLocalCatalogRows({
-            category: cachedRow.category || type,
+            category: row.category || type,
             limit: 8,
-          })
-        ).filter((x) => !(x.id === cachedRow.id && x.type === cachedRow.type));
+          }).catch(() => [])
+        ).filter((x) => !(x.id === row.id && x.type === row.type));
+
         const result: NormalizedTitleDetail = {
-          ...cachedRow,
+          ...row,
           overview:
-            cachedRow.overview ||
+            row.overview ||
             "Indexed in the Reel catalog. Stream via available embeds or search verified download sources below.",
           cast: [],
           similar: sameCategorySimilar,
@@ -1204,33 +1364,91 @@ export async function getTitleDetail(
           data: result,
         });
         return result;
+      };
+
+      const knownRow = cachedRow ?? findInMemoryCatalogTitle(type, tmdbId);
+      if (knownRow) {
+        return resolveFromRow(knownRow);
       }
 
-      // Live Braflix/Cinemeta lookup when title is absent from SQLite (e.g. cold serverless instance)
+      // Live Braflix/Cinemeta lookup when title is absent from SQLite/memory (e.g. cold serverless instance)
       const braflix = await fetchBraflixMeta(type, String(tmdbId)).catch(() => ({
         status: 500,
         media: null,
       }));
-      if (braflix.media?.imdbId) {
-        const cine = await fetchCinemetaTitleDetail(
+      if (braflix.media) {
+        const cine = braflix.media.imdbId
+          ? await fetchCinemetaTitleDetail(type, braflix.media.imdbId).catch(
+              () => null
+            )
+          : null;
+
+        const merged: NormalizedTitleDetail = cine
+          ? {
+              ...cine,
+              id: braflix.media.tmdbId || tmdbId,
+              imdbId: braflix.media.imdbId || cine.imdbId,
+              title: braflix.media.title || cine.title,
+              year: braflix.media.year || cine.year,
+              poster: cine.poster || braflix.media.poster || null,
+              backdrop: cine.backdrop || braflix.media.backdrop || null,
+            }
+          : {
+              id: braflix.media.tmdbId || tmdbId,
+              imdbId: braflix.media.imdbId || null,
+              type: braflix.media.type === "tv" ? "tv" : type,
+              title: braflix.media.title || `Title #${tmdbId}`,
+              originalTitle: braflix.media.title || `Title #${tmdbId}`,
+              year: braflix.media.year || "",
+              rating: 0,
+              popularity: 100,
+              category: type,
+              overview: "",
+              backdrop: braflix.media.backdrop || null,
+              poster: braflix.media.poster || null,
+              genres: [],
+              runtime: null,
+              cast: [],
+              similar: [],
+              videos: [],
+              seasons: [],
+              initialEpisodes: [],
+            };
+
+        scheduleBackgroundTask(upsertCachedTitle(merged, { markHydrated: true }));
+        titleDetailCache.set(cacheKey, {
+          expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
+          data: merged,
+        });
+        return merged;
+      }
+
+      // Forged IMDb numeric ID fallback (Cinemeta items without moviedb_id)
+      if (tmdbId >= 10000) {
+        const paddedImdb = `tt${String(tmdbId).padStart(7, "0")}`;
+        const cineByForgedImdb = await fetchCinemetaTitleDetail(
           type,
-          braflix.media.imdbId
+          paddedImdb
         ).catch(() => null);
-        if (cine) {
-          const merged: NormalizedTitleDetail = {
-            ...cine,
-            id: braflix.media.tmdbId || tmdbId,
-            title: braflix.media.title || cine.title,
-            year: braflix.media.year || cine.year,
-            poster: cine.poster || braflix.media.poster || null,
-            backdrop: cine.backdrop || braflix.media.backdrop || null,
+        if (cineByForgedImdb) {
+          const result: NormalizedTitleDetail = {
+            ...cineByForgedImdb,
+            id: tmdbId,
           };
-          void upsertCachedTitle(merged, { markHydrated: true }).catch(() => {});
           titleDetailCache.set(cacheKey, {
             expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
-            data: merged,
+            data: result,
           });
-          return merged;
+          return result;
+        }
+      }
+
+      // Cold isolate fallback: warm home catalog once in case user tapped a home card right after isolate spin-up
+      if (recentNormalizedTitlesMap.size === 0) {
+        await getHomeCatalog().catch(() => null);
+        const warmedRow = findInMemoryCatalogTitle(type, tmdbId);
+        if (warmedRow) {
+          return resolveFromRow(warmedRow);
         }
       }
 
@@ -1437,11 +1655,10 @@ export async function getGenreTitles(
         rotationSeed + 89,
         CHRISTMAS_MOVIES.length
       );
-      void (async () => {
-        for (const item of picks) {
-          await upsertCachedTitle(item, { markHydrated: true });
-        }
-      })().catch(() => {});
+      rememberNormalizedTitles(picks);
+      scheduleBackgroundTask(
+        upsertCachedTitlesBatch(picks, { markHydrated: true })
+      );
       genreTitlesCache.set(cacheKey, {
         expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
         data: picks,
@@ -1462,11 +1679,10 @@ export async function getGenreTitles(
             .map(cinemetaItemToNormalizedTitle)
         );
         if (live.length > 0) {
-          void (async () => {
-            for (const item of live.slice(0, 24)) {
-              await upsertCachedTitle(item, { markHydrated: true });
-            }
-          })().catch(() => {});
+          rememberNormalizedTitles(live);
+          scheduleBackgroundTask(
+            upsertCachedTitlesBatch(live.slice(0, 24), { markHydrated: true })
+          );
           const rotated = rotateAndMixList(live, rotationSeed, 24);
           genreTitlesCache.set(cacheKey, {
             expiresAt: Date.now() + GENRE_CACHE_TTL_MS,

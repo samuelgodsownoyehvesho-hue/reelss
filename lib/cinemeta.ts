@@ -1,7 +1,25 @@
 import { buildSearchVector, getDb, getSqlite } from "./db";
 import { titles } from "./schema";
-import type { NormalizedCastMember, NormalizedGenre, NormalizedTitle } from "./seed-catalog";
+import type {
+  NormalizedCastMember,
+  NormalizedEpisode,
+  NormalizedGenre,
+  NormalizedSeason,
+  NormalizedTitle,
+} from "./seed-catalog";
 import type { NormalizedTitleDetail } from "./tmdb";
+
+export interface CinemetaVideo {
+  season?: number;
+  episode?: number;
+  number?: number;
+  name?: string;
+  title?: string;
+  overview?: string;
+  released?: string;
+  firstAired?: string;
+  thumbnail?: string;
+}
 
 export interface CinemetaItem {
   id: string; // IMDb ID (e.g. tt6263850)
@@ -26,6 +44,7 @@ export interface CinemetaItem {
   };
   cast?: string[];
   director?: string[];
+  videos?: CinemetaVideo[];
 }
 
 function inferCategoryFromGenres(genres: string[] = []): string {
@@ -110,7 +129,6 @@ export async function upsertCinemetaItemToDb(
   item: CinemetaItem
 ): Promise<NormalizedTitle> {
   const normalized = cinemetaItemToNormalizedTitle(item);
-  const db = await getDb();
   const now = Date.now();
   const searchVector = buildSearchVector(
     normalized.title,
@@ -125,8 +143,8 @@ export async function upsertCinemetaItemToDb(
       ? item.moviedb_id
       : null;
 
-  if (!targetTmdbId && normalized.imdbId) {
-    try {
+  try {
+    if (!targetTmdbId && normalized.imdbId) {
       const sqlite = await getSqlite();
       const existing = await sqlite.get<{ tmdb_id: number }>(
         "SELECT tmdb_id FROM titles WHERE imdb_id = ? AND type = ? LIMIT 1",
@@ -136,16 +154,13 @@ export async function upsertCinemetaItemToDb(
       if (existing && existing.tmdb_id > 0) {
         targetTmdbId = existing.tmdb_id;
       }
-    } catch {
-      // Ignore read failure
     }
-  }
 
-  if (!targetTmdbId) {
-    return normalized;
-  }
+    if (!targetTmdbId) {
+      return normalized;
+    }
 
-  try {
+    const db = await getDb();
     await db
       .insert(titles)
       .values({
@@ -191,13 +206,15 @@ export async function upsertCinemetaItemToDb(
       })
       .run();
   } catch {
-    // Non-fatal duplicate or locked DB write
+    // Non-fatal DB unavailability or duplicate/locked DB write
   }
 
-  return {
-    ...normalized,
-    id: targetTmdbId,
-  };
+  return targetTmdbId
+    ? {
+        ...normalized,
+        id: targetTmdbId,
+      }
+    : normalized;
 }
 
 export async function fetchCinemetaCatalog(options: {
@@ -281,6 +298,60 @@ export async function searchCinemeta(query: string): Promise<CinemetaItem[]> {
   }
 }
 
+function extractCinemetaSeasonsAndEpisodes(
+  titleId: number,
+  videos: CinemetaVideo[] | undefined
+): { seasons: NormalizedSeason[]; initialEpisodes: NormalizedEpisode[] } {
+  if (!Array.isArray(videos) || videos.length === 0) {
+    return { seasons: [], initialEpisodes: [] };
+  }
+
+  const bySeason = new Map<number, NormalizedEpisode[]>();
+  const seenKeys = new Set<string>();
+
+  for (const v of videos) {
+    const se = Number(v.season ?? 0);
+    const ep = Number(v.episode ?? v.number ?? 0);
+    if (!Number.isInteger(se) || !Number.isInteger(ep) || se < 1 || ep < 1) {
+      continue;
+    }
+    const dedupeKey = `${se}:${ep}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    const list = bySeason.get(se) ?? [];
+    list.push({
+      id: titleId * 10000 + se * 100 + ep,
+      episodeNumber: ep,
+      seasonNumber: se,
+      name: (v.name || v.title || "").trim() || `Episode ${ep}`,
+      overview: (v.overview || "").trim(),
+      runtime: null,
+      stillPath: v.thumbnail || null,
+      airDate: ((v.released || v.firstAired || "").trim()).slice(0, 10),
+    });
+    bySeason.set(se, list);
+  }
+
+  const seasons: NormalizedSeason[] = Array.from(bySeason.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([seasonNumber, eps]) => ({
+      seasonNumber,
+      name: `Season ${seasonNumber}`,
+      episodeCount: eps.length,
+    }));
+
+  const firstSeasonNum = seasons[0]?.seasonNumber;
+  const initialEpisodes =
+    firstSeasonNum !== undefined
+      ? [...(bySeason.get(firstSeasonNum) ?? [])].sort(
+          (a, b) => a.episodeNumber - b.episodeNumber
+        )
+      : [];
+
+  return { seasons, initialEpisodes };
+}
+
 export async function fetchCinemetaTitleDetail(
   type: "movie" | "tv",
   imdbId: string
@@ -312,13 +383,18 @@ export async function fetchCinemetaTitleDetail(
       profilePath: null,
     }));
 
+    const { seasons, initialEpisodes } =
+      type === "tv"
+        ? extractCinemetaSeasonsAndEpisodes(saved.id, meta.videos)
+        : { seasons: [], initialEpisodes: [] };
+
     return {
       ...saved,
       cast,
       similar: [],
       videos: [],
-      seasons: [],
-      initialEpisodes: [],
+      seasons,
+      initialEpisodes,
     };
   } catch {
     return null;

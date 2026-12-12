@@ -915,7 +915,7 @@ async function tryPassthroughSmallMp4(options: {
   reqSignal: AbortSignal;
 }): Promise<NextResponse | null> {
   const smallCandidates = options.candidateLinks
-    .filter((l) => l.direct && l.size > 0 && l.size <= STRICT_DATA_SAVER_MAX_BYTES)
+    .filter((l) => l.direct && (l.size === 0 || l.size <= STRICT_DATA_SAVER_MAX_BYTES))
     .sort((a, b) => a.size - b.size);
   if (smallCandidates.length === 0) return null;
 
@@ -941,7 +941,10 @@ async function tryPassthroughSmallMp4(options: {
       }
 
       const actualTotal = getUpstreamReportedTotalBytes(upstream);
-      if (actualTotal > STRICT_DATA_SAVER_MAX_BYTES) {
+      if (
+        (smallMp4.size === 0 && actualTotal <= 0) ||
+        actualTotal > STRICT_DATA_SAVER_MAX_BYTES
+      ) {
         options.reqSignal.removeEventListener("abort", onAbort);
         void upstream.stream.cancel().catch(() => {});
         upstreamAbort.abort();
@@ -1339,8 +1342,8 @@ function handleDataSaverJobLookup(req: NextRequest): NextResponse | null {
 export async function HEAD(req: NextRequest) {
   if ((isServerlessDeployment() || !getFfmpegPathOrNull()) && getRemuxServerOrigin()) {
     try {
-      const proxied = await proxyToRemuxServer(req);
-      if (proxied) return proxied;
+      const proxied = await proxyToRemuxServer(req, { timeoutMs: 12_000 });
+      if (proxied && proxied.status < 500) return proxied;
     } catch {
       // Fall back to local passthrough/Braflix logic if remote remux host is unreachable
     }
@@ -1625,8 +1628,8 @@ export async function HEAD(req: NextRequest) {
 export async function POST(req: NextRequest) {
   if ((isServerlessDeployment() || !getFfmpegPathOrNull()) && getRemuxServerOrigin()) {
     try {
-      const proxied = await proxyToRemuxServer(req);
-      if (proxied) return proxied;
+      const proxied = await proxyToRemuxServer(req, { timeoutMs: 12_000 });
+      if (proxied && proxied.status < 500) return proxied;
     } catch {
       // Fall back to local serverless logic if remote remux host is unreachable
     }
@@ -2074,8 +2077,8 @@ export async function POST(req: NextRequest) {
 export async function GET(req: NextRequest) {
   if ((isServerlessDeployment() || !getFfmpegPathOrNull()) && getRemuxServerOrigin()) {
     try {
-      const proxied = await proxyToRemuxServer(req);
-      if (proxied) return proxied;
+      const proxied = await proxyToRemuxServer(req, { timeoutMs: 15_000 });
+      if (proxied && proxied.status < 500) return proxied;
     } catch {
       // Fall back to local passthrough/Braflix logic if remote remux host is unreachable
     }

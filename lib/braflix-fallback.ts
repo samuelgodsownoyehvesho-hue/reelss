@@ -374,6 +374,64 @@ export interface BraflixCdnFallbackSuccess {
   disposition: string;
 }
 
+async function resolveTargetAndManifest(options: {
+  tid?: string;
+  title?: string;
+  year?: string;
+  type?: "movie" | "tv";
+  se?: number;
+  ep?: number;
+}): Promise<{
+  target: ResolvedBraflixTarget;
+  fetched: { id: string; host: string; manifest: UpstreamManifestPayload };
+} | null> {
+  const primaryTarget = await resolveBraflixTargetId({
+    tid: options.tid,
+    title: options.title,
+    year: options.year,
+    type: options.type,
+  });
+
+  if (primaryTarget) {
+    const fetched = await fetchBraflixManifest({
+      type: primaryTarget.type,
+      id: primaryTarget.id,
+      fallbackIds: [primaryTarget.imdbId],
+      se: options.se,
+      ep: options.ep,
+    });
+    if (fetched?.manifest.downloads?.length) {
+      return { target: primaryTarget, fetched };
+    }
+  }
+
+  // If a numeric/forged ID failed on Braflix but a real title was supplied, resolve via title/Cinemeta
+  if (options.tid && options.title) {
+    const byTitleTarget = await resolveBraflixTargetId({
+      title: options.title,
+      year: options.year,
+      type: options.type,
+    });
+    if (
+      byTitleTarget &&
+      (!primaryTarget || byTitleTarget.id !== primaryTarget.id)
+    ) {
+      const fetchedByTitle = await fetchBraflixManifest({
+        type: byTitleTarget.type,
+        id: byTitleTarget.id,
+        fallbackIds: [byTitleTarget.imdbId],
+        se: options.se,
+        ep: options.ep,
+      });
+      if (fetchedByTitle?.manifest.downloads?.length) {
+        return { target: byTitleTarget, fetched: fetchedByTitle };
+      }
+    }
+  }
+
+  return null;
+}
+
 export async function resolveBraflixCdnFallbackUrl(options: {
   tid?: string;
   title?: string;
@@ -386,31 +444,23 @@ export async function resolveBraflixCdnFallbackUrl(options: {
   explicitName?: string;
   signal?: AbortSignal;
 }): Promise<BraflixCdnFallbackSuccess | { ok: false }> {
-  const target = await resolveBraflixTargetId({
+  const resolvedPair = await resolveTargetAndManifest({
     tid: options.tid,
     title: options.title,
     year: options.year,
     type: options.type,
-  });
-  if (!target) {
-    return { ok: false };
-  }
-
-  const fetched = await fetchBraflixManifest({
-    type: target.type,
-    id: target.id,
-    fallbackIds: [target.imdbId],
     se: options.se,
     ep: options.ep,
   });
-  if (!fetched || !fetched.manifest.downloads?.length) {
+  if (!resolvedPair) {
     return { ok: false };
   }
 
+  const { target, fetched } = resolvedPair;
   const resolvedId = fetched.id;
   const format: "mp4" | "mkv" = options.format === "mkv" ? "mkv" : "mp4";
   const matched = matchDownloadTier(
-    fetched.manifest.downloads,
+    fetched.manifest.downloads ?? [],
     options.quality || "360p"
   );
   if (!matched) {
@@ -502,28 +552,22 @@ export async function fetchBraflixAsMovieboxLinks(options: {
   se?: number;
   ep?: number;
 }): Promise<MovieboxLinkItem[]> {
-  const target = await resolveBraflixTargetId({
+  const resolvedPair = await resolveTargetAndManifest({
     tid: options.id,
     title: options.title,
     year: options.year,
     type: options.type,
-  });
-  if (!target) return [];
-
-  const fetched = await fetchBraflixManifest({
-    type: target.type,
-    id: target.id,
-    fallbackIds: [target.imdbId],
     se: options.se,
     ep: options.ep,
   });
-  if (!fetched?.manifest.downloads?.length) return [];
+  if (!resolvedPair) return [];
 
+  const { target, fetched } = resolvedPair;
   const resolvedId = fetched.id;
   const se = Math.max(1, options.se ?? 1);
   const ep = Math.max(1, options.ep ?? 1);
 
-  return fetched.manifest.downloads
+  return (fetched.manifest.downloads ?? [])
     .map((item): MovieboxLinkItem | null => {
       const resolution =
         item.height ||
@@ -552,6 +596,10 @@ export async function fetchBraflixAsMovieboxLinks(options: {
         fileParams.set("ep", String(ep));
       }
 
+      const downloadUrl = `/api/file?${fileParams.toString()}`;
+      const streamParams = new URLSearchParams(fileParams);
+      streamParams.set("disposition", "inline");
+
       return {
         id: `braflix-${resolvedId}-${item.quality || resolution}`,
         quality: item.quality || `${resolution}p`,
@@ -562,8 +610,8 @@ export async function fetchBraflixAsMovieboxLinks(options: {
         sizeLabel: item.sizeLabel || (size > 0 ? formatByteSizeLabel(size) : "Direct MP4"),
         direct: true,
         signCookie: "",
-        streamUrl: directMp4Url,
-        downloadUrl: `/api/file?${fileParams.toString()}`,
+        streamUrl: `/api/file?${streamParams.toString()}`,
+        downloadUrl,
       };
     })
     .filter((entry): entry is MovieboxLinkItem => entry !== null)

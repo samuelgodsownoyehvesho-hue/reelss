@@ -37,8 +37,13 @@ export function getRemuxServerOrigin(): string | null {
   }
 }
 
+export interface ProxyToRemuxOptions {
+  timeoutMs?: number;
+}
+
 export async function proxyToRemuxServer(
-  req: NextRequest
+  req: NextRequest,
+  options: ProxyToRemuxOptions = {}
 ): Promise<NextResponse | null> {
   const origin = getRemuxServerOrigin();
   if (!origin) return null;
@@ -67,13 +72,24 @@ export async function proxyToRemuxServer(
   const hasBody = method !== "GET" && method !== "HEAD";
   const body = hasBody ? await req.arrayBuffer() : undefined;
 
-  const upstreamRes = await fetch(targetUrl, {
-    method,
-    headers,
-    body,
-    redirect: "manual",
-    signal: req.signal,
-  });
+  const timeoutMs = Math.max(1000, options.timeoutMs ?? 12_000);
+  const timeoutSig = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = req.signal
+    ? AbortSignal.any([req.signal, timeoutSig])
+    : timeoutSig;
+
+  let upstreamRes: Response;
+  try {
+    upstreamRes = await fetch(targetUrl, {
+      method,
+      headers,
+      body,
+      redirect: "manual",
+      signal: combinedSignal,
+    });
+  } catch {
+    return null;
+  }
 
   const outHeaders = new Headers({
     "Access-Control-Allow-Origin": "*",

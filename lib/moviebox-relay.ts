@@ -4,6 +4,7 @@ import {
   resolveBraflixCdnFallbackUrl,
 } from "./braflix-fallback";
 import { openMovieboxRelayResponse } from "./moviebox-relay-core";
+import { getRemuxServerOrigin, proxyToRemuxServer } from "./remux-proxy";
 import {
   applyChunkedStreamingHeaders,
   applySafeContentLengthHeader,
@@ -107,9 +108,10 @@ export async function handleMovieboxRelay(
   req.signal.addEventListener("abort", onAbort, { once: true });
 
   try {
-    // On serverless platforms (Vercel/Netlify), never stream multi-hundred MB videos through
-    // the serverless function — hand off directly via 302 redirect to the CDN whenever available.
-    if (isServerlessDeployment()) {
+    // On serverless platforms, if no explicit direct CDN URL (`u=`) was passed, hand off
+    // directly via 302 redirect to Braflix CDN whenever available instead of failing resolution.
+    const explicitUrl = req.nextUrl.searchParams.get("u")?.trim();
+    if (isServerlessDeployment() && !explicitUrl) {
       const directFallback = await tryBraflixRelayFallback(
         req,
         mode,
@@ -138,6 +140,14 @@ export async function handleMovieboxRelay(
       if (directFallback) {
         cleanupAbort();
         return directFallback;
+      }
+
+      if (isServerlessDeployment() && getRemuxServerOrigin()) {
+        const proxied = await proxyToRemuxServer(req, { timeoutMs: 12_000 });
+        if (proxied && proxied.status < 500) {
+          cleanupAbort();
+          return proxied;
+        }
       }
 
       upstreamAbort.abort();

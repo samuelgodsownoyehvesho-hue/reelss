@@ -21,6 +21,7 @@ export async function fetchBraflixMeta(
       ? `/api/download/tv/${encodeURIComponent(id)}/1?json=1`
       : `/api/download/movie/${encodeURIComponent(id)}`;
 
+  let saw404 = false;
   for (const host of [PRIMARY_DOWNLOAD_HOST, SECONDARY_DOWNLOAD_HOST]) {
     try {
       const res = await fetch(`${host}${path}`, {
@@ -29,17 +30,20 @@ export async function fetchBraflixMeta(
         next: { revalidate: 3600 },
       });
       if (res.status === 404) {
-        return { status: 404, media: null };
+        saw404 = true;
+        continue;
       }
       if (res.ok) {
         const json = (await res.json()) as { media?: BraflixMediaMeta };
-        return { status: 200, media: json.media ?? null };
+        if (json.media) {
+          return { status: 200, media: json.media };
+        }
       }
     } catch {
       // try next host
     }
   }
-  return { status: 503, media: null };
+  return { status: saw404 ? 404 : 503, media: null };
 }
 
 export interface UpstreamDownloadItem {

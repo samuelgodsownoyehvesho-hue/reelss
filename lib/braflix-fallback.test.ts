@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { NextRequest } from "next/server";
 import {
   evaluateTitleMatchStrength,
+  fetchBraflixAsMovieboxLinks,
   isServerlessDeployment,
   resolveBraflixTargetId,
 } from "./braflix-fallback";
 import { normalizeMovieboxLinks } from "./moviebox";
+import { proxyToRemuxServer } from "./remux-proxy";
 import { buildDataSaver360Href } from "./series-utils";
 
 test("isServerlessDeployment detects Vercel, Netlify, and AWS Lambda runtimes", () => {
@@ -151,4 +154,74 @@ test("buildDataSaver360Href preserves tid when distinct from subject id", () => 
   assert.equal(distinctParams.get("se"), "1");
   assert.equal(distinctParams.get("ep"), "2");
   assert.equal(distinctParams.get("format"), "mkv");
+});
+
+test("fetchBraflixAsMovieboxLinks sets disposition=inline on streamUrl and keeps attachment downloadUrl", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        downloads: [
+          {
+            quality: "720p",
+            height: 720,
+            size: 750_000_000,
+            mp4: "https://dl.braflix.dev/download/movie/550?quality=720p",
+          },
+          {
+            quality: "360p",
+            height: 360,
+            size: 320_000_000,
+            mp4: "https://dl.braflix.dev/download/movie/550?quality=360p",
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    )) as typeof fetch;
+
+  try {
+    const links = await fetchBraflixAsMovieboxLinks({
+      id: "550",
+      type: "movie",
+      title: "Fight Club",
+    });
+    assert.equal(links.length, 2);
+    assert.equal(links[0].resolution, 360);
+    assert.equal(links[1].resolution, 720);
+
+    const streamParams = new URLSearchParams(links[0].streamUrl.split("?")[1]);
+    const downloadParams = new URLSearchParams(links[0].downloadUrl.split("?")[1]);
+    assert.ok(links[0].streamUrl.startsWith("/api/file?"));
+    assert.equal(streamParams.get("disposition"), "inline");
+    assert.equal(downloadParams.get("disposition"), null);
+    assert.equal(downloadParams.get("quality"), "360p");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("proxyToRemuxServer short-circuits on loop header and returns null when upstream drops connection", async () => {
+  const prevRemux = process.env.REMUX_SERVER_URL;
+  const originalFetch = globalThis.fetch;
+  process.env.REMUX_SERVER_URL = "https://reelss-1.onrender.com";
+
+  try {
+    const loopReq = new NextRequest("https://reel.example.com/api/moviebox?type=movie&id=550", {
+      headers: { "x-reel-remux-proxy": "1" },
+    });
+    const loopRes = await proxyToRemuxServer(loopReq);
+    assert.equal(loopRes, null);
+
+    globalThis.fetch = (async () => {
+      throw new Error("ERR_CONNECTION_CLOSED");
+    }) as typeof fetch;
+
+    const cleanReq = new NextRequest("https://reel.example.com/api/moviebox?type=movie&id=550");
+    const failedRes = await proxyToRemuxServer(cleanReq, { timeoutMs: 2000 });
+    assert.equal(failedRes, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevRemux === undefined) delete process.env.REMUX_SERVER_URL;
+    else process.env.REMUX_SERVER_URL = prevRemux;
+  }
 });

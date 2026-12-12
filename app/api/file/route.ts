@@ -36,6 +36,7 @@ async function resolveFileDownloadTarget(req: NextRequest): Promise<
       id: string;
       quality: string;
       format: "mp4" | "mkv";
+      dispositionMode: "inline" | "attachment";
       targetUrl: string;
       headRes: Response | null;
       startTime: number;
@@ -51,6 +52,8 @@ async function resolveFileDownloadTarget(req: NextRequest): Promise<
   const qualityParam = sp.get("quality") || "360p";
   const format: "mp4" | "mkv" = sp.get("format") === "mkv" ? "mkv" : "mp4";
   const sub = sp.get("sub")?.trim() || "";
+  const dispositionMode: "inline" | "attachment" =
+    sp.get("disposition") === "inline" ? "inline" : "attachment";
 
   if ((type !== "movie" && type !== "tv") || !id) {
     return {
@@ -191,6 +194,7 @@ async function resolveFileDownloadTarget(req: NextRequest): Promise<
     id,
     quality: matched.quality,
     format,
+    dispositionMode,
     targetUrl,
     headRes,
     startTime,
@@ -217,7 +221,7 @@ export async function HEAD(req: NextRequest) {
     return resolved.response;
   }
 
-  const { headRes, type, id, quality, format } = resolved;
+  const { headRes, type, id, quality, format, dispositionMode } = resolved;
   if (
     headRes &&
     headRes.status >= 200 &&
@@ -229,7 +233,10 @@ export async function HEAD(req: NextRequest) {
       contentType:
         headRes.headers.get("content-type") ||
         (format === "mkv" ? "video/x-matroska" : "video/mp4"),
-      attachmentFilename: `${type}-${id}-${quality}.${format}`,
+      attachmentFilename:
+        dispositionMode === "inline"
+          ? null
+          : `${type}-${id}-${quality}.${format}`,
       acceptRanges: true,
     });
     const len = headRes.headers.get("content-length");
@@ -265,7 +272,16 @@ export async function GET(req: NextRequest) {
     return resolved.response;
   }
 
-  const { headRes, targetUrl, type, id, quality, format, startTime } = resolved;
+  const {
+    headRes,
+    targetUrl,
+    type,
+    id,
+    quality,
+    format,
+    dispositionMode,
+    startTime,
+  } = resolved;
 
   // Prefer 302 redirect when HEAD confirms valid stream
   if (
@@ -336,7 +352,10 @@ export async function GET(req: NextRequest) {
       const outHeaders = new Headers(CORS_HEADERS);
       applyChunkedStreamingHeaders(outHeaders, {
         contentType,
-        attachmentFilename: `${type}-${id}-${quality}.${format}`,
+        attachmentFilename:
+          dispositionMode === "inline"
+            ? null
+            : `${type}-${id}-${quality}.${format}`,
         acceptRanges: true,
       });
       if (contentRange) outHeaders.set("Content-Range", contentRange);

@@ -1,6 +1,9 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getTitleDetail, getTvSeasonEpisodes } from "@/lib/tmdb";
+import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
+import { fetchBraflixAsMovieboxLinks } from "@/lib/braflix-fallback";
+import { fetchBraflixMeta } from "@/lib/file-resolver";
 import {
   getMovieboxSubjectDetail,
   isPlaceholderMovieboxTitle,
@@ -30,6 +33,19 @@ export async function generateMetadata({
     };
   }
 
+  if (/^tt\d{5,10}$/.test(trimmed)) {
+    const cine =
+      (await fetchCinemetaTitleDetail(type, trimmed).catch(() => null)) ||
+      (await fetchCinemetaTitleDetail(
+        type === "movie" ? "tv" : "movie",
+        trimmed
+      ).catch(() => null));
+    return {
+      title: cine?.title ? `Watch ${cine.title}` : "Watch",
+      robots: { index: false, follow: false },
+    };
+  }
+
   const tmdbId = Number(trimmed);
   if (!Number.isInteger(tmdbId) || tmdbId <= 0) return { title: "Watch" };
 
@@ -51,9 +67,14 @@ export default async function WatchPage({
 
   const trimmed = id.trim();
   const isDirectSubjectId = /^\d{13,}$/.test(trimmed);
-  const tmdbId = isDirectSubjectId ? 0 : Number(trimmed);
+  const isImdbId = /^tt\d{5,10}$/.test(trimmed);
+  const tmdbId = isDirectSubjectId || isImdbId ? 0 : Number(trimmed);
 
-  if (!isDirectSubjectId && (!Number.isInteger(tmdbId) || tmdbId <= 0)) {
+  if (
+    !isDirectSubjectId &&
+    !isImdbId &&
+    (!Number.isInteger(tmdbId) || tmdbId <= 0)
+  ) {
     notFound();
   }
 
@@ -79,7 +100,17 @@ export default async function WatchPage({
         ? resolved.title
         : `Title #${trimmed}`);
 
-    const directStreams = (resolved?.links ?? []).filter((l) => l.direct);
+    let directStreams = (resolved?.links ?? []).filter((l) => l.direct);
+    if (directStreams.length === 0) {
+      directStreams = await fetchBraflixAsMovieboxLinks({
+        id: trimmed,
+        type: effectiveType,
+        title: mb?.title,
+        year: mb?.year,
+        se: effectiveType === "tv" ? season : undefined,
+        ep: effectiveType === "tv" ? episode : undefined,
+      }).catch(() => []);
+    }
 
     return (
       <Player
@@ -101,6 +132,78 @@ export default async function WatchPage({
         season={season}
         episode={episode}
         episodes={[]}
+        initialSeconds={initialSeconds}
+      />
+    );
+  }
+
+  if (isImdbId) {
+    const cine =
+      (await fetchCinemetaTitleDetail(type, trimmed).catch(() => null)) ||
+      (await fetchCinemetaTitleDetail(
+        type === "movie" ? "tv" : "movie",
+        trimmed
+      ).catch(() => null));
+    const effectiveType = cine?.type ?? type;
+    const braflix = await fetchBraflixMeta(effectiveType, trimmed).catch(() => ({
+      status: 0,
+      media: null,
+    }));
+    const resolvedName =
+      cine?.title || braflix.media?.title || `IMDb ${trimmed}`;
+    const resolvedYear = cine?.year || braflix.media?.year || "";
+    const resolvedId = braflix.media?.tmdbId || cine?.id || 0;
+
+    let directStreams = await fetchBraflixAsMovieboxLinks({
+      id: resolvedId ? String(resolvedId) : trimmed,
+      type: effectiveType,
+      title: resolvedName,
+      year: resolvedYear,
+      se: effectiveType === "tv" ? season : undefined,
+      ep: effectiveType === "tv" ? episode : undefined,
+    }).catch(() => []);
+
+    if (directStreams.length === 0) {
+      const mbResolved = await resolveMovieboxLinks({
+        id: trimmed,
+        type: effectiveType,
+        title: resolvedName,
+        year: resolvedYear,
+        se: effectiveType === "tv" ? season : 0,
+        ep: effectiveType === "tv" ? episode : 0,
+      }).catch(() => null);
+      directStreams = (mbResolved?.links ?? []).filter((l) => l.direct);
+    }
+
+    const episodes =
+      effectiveType === "tv"
+        ? cine?.initialEpisodes && season === cine.seasons[0]?.seasonNumber
+          ? cine.initialEpisodes
+          : resolvedId > 0
+            ? await getTvSeasonEpisodes(resolvedId, season).catch(() => [])
+            : []
+        : [];
+
+    return (
+      <Player
+        title={{
+          id: resolvedId,
+          imdbId: trimmed,
+          type: effectiveType,
+          title: resolvedName,
+          year: resolvedYear,
+          rating: cine?.rating ?? 0,
+          category: effectiveType,
+          overview: cine?.overview ?? "",
+          backdrop: cine?.backdrop ?? braflix.media?.backdrop ?? null,
+          poster: cine?.poster ?? braflix.media?.poster ?? null,
+          genres: cine?.genres ?? [],
+        }}
+        watchId={trimmed}
+        directStreams={directStreams.length > 0 ? directStreams : undefined}
+        season={season}
+        episode={episode}
+        episodes={episodes}
         initialSeconds={initialSeconds}
       />
     );

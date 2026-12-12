@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getTitleDetail } from "@/lib/tmdb";
-import { getMovieboxSubjectDetail } from "@/lib/moviebox";
+import {
+  getMovieboxSubjectDetail,
+  isPlaceholderMovieboxTitle,
+} from "@/lib/moviebox";
 import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
+import { isServerlessDeployment } from "@/lib/braflix-fallback";
+import { getRemuxServerOrigin, proxyToRemuxServer } from "@/lib/remux-proxy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,6 +19,9 @@ export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
   const typeParam = sp.get("type") === "tv" ? "tv" : "movie";
   const rawId = sp.get("id")?.trim() || "";
+  const hintTitle = sp.get("title")?.trim() || "";
+  const hintYear = sp.get("year")?.trim().slice(0, 4) || "";
+  const hintImdbId = sp.get("imdbId")?.trim() || "";
 
   if (!rawId) {
     return NextResponse.json(
@@ -43,7 +51,46 @@ export async function GET(req: NextRequest) {
               backdrop: mb.backdrop,
               poster: mb.poster,
               genres: [],
-              runtime: mb.durationSeconds ? Math.round(mb.durationSeconds / 60) : null,
+              runtime: mb.durationSeconds
+                ? Math.round(mb.durationSeconds / 60)
+                : null,
+              cast: [],
+              similar: [],
+              videos: [],
+              seasons: [],
+              initialEpisodes: [],
+            },
+          },
+          { status: 200, headers: CORS_HEADERS }
+        );
+      }
+
+      if (isServerlessDeployment() && getRemuxServerOrigin()) {
+        const proxied = await proxyToRemuxServer(req, { timeoutMs: 8_000 });
+        if (proxied && proxied.ok) {
+          return proxied;
+        }
+      }
+
+      if (hintTitle && !isPlaceholderMovieboxTitle(hintTitle)) {
+        return NextResponse.json(
+          {
+            code: 0,
+            detail: {
+              id: 0,
+              subjectId: rawId,
+              imdbId: /^tt\d{5,10}$/.test(hintImdbId) ? hintImdbId : null,
+              type: typeParam,
+              title: hintTitle,
+              originalTitle: hintTitle,
+              year: hintYear,
+              rating: 0,
+              popularity: 0,
+              overview: "",
+              backdrop: null,
+              poster: null,
+              genres: [],
+              runtime: null,
               cast: [],
               similar: [],
               videos: [],
@@ -67,14 +114,7 @@ export async function GET(req: NextRequest) {
         return NextResponse.json(
           {
             code: 0,
-            detail: {
-              ...cine,
-              cast: [],
-              similar: [],
-              videos: [],
-              seasons: [],
-              initialEpisodes: [],
-            },
+            detail: cine,
           },
           { status: 200, headers: CORS_HEADERS }
         );
@@ -89,6 +129,32 @@ export async function GET(req: NextRequest) {
           { code: 0, detail },
           { status: 200, headers: CORS_HEADERS }
         );
+      }
+
+      if (/^tt\d{5,10}$/.test(hintImdbId)) {
+        const cineByHint = await fetchCinemetaTitleDetail(
+          typeParam,
+          hintImdbId
+        ).catch(() => null);
+        if (cineByHint) {
+          return NextResponse.json(
+            {
+              code: 0,
+              detail: {
+                ...cineByHint,
+                id: numId,
+              },
+            },
+            { status: 200, headers: CORS_HEADERS }
+          );
+        }
+      }
+    }
+
+    if (isServerlessDeployment() && getRemuxServerOrigin()) {
+      const proxied = await proxyToRemuxServer(req, { timeoutMs: 8_000 });
+      if (proxied && proxied.ok) {
+        return proxied;
       }
     }
 

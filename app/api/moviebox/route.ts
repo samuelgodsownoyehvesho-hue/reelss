@@ -7,7 +7,11 @@ import { titles } from "@/lib/schema";
 import { getTitleDetail } from "@/lib/tmdb";
 import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
 import { fetchBraflixMeta } from "@/lib/file-resolver";
-import { fetchBraflixAsMovieboxLinks } from "@/lib/braflix-fallback";
+import {
+  fetchBraflixAsMovieboxLinks,
+  isServerlessDeployment,
+} from "@/lib/braflix-fallback";
+import { getRemuxServerOrigin, proxyToRemuxServer } from "@/lib/remux-proxy";
 import {
   getMovieboxSubjectDetail,
   isPlaceholderMovieboxTitle,
@@ -71,6 +75,29 @@ export async function GET(req: NextRequest) {
       { error: "Invalid parameters", code: 400 },
       { status: 400, headers: CORS_HEADERS }
     );
+  }
+
+  if (
+    isServerlessDeployment() &&
+    getRemuxServerOrigin() &&
+    req.headers.get("x-reel-remux-proxy") !== "1"
+  ) {
+    const proxied = await proxyToRemuxServer(req, { timeoutMs: 10_000 });
+    if (proxied && proxied.ok) {
+      const cloneJson = (await proxied
+        .clone()
+        .json()
+        .catch(() => null)) as MovieboxResolvePayload | null;
+      if (cloneJson && Array.isArray(cloneJson.links) && cloneJson.links.length > 0) {
+        return NextResponse.json<MovieboxResolvePayload>(cloneJson, {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+    }
   }
 
   const { id, se, ep, absEp } = parsed.data;
