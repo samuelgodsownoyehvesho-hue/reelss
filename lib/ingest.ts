@@ -4,8 +4,12 @@ import zlib from "node:zlib";
 import readline from "node:readline";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type Database from "better-sqlite3";
-import { buildSearchVector, getSqlite } from "./db";
+import {
+  buildSearchVector,
+  getSqlite,
+  type AsyncSqliteBatchStatement,
+  type AsyncSqliteClient,
+} from "./db";
 
 export type ExportKind = "movie" | "tv";
 
@@ -208,19 +212,20 @@ export async function downloadExportWithFallback(
 export async function streamIngestNdjsonFile(
   filePath: string,
   kind: ExportKind,
-  sqlite: Database.Database = getSqlite(),
+  sqlite?: AsyncSqliteClient,
   options: {
     batchSize?: number;
     reconcile?: boolean;
     exportDate?: string;
   } = {}
 ): Promise<IngestStats> {
+  const client = sqlite ?? (await getSqlite());
   const startedAt = Date.now();
   const batchSize = options.batchSize ?? 5000;
   const reconcile = options.reconcile ?? false;
   const exportDate = options.exportDate ?? formatExportDate(new Date());
 
-  const upsertStmt = sqlite.prepare(`
+  const upsertSql = `
     INSERT INTO titles (
       tmdb_id, type, title, original_title, popularity,
       overview, genres, category, status, search_vector, updated_at
@@ -241,32 +246,32 @@ export async function streamIngestNdjsonFile(
       END,
       status = 'active',
       updated_at = excluded.updated_at
-  `);
+  `;
 
-  const flushBatch = sqlite.transaction(
-    (
-      rows: Array<{
-        tmdbId: number;
-        title: string;
-        originalTitle: string;
-        popularity: number;
-        searchVector: string;
-      }>
-    ) => {
-      for (const row of rows) {
-        upsertStmt.run(
-          row.tmdbId,
-          kind,
-          row.title,
-          row.originalTitle,
-          row.popularity,
-          kind,
-          row.searchVector,
-          startedAt
-        );
-      }
-    }
-  );
+  const flushBatch = async (
+    rows: Array<{
+      tmdbId: number;
+      title: string;
+      originalTitle: string;
+      popularity: number;
+      searchVector: string;
+    }>
+  ) => {
+    const statements: AsyncSqliteBatchStatement[] = rows.map((row) => ({
+      sql: upsertSql,
+      params: [
+        row.tmdbId,
+        kind,
+        row.title,
+        row.originalTitle,
+        row.popularity,
+        kind,
+        row.searchVector,
+        startedAt,
+      ],
+    }));
+    await client.batch(statements);
+  };
 
   let rowsRead = 0;
   let rowsSkipped = 0;
@@ -310,27 +315,27 @@ export async function streamIngestNdjsonFile(
     });
 
     if (batch.length >= batchSize) {
-      flushBatch(batch);
+      await flushBatch(batch);
       rowsUpserted += batch.length;
       batch = [];
     }
   }
 
   if (batch.length > 0) {
-    flushBatch(batch);
+    await flushBatch(batch);
     rowsUpserted += batch.length;
     batch = [];
   }
 
   let rowsMarkedRemoved = 0;
   if (reconcile && rowsUpserted > 0) {
-    const res = sqlite
-      .prepare(
-        `UPDATE titles
-         SET status = 'removed'
-         WHERE type = ? AND status = 'active' AND updated_at < ?`
-      )
-      .run(kind, startedAt);
+    const res = await client.run(
+      `UPDATE titles
+       SET status = 'removed'
+       WHERE type = ? AND status = 'active' AND updated_at < ?`,
+      kind,
+      startedAt
+    );
     rowsMarkedRemoved = res.changes;
   }
 
@@ -355,19 +360,20 @@ export async function runDailyIngest(
     maxFallbackDays?: number;
   } = {}
 ): Promise<IngestStats[]> {
-  const sqlite = getSqlite();
+  const sqlite = await getSqlite();
   const kinds = options.kinds ?? ["movie", "tv"];
   const reconcile = options.reconcile ?? true;
   const results: IngestStats[] = [];
 
   for (const kind of kinds) {
     const startedAt = Date.now();
-    const runInsert = sqlite
-      .prepare(
-        `INSERT INTO ingest_runs (kind, export_date, status, started_at)
-         VALUES (?, ?, 'running', ?)`
-      )
-      .run(kind, formatExportDate(new Date()), startedAt);
+    const runInsert = await sqlite.run(
+      `INSERT INTO ingest_runs (kind, export_date, status, started_at)
+       VALUES (?, ?, 'running', ?)`,
+      kind,
+      formatExportDate(new Date()),
+      startedAt
+    );
     const runId = Number(runInsert.lastInsertRowid);
 
     try {
@@ -386,29 +392,26 @@ export async function runDailyIngest(
         }
       );
 
-      sqlite
-        .prepare(
-          `UPDATE ingest_runs
-           SET export_date = ?,
-               file_path = ?,
-               rows_read = ?,
-               rows_skipped = ?,
-               rows_upserted = ?,
-               rows_marked_removed = ?,
-               status = 'completed',
-               finished_at = ?
-           WHERE id = ?`
-        )
-        .run(
-          stats.exportDate,
-          stats.filePath,
-          stats.rowsRead,
-          stats.rowsSkipped,
-          stats.rowsUpserted,
-          stats.rowsMarkedRemoved,
-          Date.now(),
-          runId
-        );
+      await sqlite.run(
+        `UPDATE ingest_runs
+         SET export_date = ?,
+             file_path = ?,
+             rows_read = ?,
+             rows_skipped = ?,
+             rows_upserted = ?,
+             rows_marked_removed = ?,
+             status = 'completed',
+             finished_at = ?
+         WHERE id = ?`,
+        stats.exportDate,
+        stats.filePath,
+        stats.rowsRead,
+        stats.rowsSkipped,
+        stats.rowsUpserted,
+        stats.rowsMarkedRemoved,
+        Date.now(),
+        runId
+      );
 
       console.info(
         `[ingest:${kind}] date=${stats.exportDate} read=${stats.rowsRead} skipped=${stats.rowsSkipped} upserted=${stats.rowsUpserted} removed=${stats.rowsMarkedRemoved} ms=${stats.durationMs}`
@@ -416,11 +419,12 @@ export async function runDailyIngest(
       results.push(stats);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      sqlite
-        .prepare(
-          `UPDATE ingest_runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?`
-        )
-        .run(message, Date.now(), runId);
+      await sqlite.run(
+        `UPDATE ingest_runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?`,
+        message,
+        Date.now(),
+        runId
+      );
       console.error(`[ingest:${kind}] failed: ${message}`);
     }
   }

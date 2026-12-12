@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import { Readable } from "node:stream";
 import { NextRequest, NextResponse } from "next/server";
-import { getMuxJob } from "@/lib/moviebox-mux";
+import { getMuxJob, isFfmpegAvailable } from "@/lib/moviebox-mux";
+import { isServerlessDeployment } from "@/lib/braflix-fallback";
+import { getRemuxServerOrigin, proxyToRemuxServer } from "@/lib/remux-proxy";
 import {
   applyChunkedStreamingHeaders,
   applySafeContentLengthHeader,
@@ -142,6 +144,15 @@ export async function HEAD(
   req: NextRequest,
   context: { params: Promise<{ jobId: string }> }
 ) {
+  if ((isServerlessDeployment() || !isFfmpegAvailable()) && getRemuxServerOrigin()) {
+    try {
+      const proxied = await proxyToRemuxServer(req);
+      if (proxied) return proxied;
+    } catch {
+      // Fall through
+    }
+  }
+
   const { jobId } = await context.params;
   if (!/^[a-f0-9]{16,48}$/i.test(jobId)) {
     return NextResponse.json(
@@ -166,6 +177,15 @@ export async function GET(
   req: NextRequest,
   context: { params: Promise<{ jobId: string }> }
 ) {
+  if ((isServerlessDeployment() || !isFfmpegAvailable()) && getRemuxServerOrigin()) {
+    try {
+      const proxied = await proxyToRemuxServer(req);
+      if (proxied) return proxied;
+    } catch {
+      // Fall through
+    }
+  }
+
   const { jobId } = await context.params;
   if (!/^[a-f0-9]{16,48}$/i.test(jobId)) {
     return NextResponse.json(

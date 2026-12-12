@@ -32,9 +32,9 @@ export async function POST(req: NextRequest) {
   }
 
   const { hostId, tmdbId, type } = parsed.data;
-  const db = getDb();
+  const db = await getDb();
 
-  const existingHost = db
+  const existingHost = await db
     .select()
     .from(hosts)
     .where(eq(hosts.id, hostId))
@@ -44,7 +44,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Host not found" }, { status: 404 });
   }
 
-  db.insert(reports)
+  await db
+    .insert(reports)
     .values({
       hostId,
       tmdbId,
@@ -53,7 +54,8 @@ export async function POST(req: NextRequest) {
     })
     .run();
 
-  db.update(hosts)
+  await db
+    .update(hosts)
     .set({
       downCount: existingHost.downCount + 1,
     })

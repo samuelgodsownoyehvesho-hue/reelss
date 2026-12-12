@@ -27,11 +27,19 @@ interface CachedManifest {
 const manifestCache = new Map<string, CachedManifest>();
 
 export function isServerlessDeployment(): boolean {
+  if (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") {
+    return true;
+  }
+  const g = globalThis as unknown as { WebSocketPair?: unknown };
   return Boolean(
     process.env.VERCEL ||
       process.env.VERCEL_ENV ||
       process.env.NETLIFY ||
-      process.env.AWS_LAMBDA_FUNCTION_NAME
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.CLOUDFLARE_WORKERS ||
+      process.env.CF_PAGES ||
+      process.env.WORKERS_ENV ||
+      (typeof g.WebSocketPair !== "undefined" && !process.versions?.node)
   );
 }
 
@@ -87,19 +95,19 @@ export interface ResolvedBraflixTarget {
   type: "movie" | "tv";
 }
 
-function lookupLocalTitleMetadata(
+async function lookupLocalTitleMetadata(
   id: string,
   preferredType?: "movie" | "tv"
-): { imdbId: string | null; runtimeMinutes: number | null; type?: "movie" | "tv" } {
+): Promise<{ imdbId: string | null; runtimeMinutes: number | null; type?: "movie" | "tv" }> {
   try {
-    const db = getDb();
+    const db = await getDb();
     const isImdb = /^tt\d{5,10}$/.test(id);
     const numId = !isImdb ? Number.parseInt(id, 10) : NaN;
     if (!isImdb && !Number.isFinite(numId)) {
       return { imdbId: null, runtimeMinutes: null };
     }
 
-    const row = db
+    const row = await db
       .select({
         imdbId: titles.imdbId,
         runtime: titles.runtime,
@@ -138,7 +146,7 @@ export async function resolveBraflixTargetId(options: {
   const cleanType: "movie" | "tv" = options.type === "tv" ? "tv" : "movie";
   const direct = isValidBraflixId(options.tid);
   if (direct) {
-    const meta = lookupLocalTitleMetadata(direct, options.type);
+    const meta = await lookupLocalTitleMetadata(direct, options.type);
     return {
       id: direct,
       imdbId: meta.imdbId,
@@ -157,8 +165,8 @@ export async function resolveBraflixTargetId(options: {
 
   // 1. Check local SQLite catalog first (instant, strictly validated similarity)
   try {
-    const db = getDb();
-    const exact = db
+    const db = await getDb();
+    const exact = await db
       .select({
         tmdbId: titles.tmdbId,
         imdbId: titles.imdbId,
@@ -193,7 +201,7 @@ export async function resolveBraflixTargetId(options: {
       };
     }
 
-    const localMatches = searchLocalCatalog({
+    const localMatches = await searchLocalCatalog({
       query: titleQuery,
       limit: 10,
     });
@@ -221,7 +229,7 @@ export async function resolveBraflixTargetId(options: {
     const bestLocal = scoredLocal[0]?.item;
     if (bestLocal?.id) {
       const bestType = bestLocal.type === "tv" ? "tv" : "movie";
-      const meta = lookupLocalTitleMetadata(String(bestLocal.id), bestType);
+      const meta = await lookupLocalTitleMetadata(String(bestLocal.id), bestType);
       return {
         id: String(bestLocal.id),
         imdbId: meta.imdbId,

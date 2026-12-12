@@ -20,6 +20,7 @@ import {
   resolveBraflixCdnFallbackUrl,
   type BraflixCdnFallbackSuccess,
 } from "@/lib/braflix-fallback";
+import { getRemuxServerOrigin, proxyToRemuxServer } from "@/lib/remux-proxy";
 import {
   assertSafeMovieboxRelayUrl,
   buildMovieboxFfmpegHeaders,
@@ -1336,6 +1337,15 @@ function handleDataSaverJobLookup(req: NextRequest): NextResponse | null {
 }
 
 export async function HEAD(req: NextRequest) {
+  if ((isServerlessDeployment() || !getFfmpegPathOrNull()) && getRemuxServerOrigin()) {
+    try {
+      const proxied = await proxyToRemuxServer(req);
+      if (proxied) return proxied;
+    } catch {
+      // Fall back to local passthrough/Braflix logic if remote remux host is unreachable
+    }
+  }
+
   const jobResponse = handleDataSaverJobLookup(req);
   if (jobResponse) return jobResponse;
 
@@ -1613,6 +1623,15 @@ export async function HEAD(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  if ((isServerlessDeployment() || !getFfmpegPathOrNull()) && getRemuxServerOrigin()) {
+    try {
+      const proxied = await proxyToRemuxServer(req);
+      if (proxied) return proxied;
+    } catch {
+      // Fall back to local serverless logic if remote remux host is unreachable
+    }
+  }
+
   const rateCheck = checkRateLimit(req);
   if (!rateCheck.allowed) {
     return NextResponse.json(
@@ -2053,6 +2072,15 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
+  if ((isServerlessDeployment() || !getFfmpegPathOrNull()) && getRemuxServerOrigin()) {
+    try {
+      const proxied = await proxyToRemuxServer(req);
+      if (proxied) return proxied;
+    } catch {
+      // Fall back to local passthrough/Braflix logic if remote remux host is unreachable
+    }
+  }
+
   const jobResponse = handleDataSaverJobLookup(req);
   if (jobResponse) return jobResponse;
 

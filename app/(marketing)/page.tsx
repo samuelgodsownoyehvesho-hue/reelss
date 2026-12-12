@@ -20,7 +20,7 @@ export default async function HomePage({ searchParams }: HomePageProps) {
 
   const [catalog, playableKeys] = await Promise.all([
     getHomeCatalog({ forceRefresh: Boolean(refresh) }),
-    Promise.resolve(getCachedPlayableTitleKeys()),
+    getCachedPlayableTitleKeys(),
   ]);
 
   const compactRowItem = <

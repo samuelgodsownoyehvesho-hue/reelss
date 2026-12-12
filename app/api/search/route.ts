@@ -101,23 +101,21 @@ export async function GET(req: NextRequest) {
       const tmdbNum = Number(q);
       if (Number.isInteger(tmdbNum) && tmdbNum > 0) {
         try {
-          const row = getSqlite()
-            .prepare(
-              `SELECT tmdb_id, type, title, year, poster_path
-               FROM titles
-               WHERE tmdb_id = ? AND status = 'active'
-               ORDER BY popularity DESC
-               LIMIT 1`
-            )
-            .get(tmdbNum) as
-            | {
-                tmdb_id: number;
-                type: "movie" | "tv";
-                title: string;
-                year: string | null;
-                poster_path: string | null;
-              }
-            | undefined;
+          const sqlite = await getSqlite();
+          const row = await sqlite.get<{
+            tmdb_id: number;
+            type: "movie" | "tv";
+            title: string;
+            year: string | null;
+            poster_path: string | null;
+          }>(
+            `SELECT tmdb_id, type, title, year, poster_path
+             FROM titles
+             WHERE tmdb_id = ? AND status = 'active'
+             ORDER BY popularity DESC
+             LIMIT 1`,
+            tmdbNum
+          );
           if (row) {
             return NextResponse.json(
               {

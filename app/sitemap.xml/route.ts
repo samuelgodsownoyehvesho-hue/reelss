@@ -29,7 +29,7 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const totalTitles = getActiveTitleCount();
+  const totalTitles = await getActiveTitleCount();
   const staticCount = 7 + HOME_GENRES.length;
   const body =
     totalTitles + staticCount > SITEMAP_CHUNK_SIZE

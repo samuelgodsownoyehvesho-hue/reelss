@@ -94,8 +94,8 @@ export async function GET(req: NextRequest) {
     const lookupType = type ?? "movie";
 
     try {
-      const db = getDb();
-      const cached = db
+      const db = await getDb();
+      const cached = await db
         .select({ title: titles.title, year: titles.year })
         .from(titles)
         .where(and(eq(titles.tmdbId, tmdbId), eq(titles.type, lookupType)))

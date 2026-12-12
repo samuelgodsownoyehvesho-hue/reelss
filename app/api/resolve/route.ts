@@ -51,10 +51,10 @@ async function handleWatchHostResolve(rawInput: unknown) {
 
   let hostRows: HostRecord[] = [];
   try {
-    const db = getDb();
+    const db = await getDb();
 
     if (!imdbId) {
-      const cached = db
+      const cached = await db
         .select({ imdbId: titles.imdbId })
         .from(titles)
         .where(and(eq(titles.tmdbId, id), eq(titles.type, type)))
@@ -65,7 +65,7 @@ async function handleWatchHostResolve(rawInput: unknown) {
       }
     }
 
-    hostRows = db.select().from(hosts).all();
+    hostRows = await db.select().from(hosts).all();
   } catch {
     // Fall back to in-memory host definitions if SQLite is unavailable
   }

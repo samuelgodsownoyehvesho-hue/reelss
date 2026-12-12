@@ -46,10 +46,10 @@ export async function GET(req: NextRequest) {
   const filterType = sp.get("type");
 
   try {
-    const db = getDb();
+    const db = await getDb();
     const rows =
       filterTmdbId > 0 && (filterType === "movie" || filterType === "tv")
-        ? db
+        ? await db
             .select()
             .from(progress)
             .where(
@@ -61,7 +61,7 @@ export async function GET(req: NextRequest) {
             )
             .orderBy(desc(progress.updatedAt))
             .all()
-        : db
+        : await db
             .select()
             .from(progress)
             .where(eq(progress.deviceId, deviceId))
@@ -71,7 +71,7 @@ export async function GET(req: NextRequest) {
 
     const items = await Promise.all(
       rows.map(async (row) => {
-        const cached = db
+        const cached = await db
           .select()
           .from(titles)
           .where(
@@ -136,7 +136,7 @@ export async function POST(req: NextRequest) {
   } = parsed.data;
 
   if (titleMeta) {
-    upsertCachedTitle({
+    await upsertCachedTitle({
       id: tmdbId,
       type,
       title: titleMeta.title,
@@ -156,8 +156,9 @@ export async function POST(req: NextRequest) {
   const now = Date.now();
 
   try {
-    const db = getDb();
-    db.insert(progress)
+    const db = await getDb();
+    await db
+      .insert(progress)
       .values({
         deviceId,
         tmdbId,

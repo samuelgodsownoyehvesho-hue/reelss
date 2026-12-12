@@ -38,8 +38,8 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const db = getDb();
-    const rows = db
+    const db = await getDb();
+    const rows = await db
       .select()
       .from(watchlist)
       .where(eq(watchlist.deviceId, deviceId))
@@ -48,7 +48,7 @@ export async function GET(req: NextRequest) {
 
     const items = await Promise.all(
       rows.map(async (row) => {
-        const cached = db
+        const cached = await db
           .select()
           .from(titles)
           .where(
@@ -118,7 +118,7 @@ export async function POST(req: NextRequest) {
 
   const { deviceId, tmdbId, type, titleMeta } = parsed.data;
   if (titleMeta) {
-    upsertCachedTitle({
+    await upsertCachedTitle({
       id: tmdbId,
       type,
       title: titleMeta.title,
@@ -134,8 +134,9 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const db = getDb();
-    db.insert(watchlist)
+    const db = await getDb();
+    await db
+      .insert(watchlist)
       .values({
         deviceId,
         tmdbId,
@@ -170,8 +171,9 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
-    const db = getDb();
-    db.delete(watchlist)
+    const db = await getDb();
+    await db
+      .delete(watchlist)
       .where(
         and(
           eq(watchlist.deviceId, deviceId),

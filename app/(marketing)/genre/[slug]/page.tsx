@@ -88,7 +88,7 @@ export default async function GenrePage({
     );
   }
 
-  const playableKeys = getCachedPlayableTitleKeys();
+  const playableKeys = await getCachedPlayableTitleKeys();
   const visibleItems = playableOnly
     ? items.filter((item) => playableKeys.has(`${item.type}:${item.id}`))
     : items;

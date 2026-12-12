@@ -38,7 +38,7 @@ export async function populateRichMovieDataset(): Promise<{
       if (seen.has(key)) continue;
       seen.add(key);
 
-      upsertCinemetaItemToDb(item);
+      await upsertCinemetaItemToDb(item);
       if (item.type === "series") {
         seriesCount += 1;
       } else {

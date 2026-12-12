@@ -41,11 +41,11 @@ function buildStaticUrls(baseUrl: string, nowIso: string): string[] {
   );
 }
 
-export function getActiveTitleCount(): number {
-  const sqlite = getSqlite();
-  const row = sqlite
-    .prepare("SELECT COUNT(*) as c FROM titles WHERE status = 'active'")
-    .get() as { c: number } | undefined;
+export async function getActiveTitleCount(): Promise<number> {
+  const sqlite = await getSqlite();
+  const row = await sqlite.get<{ c: number }>(
+    "SELECT COUNT(*) as c FROM titles WHERE status = 'active'"
+  );
   return row?.c ?? 0;
 }
 
@@ -86,43 +86,24 @@ export function streamSitemapUrlsetChunk(
   chunkIndex: number
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
-  const sqlite = getSqlite();
   const nowIso = new Date().toISOString();
   const staticUrls = chunkIndex === 0 ? buildStaticUrls(baseUrl, nowIso) : [];
   const staticCount = 7 + HOME_GENRES.length;
   const firstChunkTitleCap = Math.max(1, SITEMAP_CHUNK_SIZE - staticCount);
 
-  const limit = chunkIndex === 0 ? firstChunkTitleCap : SITEMAP_CHUNK_SIZE;
-  const offset =
+  const chunkLimit = chunkIndex === 0 ? firstChunkTitleCap : SITEMAP_CHUNK_SIZE;
+  const baseOffset =
     chunkIndex === 0
       ? 0
       : firstChunkTitleCap + (chunkIndex - 1) * SITEMAP_CHUNK_SIZE;
 
-  const stmt = sqlite.prepare(
-    `SELECT tmdb_id as tmdbId, type, updated_at as updatedAt
-     FROM titles
-     WHERE status = 'active'
-     ORDER BY popularity DESC, id ASC
-     LIMIT ? OFFSET ?`
-  );
-
-  let iterator: IterableIterator<{
-    tmdbId: number;
-    type: string;
-    updatedAt: number;
-  }> | null = null;
+  let currentOffset = baseOffset;
+  let emittedCount = 0;
   let wroteHeader = false;
   let finished = false;
 
   return new ReadableStream<Uint8Array>({
-    start() {
-      iterator = stmt.iterate(limit, offset) as IterableIterator<{
-        tmdbId: number;
-        type: string;
-        updatedAt: number;
-      }>;
-    },
-    pull(controller) {
+    async pull(controller) {
       if (finished) return;
 
       if (!wroteHeader) {
@@ -135,39 +116,48 @@ export function streamSitemapUrlsetChunk(
         controller.enqueue(encoder.encode(head));
       }
 
-      if (!iterator) {
+      const remaining = chunkLimit - emittedCount;
+      if (remaining <= 0) {
         finished = true;
         controller.enqueue(encoder.encode("</urlset>\n"));
         controller.close();
         return;
       }
 
-      // Emit in streaming batches of 500 XML entries per pull so memory stays tiny
-      const lines: string[] = [];
-      for (let i = 0; i < 500; i += 1) {
-        const next = iterator.next();
-        if (next.done) {
-          if (lines.length > 0) {
-            controller.enqueue(encoder.encode(lines.join("\n") + "\n"));
-          }
-          finished = true;
-          controller.enqueue(encoder.encode("</urlset>\n"));
-          controller.close();
-          return;
-        }
-        const row = next.value;
-        const lastMod =
-          row.updatedAt > 0
-            ? new Date(row.updatedAt).toISOString()
-            : nowIso;
-        const loc = escapeXml(`${baseUrl}/title/${row.type}/${row.tmdbId}`);
-        lines.push(
-          `<url><loc>${loc}</loc><lastmod>${lastMod}</lastmod><changefreq>weekly</changefreq><priority>0.8</priority></url>`
-        );
+      const pageSize = Math.min(500, remaining);
+      const sqlite = await getSqlite();
+      const rows = await sqlite.all<{
+        tmdbId: number;
+        type: string;
+        updatedAt: number;
+      }>(
+        `SELECT tmdb_id as tmdbId, type, updated_at as updatedAt
+         FROM titles
+         WHERE status = 'active'
+         ORDER BY popularity DESC, id ASC
+         LIMIT ? OFFSET ?`,
+        pageSize,
+        currentOffset
+      );
+
+      if (rows.length > 0) {
+        const lines = rows.map((row) => {
+          const lastMod =
+            row.updatedAt > 0
+              ? new Date(row.updatedAt).toISOString()
+              : nowIso;
+          const loc = escapeXml(`${baseUrl}/title/${row.type}/${row.tmdbId}`);
+          return `<url><loc>${loc}</loc><lastmod>${lastMod}</lastmod><changefreq>weekly</changefreq><priority>0.8</priority></url>`;
+        });
+        controller.enqueue(encoder.encode(lines.join("\n") + "\n"));
+        emittedCount += rows.length;
+        currentOffset += rows.length;
       }
 
-      if (lines.length > 0) {
-        controller.enqueue(encoder.encode(lines.join("\n") + "\n"));
+      if (rows.length < pageSize || emittedCount >= chunkLimit) {
+        finished = true;
+        controller.enqueue(encoder.encode("</urlset>\n"));
+        controller.close();
       }
     },
     cancel() {

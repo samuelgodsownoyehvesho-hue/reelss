@@ -128,14 +128,17 @@ export async function fetchAndSaveHydratedTitle(
     return (await res.json()) as TmdbHydratePayload;
   }, 3);
 
-  const sqlite = getSqlite();
+  const sqlite = await getSqlite();
   const now = Date.now();
 
   if (!raw) {
     // Mark hydratedAt so queue doesn't retry 404s forever
-    sqlite
-      .prepare("UPDATE titles SET hydrated_at = ? WHERE tmdb_id = ? AND type = ?")
-      .run(now, tmdbId, type);
+    await sqlite.run(
+      "UPDATE titles SET hydrated_at = ? WHERE tmdb_id = ? AND type = ?",
+      now,
+      tmdbId,
+      type
+    );
     return false;
   }
 
@@ -163,46 +166,43 @@ export async function fetchAndSaveHydratedTitle(
   const imdbId = raw.external_ids?.imdb_id ?? raw.imdb_id ?? null;
   const searchVector = buildSearchVector(title, originalTitle, category);
 
-  sqlite
-    .prepare(
-      `UPDATE titles
-       SET title = ?,
-           original_title = ?,
-           year = COALESCE(?, year),
-           popularity = CASE WHEN ? > 0 THEN ? ELSE popularity END,
-           runtime = COALESCE(?, runtime),
-           rating = COALESCE(?, rating),
-           overview = ?,
-           backdrop_path = COALESCE(?, backdrop_path),
-           poster_path = COALESCE(?, poster_path),
-           imdb_id = COALESCE(?, imdb_id),
-           genres = ?,
-           category = ?,
-           hydrated_at = ?,
-           search_vector = ?,
-           updated_at = ?
-       WHERE tmdb_id = ? AND type = ?`
-    )
-    .run(
-      title,
-      originalTitle,
-      year,
-      raw.popularity ?? 0,
-      raw.popularity ?? 0,
-      runtime,
-      rating,
-      (raw.overview ?? "").trim(),
-      raw.backdrop_path ?? null,
-      raw.poster_path ?? null,
-      imdbId,
-      JSON.stringify(genres),
-      category,
-      now,
-      searchVector,
-      now,
-      tmdbId,
-      type
-    );
+  await sqlite.run(
+    `UPDATE titles
+     SET title = ?,
+         original_title = ?,
+         year = COALESCE(?, year),
+         popularity = CASE WHEN ? > 0 THEN ? ELSE popularity END,
+         runtime = COALESCE(?, runtime),
+         rating = COALESCE(?, rating),
+         overview = ?,
+         backdrop_path = COALESCE(?, backdrop_path),
+         poster_path = COALESCE(?, poster_path),
+         imdb_id = COALESCE(?, imdb_id),
+         genres = ?,
+         category = ?,
+         hydrated_at = ?,
+         search_vector = ?,
+         updated_at = ?
+     WHERE tmdb_id = ? AND type = ?`,
+    title,
+    originalTitle,
+    year,
+    raw.popularity ?? 0,
+    raw.popularity ?? 0,
+    runtime,
+    rating,
+    (raw.overview ?? "").trim(),
+    raw.backdrop_path ?? null,
+    raw.poster_path ?? null,
+    imdbId,
+    JSON.stringify(genres),
+    category,
+    now,
+    searchVector,
+    now,
+    tmdbId,
+    type
+  );
 
   return true;
 }
@@ -236,21 +236,21 @@ export async function hydrateTopCatalog(
   const ratePerSecond = options.ratePerSecond ?? 40;
   const concurrency = Math.max(1, Math.min(options.concurrency ?? 8, 20));
 
-  const sqlite = getSqlite();
-  const candidates = sqlite
-    .prepare(
-      `SELECT tmdb_id as tmdbId, type
-       FROM (
-         SELECT tmdb_id, type, hydrated_at, popularity
-         FROM titles
-         WHERE status = 'active'
-         ORDER BY popularity DESC
-         LIMIT ?
-       )
-       WHERE hydrated_at IS NULL
-       LIMIT ?`
-    )
-    .all(topCap, batchLimit) as Array<{ tmdbId: number; type: "movie" | "tv" }>;
+  const sqlite = await getSqlite();
+  const candidates = await sqlite.all<{ tmdbId: number; type: "movie" | "tv" }>(
+    `SELECT tmdb_id as tmdbId, type
+     FROM (
+       SELECT tmdb_id, type, hydrated_at, popularity
+       FROM titles
+       WHERE status = 'active'
+       ORDER BY popularity DESC
+       LIMIT ?
+     )
+     WHERE hydrated_at IS NULL
+     LIMIT ?`,
+    topCap,
+    batchLimit
+  );
 
   if (candidates.length === 0) {
     return { skipped: false, queued: 0, hydrated: 0, failed: 0 };

@@ -327,12 +327,12 @@ async function lookupOmdbImdbId(
   }
 }
 
-export function upsertCachedTitle(
+export async function upsertCachedTitle(
   item: NormalizedTitle,
   options: { markHydrated?: boolean } = {}
-): void {
+): Promise<void> {
   try {
-    const db = getDb();
+    const db = await getDb();
     const now = Date.now();
     const category = item.category || inferCategory(item.type, item.genres);
     const originalTitle = (item.originalTitle || item.title).trim();
@@ -341,7 +341,8 @@ export function upsertCachedTitle(
     const backdropPath = toRelativeTmdbPath(item.backdrop);
     const hydratedAt = options.markHydrated ? now : item.hydratedAt ?? null;
 
-    db.insert(titles)
+    await db
+      .insert(titles)
       .values({
         tmdbId: item.id,
         type: item.type,
@@ -389,13 +390,13 @@ export function upsertCachedTitle(
   }
 }
 
-export function getCachedTitle(
+export async function getCachedTitle(
   tmdbId: number,
   type: "movie" | "tv"
-): NormalizedTitle | null {
+): Promise<NormalizedTitle | null> {
   try {
-    const db = getDb();
-    const row = db
+    const db = await getDb();
+    const row = await db
       .select()
       .from(titles)
       .where(and(eq(titles.tmdbId, tmdbId), eq(titles.type, type)))
@@ -430,17 +431,16 @@ export function getCachedTitle(
   }
 }
 
-export function getCachedPlayableTitleKeys(): Set<string> {
+export async function getCachedPlayableTitleKeys(): Promise<Set<string>> {
   try {
-    const sqlite = getSqlite();
+    const sqlite = await getSqlite();
     const now = Date.now();
-    const rows = sqlite
-      .prepare(
-        `SELECT DISTINCT type, tmdb_id as tmdbId
-         FROM source_cache
-         WHERE has_sources = 1 AND expires_at > ?`
-      )
-      .all(now) as Array<{ type: "movie" | "tv"; tmdbId: number }>;
+    const rows = await sqlite.all<{ type: "movie" | "tv"; tmdbId: number }>(
+      `SELECT DISTINCT type, tmdb_id as tmdbId
+       FROM source_cache
+       WHERE has_sources = 1 AND expires_at > ?`,
+      now
+    );
     return new Set(rows.map((r) => `${r.type}:${r.tmdbId}`));
   } catch {
     return new Set();
@@ -677,7 +677,7 @@ export async function proxyTmdbPath(
 ): Promise<unknown> {
   // Never query TMDB for search — strictly local SQLite FTS5 trigram
   if (tmdbPath.startsWith("search/")) {
-    const local = searchLocalCatalog({
+    const local = await searchLocalCatalog({
       query: searchParams.query ?? searchParams.q ?? "",
       category: searchParams.category,
       limit: Number(searchParams.limit || 40),
@@ -703,11 +703,11 @@ export async function proxyTmdbPath(
           .map(cinemetaItemToNormalizedTitle)
       );
       if (combined.length > 0) {
-        queueMicrotask(() => {
+        void (async () => {
           for (const item of combined.slice(0, 30)) {
-            upsertCachedTitle(item, { markHydrated: true });
+            await upsertCachedTitle(item, { markHydrated: true });
           }
-        });
+        })().catch(() => {});
         const seed = searchParams.refresh
           ? (Date.now() ^ Math.floor(Math.random() * 1_000_000)) >>> 0
           : Math.floor(Date.now() / HOME_CACHE_TTL_MS);
@@ -725,12 +725,12 @@ export async function proxyTmdbPath(
   return normalizeProxyPayload(tmdbPath, raw);
 }
 
-function getLocalCatalogRows(options: {
+async function getLocalCatalogRows(options: {
   type?: "movie" | "tv";
   category?: string;
   limit?: number;
-}): NormalizedTitle[] {
-  const sqlite = getSqlite();
+}): Promise<NormalizedTitle[]> {
+  const sqlite = await getSqlite();
   const limit = options.limit ?? 20;
   const clauses = ["status = 'active'"];
   const params: Array<string | number> = [];
@@ -745,18 +745,7 @@ function getLocalCatalogRows(options: {
   }
   params.push(limit);
 
-  const rows = sqlite
-    .prepare(
-      `SELECT tmdb_id as id, type, title, original_title as originalTitle,
-              year, popularity, rating, overview, backdrop_path as backdrop,
-              poster_path as poster, imdb_id as imdbId, genres, runtime,
-              category, hydrated_at as hydratedAt
-       FROM titles
-       WHERE ${clauses.join(" AND ")}
-       ORDER BY popularity DESC
-       LIMIT ?`
-    )
-    .all(...params) as Array<{
+  const rows = await sqlite.all<{
     id: number;
     type: "movie" | "tv";
     title: string;
@@ -772,7 +761,17 @@ function getLocalCatalogRows(options: {
     runtime: number | null;
     category: string;
     hydratedAt: number | null;
-  }>;
+  }>(
+    `SELECT tmdb_id as id, type, title, original_title as originalTitle,
+            year, popularity, rating, overview, backdrop_path as backdrop,
+            poster_path as poster, imdb_id as imdbId, genres, runtime,
+            category, hydrated_at as hydratedAt
+     FROM titles
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY popularity DESC
+     LIMIT ?`,
+    ...params
+  );
 
   const useAi = isAiCoversEnabled();
   return rows.map((r) => {
@@ -902,27 +901,29 @@ export async function getHomeCatalog(
               stripSeedToNormalized
             );
 
-      const genreRows = HOME_GENRES.map((genre, idx) => {
-        const liveGenre = toList(genreCinemetaRaws[idx] ?? []);
-        if (liveGenre.length >= 4) {
+      const genreRows = await Promise.all(
+        HOME_GENRES.map(async (genre, idx) => {
+          const liveGenre = toList(genreCinemetaRaws[idx] ?? []);
+          if (liveGenre.length >= 4) {
+            return {
+              slug: genre.slug,
+              name: genre.name,
+              items: rotateAndMixList(liveGenre, rotationSeed + 71 + idx * 7, 15),
+            };
+          }
+          const seedMatches = SEED_CATALOG.filter((item) =>
+            item.bucket.includes(genre.slug as (typeof item.bucket)[number])
+          ).map(stripSeedToNormalized);
           return {
             slug: genre.slug,
             name: genre.name,
-            items: rotateAndMixList(liveGenre, rotationSeed + 71 + idx * 7, 15),
+            items:
+              seedMatches.length > 0
+                ? seedMatches
+                : await getLocalCatalogRows({ category: genre.slug, limit: 15 }),
           };
-        }
-        const seedMatches = SEED_CATALOG.filter((item) =>
-          item.bucket.includes(genre.slug as (typeof item.bucket)[number])
-        ).map(stripSeedToNormalized);
-        return {
-          slug: genre.slug,
-          name: genre.name,
-          items:
-            seedMatches.length > 0
-              ? seedMatches
-              : getLocalCatalogRows({ category: genre.slug, limit: 15 }),
-        };
-      });
+        })
+      );
 
       const christmas = pickRotatingChristmasPicks(
         CHRISTMAS_MOVIES,
@@ -939,11 +940,11 @@ export async function getHomeCatalog(
         ...genreRows.flatMap((g) => g.items.slice(0, 8)),
       ]);
       if (itemsToPersist.length > 0) {
-        queueMicrotask(() => {
+        void (async () => {
           for (const item of itemsToPersist) {
-            upsertCachedTitle(item, { markHydrated: true });
+            await upsertCachedTitle(item, { markHydrated: true });
           }
-        });
+        })().catch(() => {});
       }
 
       const data: HomeCatalogData = {
@@ -1049,11 +1050,11 @@ export async function getHomeCatalog(
     );
 
     // Defer SQLite cache writes so the initial page render returns immediately
-    queueMicrotask(() => {
+    void (async () => {
       for (const item of [...trending, ...newReleases, ...christmas]) {
-        upsertCachedTitle(item, { markHydrated: true });
+        await upsertCachedTitle(item, { markHydrated: true });
       }
-    });
+    })().catch(() => {});
 
     const data: HomeCatalogData = {
       billboard,
@@ -1102,7 +1103,7 @@ export async function getTitleDetail(
   if (inflight) return inflight;
 
   const task = (async (): Promise<NormalizedTitleDetail | null> => {
-    const cachedRow = getCachedTitle(tmdbId, type);
+    const cachedRow = await getCachedTitle(tmdbId, type);
 
     // On-demand hydration for catalog entries past 50k (or unhydrated rows)
     if (cachedRow && !cachedRow.hydratedAt && hasLiveTmdbKey()) {
@@ -1146,7 +1147,7 @@ export async function getTitleDetail(
           seasons: [],
           initialEpisodes: [],
         };
-        queueMicrotask(() => upsertCachedTitle(xmasMatch, { markHydrated: true }));
+        void upsertCachedTitle(xmasMatch, { markHydrated: true }).catch(() => {});
         titleDetailCache.set(cacheKey, {
           expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
           data: result,
@@ -1162,13 +1163,16 @@ export async function getTitleDetail(
             cachedRow.imdbId
           ).catch(() => null);
           if (cineEnriched) {
+            const similarRows = await getLocalCatalogRows({
+              category: cineEnriched.category || cachedRow.category || type,
+              limit: 8,
+            });
             const merged: NormalizedTitleDetail = {
               ...cineEnriched,
               id: cachedRow.id,
-              similar: getLocalCatalogRows({
-                category: cineEnriched.category || cachedRow.category || type,
-                limit: 8,
-              }).filter((x) => !(x.id === cachedRow.id && x.type === cachedRow.type)),
+              similar: similarRows.filter(
+                (x) => !(x.id === cachedRow.id && x.type === cachedRow.type)
+              ),
             };
             titleDetailCache.set(cacheKey, {
               expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
@@ -1178,10 +1182,12 @@ export async function getTitleDetail(
           }
         }
 
-        const sameCategorySimilar = getLocalCatalogRows({
-          category: cachedRow.category || type,
-          limit: 8,
-        }).filter((x) => !(x.id === cachedRow.id && x.type === cachedRow.type));
+        const sameCategorySimilar = (
+          await getLocalCatalogRows({
+            category: cachedRow.category || type,
+            limit: 8,
+          })
+        ).filter((x) => !(x.id === cachedRow.id && x.type === cachedRow.type));
         const result: NormalizedTitleDetail = {
           ...cachedRow,
           overview:
@@ -1219,7 +1225,7 @@ export async function getTitleDetail(
             poster: cine.poster || braflix.media.poster || null,
             backdrop: cine.backdrop || braflix.media.backdrop || null,
           };
-          queueMicrotask(() => upsertCachedTitle(merged, { markHydrated: true }));
+          void upsertCachedTitle(merged, { markHydrated: true }).catch(() => {});
           titleDetailCache.set(cacheKey, {
             expiresAt: Date.now() + TITLE_DETAIL_CACHE_TTL_MS,
             data: merged,
@@ -1278,9 +1284,7 @@ export async function getTitleDetail(
         );
       }
 
-      queueMicrotask(() => {
-        upsertCachedTitle(base, { markHydrated: true });
-      });
+      void upsertCachedTitle(base, { markHydrated: true }).catch(() => {});
 
       const result: NormalizedTitleDetail = {
         ...base,
@@ -1391,14 +1395,14 @@ export async function getTvSeasonEpisodes(
   return task;
 }
 
-export function searchTitles(
+export async function searchTitles(
   query: string,
   category?: string | null
-): {
-  results: ReturnType<typeof searchLocalCatalog>["results"];
-  fallbackTrending: ReturnType<typeof searchLocalCatalog>["fallbackTrending"];
-} {
-  const local = searchLocalCatalog({ query, category, limit: 40, offset: 0 });
+): Promise<{
+  results: Awaited<ReturnType<typeof searchLocalCatalog>>["results"];
+  fallbackTrending: Awaited<ReturnType<typeof searchLocalCatalog>>["fallbackTrending"];
+}> {
+  const local = await searchLocalCatalog({ query, category, limit: 40, offset: 0 });
   return {
     results: local.results,
     fallbackTrending: local.fallbackTrending,
@@ -1433,11 +1437,11 @@ export async function getGenreTitles(
         rotationSeed + 89,
         CHRISTMAS_MOVIES.length
       );
-      queueMicrotask(() => {
+      void (async () => {
         for (const item of picks) {
-          upsertCachedTitle(item, { markHydrated: true });
+          await upsertCachedTitle(item, { markHydrated: true });
         }
-      });
+      })().catch(() => {});
       genreTitlesCache.set(cacheKey, {
         expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
         data: picks,
@@ -1458,11 +1462,11 @@ export async function getGenreTitles(
             .map(cinemetaItemToNormalizedTitle)
         );
         if (live.length > 0) {
-          queueMicrotask(() => {
+          void (async () => {
             for (const item of live.slice(0, 24)) {
-              upsertCachedTitle(item, { markHydrated: true });
+              await upsertCachedTitle(item, { markHydrated: true });
             }
-          });
+          })().catch(() => {});
           const rotated = rotateAndMixList(live, rotationSeed, 24);
           genreTitlesCache.set(cacheKey, {
             expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
@@ -1480,7 +1484,7 @@ export async function getGenreTitles(
       const result =
         filtered.length > 0
           ? filtered.map(stripSeedToNormalized)
-          : getLocalCatalogRows({ category: slug, limit: 24 });
+          : await getLocalCatalogRows({ category: slug, limit: 24 });
       genreTitlesCache.set(cacheKey, {
         expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
         data: result,

@@ -106,9 +106,11 @@ export function cinemetaItemToNormalizedTitle(
   };
 }
 
-export function upsertCinemetaItemToDb(item: CinemetaItem): NormalizedTitle {
+export async function upsertCinemetaItemToDb(
+  item: CinemetaItem
+): Promise<NormalizedTitle> {
   const normalized = cinemetaItemToNormalizedTitle(item);
-  const db = getDb();
+  const db = await getDb();
   const now = Date.now();
   const searchVector = buildSearchVector(
     normalized.title,
@@ -125,9 +127,12 @@ export function upsertCinemetaItemToDb(item: CinemetaItem): NormalizedTitle {
 
   if (!targetTmdbId && normalized.imdbId) {
     try {
-      const existing = getSqlite()
-        .prepare("SELECT tmdb_id FROM titles WHERE imdb_id = ? AND type = ? LIMIT 1")
-        .get(normalized.imdbId, normalized.type) as { tmdb_id: number } | undefined;
+      const sqlite = await getSqlite();
+      const existing = await sqlite.get<{ tmdb_id: number }>(
+        "SELECT tmdb_id FROM titles WHERE imdb_id = ? AND type = ? LIMIT 1",
+        normalized.imdbId,
+        normalized.type
+      );
       if (existing && existing.tmdb_id > 0) {
         targetTmdbId = existing.tmdb_id;
       }
@@ -141,7 +146,8 @@ export function upsertCinemetaItemToDb(item: CinemetaItem): NormalizedTitle {
   }
 
   try {
-    db.insert(titles)
+    await db
+      .insert(titles)
       .values({
         tmdbId: targetTmdbId,
         type: normalized.type,
@@ -297,7 +303,7 @@ export async function fetchCinemetaTitleDetail(
     const meta = data.meta;
     if (!meta) return null;
 
-    const saved = upsertCinemetaItemToDb(meta);
+    const saved = await upsertCinemetaItemToDb(meta);
 
     const cast: NormalizedCastMember[] = (meta.cast || []).map((name, idx) => ({
       id: idx + 1,

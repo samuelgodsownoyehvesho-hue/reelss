@@ -16,7 +16,7 @@ interface SearchPageProps {
 
 export default async function SearchPage({ searchParams }: SearchPageProps) {
   const { q = "", category } = await searchParams;
-  const initial = searchLocalCatalog({
+  const initial = await searchLocalCatalog({
     query: q,
     category: category ?? null,
     limit: 40,

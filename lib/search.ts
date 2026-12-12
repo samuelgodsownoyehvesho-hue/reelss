@@ -163,40 +163,39 @@ function mapRowToSearchItem(row: CandidateRow): SearchResultItem {
   };
 }
 
-export function getTrendingFallback(
+export async function getTrendingFallback(
   category: string | null | undefined,
   limit: number = 3
-): SearchResultItem[] {
-  const sqlite = getSqlite();
+): Promise<SearchResultItem[]> {
+  const sqlite = await getSqlite();
   const normalizedCat = category?.trim().toLowerCase() || null;
 
   if (normalizedCat) {
-    const byCat = sqlite
-      .prepare(
-        `SELECT id, tmdb_id, type, title, original_title, year, popularity,
-                poster_path, hydrated_at, category, search_vector
-         FROM titles
-         WHERE status = 'active' AND LOWER(category) = ?
-         ORDER BY popularity DESC
-         LIMIT ?`
-      )
-      .all(normalizedCat, limit) as CandidateRow[];
+    const byCat = await sqlite.all<CandidateRow>(
+      `SELECT id, tmdb_id, type, title, original_title, year, popularity,
+              poster_path, hydrated_at, category, search_vector
+       FROM titles
+       WHERE status = 'active' AND LOWER(category) = ?
+       ORDER BY popularity DESC
+       LIMIT ?`,
+      normalizedCat,
+      limit
+    );
 
     if (byCat.length >= limit) {
       return byCat.map(mapRowToSearchItem);
     }
 
     const seen = new Set(byCat.map((r) => `${r.type}:${r.tmdb_id}`));
-    const extra = sqlite
-      .prepare(
-        `SELECT id, tmdb_id, type, title, original_title, year, popularity,
-                poster_path, hydrated_at, category, search_vector
-         FROM titles
-         WHERE status = 'active'
-         ORDER BY popularity DESC
-         LIMIT ?`
-      )
-      .all(limit + seen.size) as CandidateRow[];
+    const extra = await sqlite.all<CandidateRow>(
+      `SELECT id, tmdb_id, type, title, original_title, year, popularity,
+              poster_path, hydrated_at, category, search_vector
+       FROM titles
+       WHERE status = 'active'
+       ORDER BY popularity DESC
+       LIMIT ?`,
+      limit + seen.size
+    );
 
     for (const row of extra) {
       if (byCat.length >= limit) break;
@@ -209,26 +208,25 @@ export function getTrendingFallback(
     return byCat.map(mapRowToSearchItem);
   }
 
-  const rows = sqlite
-    .prepare(
-      `SELECT id, tmdb_id, type, title, original_title, year, popularity,
-              poster_path, hydrated_at, category, search_vector
-       FROM titles
-       WHERE status = 'active'
-       ORDER BY popularity DESC
-       LIMIT ?`
-    )
-    .all(limit) as CandidateRow[];
+  const rows = await sqlite.all<CandidateRow>(
+    `SELECT id, tmdb_id, type, title, original_title, year, popularity,
+            poster_path, hydrated_at, category, search_vector
+     FROM titles
+     WHERE status = 'active'
+     ORDER BY popularity DESC
+     LIMIT ?`,
+    limit
+  );
 
   return rows.map(mapRowToSearchItem);
 }
 
-export function searchLocalCatalog(options: {
+export async function searchLocalCatalog(options: {
   query: string;
   category?: string | null;
   limit?: number;
   offset?: number;
-}): SearchResponse {
+}): Promise<SearchResponse> {
   const limit = Math.max(1, Math.min(options.limit ?? 40, 40));
   const offset = Math.max(0, options.offset ?? 0);
   const category = options.category?.trim().toLowerCase() || null;
@@ -237,7 +235,7 @@ export function searchLocalCatalog(options: {
   if (queryNorm.length < 2) {
     return {
       results: [],
-      fallbackTrending: getTrendingFallback(category, 3),
+      fallbackTrending: await getTrendingFallback(category, 3),
       category,
       offset,
       limit,
@@ -245,7 +243,7 @@ export function searchLocalCatalog(options: {
     };
   }
 
-  const sqlite = getSqlite();
+  const sqlite = await getSqlite();
   const candidatesByKey = new Map<string, CandidateRow>();
 
   const collect = (rows: CandidateRow[]) => {
@@ -259,22 +257,19 @@ export function searchLocalCatalog(options: {
 
   if (queryNorm.length === 2) {
     const likePrefix = `${queryNorm}%`;
-    const prefixRows = sqlite
-      .prepare(
-        `SELECT id, tmdb_id, type, title, original_title, year, popularity,
-                poster_path, hydrated_at, category, search_vector
-         FROM titles
-         WHERE status = 'active'
-           AND (search_vector LIKE ? OR LOWER(title) LIKE ?)
-           ${category ? "AND LOWER(category) = ?" : ""}
-         ORDER BY popularity DESC
-         LIMIT 120`
-      )
-      .all(
-        ...(category
-          ? [likePrefix, likePrefix, category]
-          : [likePrefix, likePrefix])
-      ) as CandidateRow[];
+    const prefixRows = await sqlite.all<CandidateRow>(
+      `SELECT id, tmdb_id, type, title, original_title, year, popularity,
+              poster_path, hydrated_at, category, search_vector
+       FROM titles
+       WHERE status = 'active'
+         AND (search_vector LIKE ? OR LOWER(title) LIKE ?)
+         ${category ? "AND LOWER(category) = ?" : ""}
+       ORDER BY popularity DESC
+       LIMIT 120`,
+      ...(category
+        ? [likePrefix, likePrefix, category]
+        : [likePrefix, likePrefix])
+    );
     collect(prefixRows);
   } else {
     // Tier 1: Exact substring phrase match via FTS5 trigram index
@@ -282,19 +277,18 @@ export function searchLocalCatalog(options: {
     if (words.length > 0) {
       const andExpr = words.map(buildFtsTerm).join(" AND ");
       try {
-        const exactRows = sqlite
-          .prepare(
-            `SELECT t.id, t.tmdb_id, t.type, t.title, t.original_title, t.year,
-                    t.popularity, t.poster_path, t.hydrated_at, t.category, t.search_vector
-             FROM titles_fts
-             JOIN titles t ON t.id = titles_fts.rowid
-             WHERE titles_fts MATCH ?
-               AND t.status = 'active'
-               ${category ? "AND LOWER(t.category) = ?" : ""}
-             ORDER BY t.popularity DESC
-             LIMIT 160`
-          )
-          .all(...(category ? [andExpr, category] : [andExpr])) as CandidateRow[];
+        const exactRows = await sqlite.all<CandidateRow>(
+          `SELECT t.id, t.tmdb_id, t.type, t.title, t.original_title, t.year,
+                  t.popularity, t.poster_path, t.hydrated_at, t.category, t.search_vector
+           FROM titles_fts
+           JOIN titles t ON t.id = titles_fts.rowid
+           WHERE titles_fts MATCH ?
+             AND t.status = 'active'
+             ${category ? "AND LOWER(t.category) = ?" : ""}
+           ORDER BY t.popularity DESC
+           LIMIT 160`,
+          ...(category ? [andExpr, category] : [andExpr])
+        );
         collect(exactRows);
       } catch {
         // Fallback safely if FTS query parser rejects punctuation
@@ -306,19 +300,18 @@ export function searchLocalCatalog(options: {
       const orExpr = buildTypoTrigramOrQuery(queryNorm);
       if (orExpr) {
         try {
-          const fuzzyRows = sqlite
-            .prepare(
-              `SELECT t.id, t.tmdb_id, t.type, t.title, t.original_title, t.year,
-                      t.popularity, t.poster_path, t.hydrated_at, t.category, t.search_vector
-               FROM titles_fts
-               JOIN titles t ON t.id = titles_fts.rowid
-               WHERE titles_fts MATCH ?
-                 AND t.status = 'active'
-                 ${category ? "AND LOWER(t.category) = ?" : ""}
-               ORDER BY bm25(titles_fts)
-               LIMIT 250`
-            )
-            .all(...(category ? [orExpr, category] : [orExpr])) as CandidateRow[];
+          const fuzzyRows = await sqlite.all<CandidateRow>(
+            `SELECT t.id, t.tmdb_id, t.type, t.title, t.original_title, t.year,
+                    t.popularity, t.poster_path, t.hydrated_at, t.category, t.search_vector
+             FROM titles_fts
+             JOIN titles t ON t.id = titles_fts.rowid
+             WHERE titles_fts MATCH ?
+               AND t.status = 'active'
+               ${category ? "AND LOWER(t.category) = ?" : ""}
+             ORDER BY bm25(titles_fts)
+             LIMIT 250`,
+            ...(category ? [orExpr, category] : [orExpr])
+          );
           collect(fuzzyRows);
         } catch {
           // Ignore malformed FTS expression
@@ -340,25 +333,22 @@ export function searchLocalCatalog(options: {
                 .join(" AND ")})`
             : "";
 
-        const shortTokenRows = sqlite
-          .prepare(
-            `SELECT id, tmdb_id, type, title, original_title, year, popularity,
-                    poster_path, hydrated_at, category, search_vector
-             FROM titles
-             WHERE status = 'active'
-               AND (search_vector LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\'${tokenClause})
-               ${category ? "AND LOWER(category) = ?" : ""}
-             ORDER BY popularity DESC
-             LIMIT 120`
-          )
-          .all(
-            ...([
-              likeNorm,
-              likeNorm,
-              ...tokenPatterns,
-              ...(category ? [category] : []),
-            ] as string[])
-          ) as CandidateRow[];
+        const shortTokenRows = await sqlite.all<CandidateRow>(
+          `SELECT id, tmdb_id, type, title, original_title, year, popularity,
+                  poster_path, hydrated_at, category, search_vector
+           FROM titles
+           WHERE status = 'active'
+             AND (search_vector LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\'${tokenClause})
+             ${category ? "AND LOWER(category) = ?" : ""}
+           ORDER BY popularity DESC
+           LIMIT 120`,
+          ...([
+            likeNorm,
+            likeNorm,
+            ...tokenPatterns,
+            ...(category ? [category] : []),
+          ] as string[])
+        );
         collect(shortTokenRows);
       }
     }
@@ -388,7 +378,7 @@ export function searchLocalCatalog(options: {
 
   const fallbackCategory = category ?? results[0]?.category ?? null;
   const fallbackTrending =
-    results.length === 0 ? getTrendingFallback(fallbackCategory, 3) : [];
+    results.length === 0 ? await getTrendingFallback(fallbackCategory, 3) : [];
 
   return {
     results,

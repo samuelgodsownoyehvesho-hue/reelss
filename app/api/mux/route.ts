@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getFfmpegPathOrNull } from "@/lib/ffmpeg";
+import { isServerlessDeployment } from "@/lib/braflix-fallback";
+import { getRemuxServerOrigin, proxyToRemuxServer } from "@/lib/remux-proxy";
 import { resolveMovieboxLinks, sanitizeMp4Filename } from "@/lib/moviebox";
 import { isFfmpegAvailable, startMuxJob } from "@/lib/moviebox-mux";
 import {
@@ -29,16 +31,16 @@ const muxBodySchema = z.object({
   allow4k: z.boolean().optional(),
 });
 
-function isServerlessRuntime(): boolean {
-  return Boolean(
-    process.env.VERCEL ||
-      process.env.VERCEL_ENV ||
-      process.env.AWS_LAMBDA_FUNCTION_NAME ||
-      process.env.NETLIFY
-  );
-}
-
 export async function GET(req: NextRequest) {
+  if ((isServerlessDeployment() || !getFfmpegPathOrNull()) && getRemuxServerOrigin()) {
+    try {
+      const proxied = await proxyToRemuxServer(req);
+      if (proxied) return proxied;
+    } catch {
+      // Fall through to 503 error below
+    }
+  }
+
   const ffmpegBin = getFfmpegPathOrNull();
   if (!ffmpegBin) {
     return NextResponse.json(
@@ -233,6 +235,15 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  if ((isServerlessDeployment() || !isFfmpegAvailable()) && getRemuxServerOrigin()) {
+    try {
+      const proxied = await proxyToRemuxServer(req);
+      if (proxied) return proxied;
+    } catch {
+      // Fall through to local check
+    }
+  }
+
   if (!isFfmpegAvailable()) {
     return NextResponse.json(
       { error: "Muxing requires FFmpeg, which is unavailable on this runtime", code: 503 },
@@ -289,8 +300,8 @@ export async function POST(req: NextRequest) {
     ? `${title} ${parsed.data.quality}`
     : title;
 
-  // Serverless runtimes (Vercel/Lambda) freeze background tasks after 202; return direct streaming mux URL
-  if (isServerlessRuntime()) {
+  // Serverless runtimes (Cloudflare/Vercel/Lambda) freeze background tasks after 202; return direct streaming mux URL
+  if (isServerlessDeployment()) {
     const check = await assertSafeMovieboxRelayUrl(manifestUrl);
     if (!check.ok) {
       return NextResponse.json(

@@ -301,8 +301,8 @@ export async function getCompleteSeriesCatalog(input: {
     }
     if (!resolvedImdbId || !resolvedTitle) {
       try {
-        const db = getDb();
-        const row = db
+        const db = await getDb();
+        const row = await db
           .select({ title: titles.title, year: titles.year, imdbId: titles.imdbId })
           .from(titles)
           .where(and(eq(titles.tmdbId, tmdbId), eq(titles.type, "tv")))

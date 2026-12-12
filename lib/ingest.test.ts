@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import Database from "better-sqlite3";
-import { ensureFtsAndIndexes } from "./db";
+import { ensureFtsAndIndexes, wrapNativeSqlite, type AsyncSqliteClient } from "./db";
 import {
   buildExportUrl,
   downloadExportWithFallback,
@@ -14,9 +14,9 @@ import {
   streamIngestNdjsonFile,
 } from "./ingest";
 
-function createTestSqlite(): Database.Database {
-  const db = new Database(":memory:");
-  db.exec(`
+async function createTestSqlite(): Promise<AsyncSqliteClient> {
+  const nativeDb = new Database(":memory:");
+  nativeDb.exec(`
     CREATE TABLE titles (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       tmdb_id INTEGER NOT NULL,
@@ -40,8 +40,9 @@ function createTestSqlite(): Database.Database {
     );
     CREATE UNIQUE INDEX titles_tmdb_type_idx ON titles(tmdb_id, type);
   `);
-  ensureFtsAndIndexes(db);
-  return db;
+  const { sqlite } = wrapNativeSqlite(nativeDb as unknown as Parameters<typeof wrapNativeSqlite>[0]);
+  await ensureFtsAndIndexes(sqlite);
+  return sqlite;
 }
 
 test("parseExportLine skips adult=true, video=true, and malformed rows", () => {
@@ -92,12 +93,12 @@ test("streamIngestNdjsonFile streams gzipped NDJSON, upserts idempotently, and r
 
   fs.writeFileSync(gzPath, zlib.gzipSync(Buffer.from(lines, "utf8")));
 
-  const db = createTestSqlite();
+  const db = await createTestSqlite();
   // Seed stale title 999 that should become status='removed' on reconcile
-  db.prepare(
+  await db.run(
     `INSERT INTO titles (tmdb_id, type, title, popularity, status, updated_at)
      VALUES (999, 'movie', 'Old Removed Movie', 5, 'active', 1000)`
-  ).run();
+  );
 
   const stats = await streamIngestNdjsonFile(gzPath, "movie", db, {
     batchSize: 2,
@@ -110,9 +111,9 @@ test("streamIngestNdjsonFile streams gzipped NDJSON, upserts idempotently, and r
   assert.equal(stats.rowsUpserted, 2);
   assert.equal(stats.rowsMarkedRemoved, 1);
 
-  const removedRow = db
-    .prepare("SELECT status FROM titles WHERE tmdb_id = 999")
-    .get() as { status: string };
+  const removedRow = (await db.get<{ status: string }>(
+    "SELECT status FROM titles WHERE tmdb_id = 999"
+  ))!;
   assert.equal(removedRow.status, "removed");
 
   // Re-run with Alpha updated popularity and 999 restored
@@ -128,14 +129,14 @@ test("streamIngestNdjsonFile streams gzipped NDJSON, upserts idempotently, and r
     exportDate: "11_26_2026",
   });
 
-  const alpha = db
-    .prepare("SELECT popularity FROM titles WHERE tmdb_id = 10")
-    .get() as { popularity: number };
+  const alpha = (await db.get<{ popularity: number }>(
+    "SELECT popularity FROM titles WHERE tmdb_id = 10"
+  ))!;
   assert.equal(alpha.popularity, 45.0);
 
-  const restored = db
-    .prepare("SELECT status FROM titles WHERE tmdb_id = 999")
-    .get() as { status: string };
+  const restored = (await db.get<{ status: string }>(
+    "SELECT status FROM titles WHERE tmdb_id = 999"
+  ))!;
   assert.equal(restored.status, "active");
 
   fs.rmSync(tmpDir, { recursive: true, force: true });

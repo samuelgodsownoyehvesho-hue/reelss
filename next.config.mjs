@@ -46,11 +46,15 @@ const nextConfig = {
     ],
   },
   serverExternalPackages: ["better-sqlite3", "ffmpeg-static"],
-  outputFileTracingIncludes: {
-    "/api/datasaver": ["./node_modules/ffmpeg-static/**"],
-    "/api/mux": ["./node_modules/ffmpeg-static/**"],
-    "/api/health": ["./node_modules/ffmpeg-static/**"],
-  },
+  ...(process.env.VERCEL || process.env.INCLUDE_FFMPEG_TRACE === "1"
+    ? {
+        outputFileTracingIncludes: {
+          "/api/datasaver": ["./node_modules/ffmpeg-static/**"],
+          "/api/mux": ["./node_modules/ffmpeg-static/**"],
+          "/api/health": ["./node_modules/ffmpeg-static/**"],
+        },
+      }
+    : {}),
 };
 
 export default nextConfig;

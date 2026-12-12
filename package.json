@@ -11,13 +11,17 @@
     "build": "sh -c 'if [ ! -x ./node_modules/.bin/next ]; then if command -v bun >/dev/null 2>&1; then bun install --no-frozen-lockfile; else npm install; fi; fi; exec env NODE_ENV=production ./node_modules/.bin/next build'",
     "start": "sh -c 'if [ ! -f .next/BUILD_ID ]; then if [ ! -x ./node_modules/.bin/next ]; then if command -v bun >/dev/null 2>&1; then bun install --no-frozen-lockfile; else npm install; fi; fi; NODE_ENV=production ./node_modules/.bin/next build; fi; if node -e \"const [maj,min]=process.versions.node.split(\\x27.\\x27).map(Number); process.exit(maj>22||(maj===22&&min>=18)?0:1)\" 2>/dev/null; then exec env NODE_ENV=production node server.ts; elif [ -x ./node_modules/.bin/tsx ]; then exec env NODE_ENV=production ./node_modules/.bin/tsx server.ts; else exec env NODE_ENV=production node --experimental-strip-types server.ts; fi'",
     "preview": "sh -c 'if [ ! -f .next/BUILD_ID ]; then if [ ! -x ./node_modules/.bin/next ]; then if command -v bun >/dev/null 2>&1; then bun install --no-frozen-lockfile; else npm install; fi; fi; NODE_ENV=production ./node_modules/.bin/next build; fi; if node -e \"const [maj,min]=process.versions.node.split(\\x27.\\x27).map(Number); process.exit(maj>22||(maj===22&&min>=18)?0:1)\" 2>/dev/null; then exec env NODE_ENV=production node server.ts; elif [ -x ./node_modules/.bin/tsx ]; then exec env NODE_ENV=production ./node_modules/.bin/tsx server.ts; else exec env NODE_ENV=production node --experimental-strip-types server.ts; fi'",
-    "clean": "rm -rf .next dist",
+    "clean": "rm -rf .next dist .open-next",
     "lint": "tsc --noEmit && next lint",
+    "cf:build": "opennextjs-cloudflare build",
+    "deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@libsql/client": "^0.18.0",
+    "@opennextjs/cloudflare": "^1.21.0",
     "@radix-ui/react-dialog": "^1.3.1",
     "@radix-ui/react-select": "^2.4.1",
     "@radix-ui/react-tabs": "^1.2.1",
@@ -43,6 +47,7 @@
     "react-dom": "^19.0.1",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.8.3",
+    "wrangler": "^4.173.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {

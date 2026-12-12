@@ -97,8 +97,32 @@ function testFfmpegBinary(binPath: string): { ok: true; version: string } | { ok
   }
 }
 
+function isCloudflareWorkerRuntime(): boolean {
+  if (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") {
+    return true;
+  }
+  const g = globalThis as unknown as { WebSocketPair?: unknown };
+  return Boolean(
+    process.env.CLOUDFLARE_WORKERS ||
+      process.env.CF_PAGES ||
+      process.env.WORKERS_ENV ||
+      (typeof g.WebSocketPair !== "undefined" && !process.versions?.node)
+  );
+}
+
 export function verifyFfmpegStartup(forceRefresh = false): FfmpegStartupStatus {
   if (cachedFfmpegStatus && !forceRefresh) {
+    return cachedFfmpegStatus;
+  }
+
+  if (isCloudflareWorkerRuntime()) {
+    cachedFfmpegStatus = {
+      checked: true,
+      available: false,
+      path: null,
+      version: null,
+      error: "FFmpeg binary is not available inside Cloudflare Workers isolates",
+    };
     return cachedFfmpegStatus;
   }
 
@@ -137,8 +161,7 @@ export function verifyFfmpegStartup(forceRefresh = false): FfmpegStartupStatus {
   return cachedFfmpegStatus;
 }
 
-// Verify once when this server module loads in Node.js production
-verifyFfmpegStartup();
+// Lazy-checked on demand via verifyFfmpegStartup() / getFfmpegPathOrNull()
 
 export function getFfmpegPathOrNull(): string | null {
   const status = verifyFfmpegStartup();

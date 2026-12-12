@@ -5,6 +5,7 @@ import { getDb } from "@/lib/db";
 import { hosts, type HostRow } from "@/lib/schema";
 import { buildEmbedUrl } from "@/lib/hosts";
 import { verifyFfmpegStartup } from "@/lib/ffmpeg";
+import { getRemuxServerOrigin } from "@/lib/remux-proxy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -63,10 +64,11 @@ async function probeHost(
   ]);
   const ok = movieOk || tvOk;
   const now = Date.now();
-  const db = getDb();
+  const db = await getDb();
 
   if (ok) {
-    db.update(hosts)
+    await db
+      .update(hosts)
       .set({
         lastCheckedAt: now,
         lastOkAt: now,
@@ -88,7 +90,8 @@ async function probeHost(
   const nextFails = host.consecutiveFails + 1;
   const shouldDisable = host.disabled || nextFails >= 3;
 
-  db.update(hosts)
+  await db
+    .update(hosts)
     .set({
       lastCheckedAt: now,
       downCount: host.downCount + 1,
@@ -121,17 +124,19 @@ export async function GET(req: NextRequest) {
   }
 
   if (!wantsProbe && !isAuthorizedCron) {
+    const remuxOrigin = getRemuxServerOrigin();
     return NextResponse.json({
       ok: true,
       ffmpeg: ffmpegStatus.available,
       ffmpegVersion: ffmpegStatus.version,
-      error: ffmpegStatus.error,
+      remuxProxy: Boolean(remuxOrigin),
+      error: ffmpegStatus.available || remuxOrigin ? null : ffmpegStatus.error,
       checkedAt: Date.now(),
     });
   }
 
-  const db = getDb();
-  const allHosts = db.select().from(hosts).all();
+  const db = await getDb();
+  const allHosts = await db.select().from(hosts).all();
   const results = await Promise.all(
     allHosts.map((host) => probeHost(host, false))
   );
@@ -140,6 +145,7 @@ export async function GET(req: NextRequest) {
     ok: true,
     ffmpeg: ffmpegStatus.available,
     ffmpegVersion: ffmpegStatus.version,
+    remuxProxy: Boolean(getRemuxServerOrigin()),
     checkedAt: Date.now(),
     results,
   });
@@ -162,10 +168,10 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const targetHosts = parsed.data.hostId
-    ? db.select().from(hosts).where(eq(hosts.id, parsed.data.hostId)).all()
-    : db.select().from(hosts).all();
+    ? await db.select().from(hosts).where(eq(hosts.id, parsed.data.hostId)).all()
+    : await db.select().from(hosts).all();
 
   const results = await Promise.all(
     targetHosts.map((host) => probeHost(host, true))
@@ -175,6 +181,7 @@ export async function POST(req: NextRequest) {
     ok: true,
     ffmpeg: ffmpegStatus.available,
     ffmpegVersion: ffmpegStatus.version,
+    remuxProxy: Boolean(getRemuxServerOrigin()),
     checkedAt: Date.now(),
     results,
   });
