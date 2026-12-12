@@ -675,7 +675,7 @@ async function tryBraflixDatasaverFallback(
       fileParams.set("ep", String(Math.max(1, params.ep ?? 1)));
     }
     if (format === "mp4") {
-      fileParams.set("sub", "none");
+      fileParams.set("sub", "en");
     }
     outHeaders.set("X-Resolved-Download-Url", `/api/file?${fileParams.toString()}`);
 

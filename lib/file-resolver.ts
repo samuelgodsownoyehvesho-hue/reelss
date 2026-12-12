@@ -125,7 +125,10 @@ export function buildUpstreamDownloadUrl(options: {
     // when `sub` is specified (`sub=none` when subtitles are disabled, or `sub=<lang>`).
     // Omitting `sub` on MP4 triggers upstream HTTP 429 "The server is busy right now".
     const cleanSub = sub?.trim();
-    parsed.searchParams.set("sub", cleanSub && cleanSub.length > 0 ? cleanSub : "none");
+    parsed.searchParams.set(
+      "sub",
+      cleanSub && cleanSub.length > 0 && cleanSub !== "none" ? cleanSub : "en"
+    );
   }
 
   return parsed.toString();

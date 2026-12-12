@@ -36,7 +36,7 @@ test("matchDownloadTier selects worst/360p and best/480p accurately", () => {
   assert.equal(matchDownloadTier([], "360p"), null);
 });
 
-test("buildUpstreamDownloadUrl sets sub=none on MP4 when subtitles are disabled", () => {
+test("buildUpstreamDownloadUrl defaults sub=en on MP4 when subtitles are unspecified", () => {
   const matched = matchDownloadTier(SAMPLE_DOWNLOADS, "360p")!;
   const url = buildUpstreamDownloadUrl({
     matched,
@@ -49,7 +49,7 @@ test("buildUpstreamDownloadUrl sets sub=none on MP4 when subtitles are disabled"
   assert.equal(parsed.pathname, "/download/movie/550");
   assert.equal(parsed.searchParams.get("quality"), "360p");
   assert.equal(parsed.searchParams.get("format"), null);
-  assert.equal(parsed.searchParams.get("sub"), "none");
+  assert.equal(parsed.searchParams.get("sub"), "en");
 });
 
 test("buildUpstreamDownloadUrl preserves chosen subtitle language on MP4", () => {

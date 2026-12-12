@@ -476,7 +476,7 @@ export async function resolveBraflixCdnFallbackUrl(options: {
       id: resolvedId,
       season: String(Math.max(1, options.se ?? 1)),
       episode: String(Math.max(1, options.ep ?? 1)),
-      sub: format === "mp4" ? "none" : undefined,
+      sub: format === "mp4" ? "en" : undefined,
     });
 
   let activeHost = fetched.host;
@@ -581,7 +581,7 @@ export async function fetchBraflixAsMovieboxLinks(options: {
         id: resolvedId,
         season: String(se),
         episode: String(ep),
-        sub: "none",
+        sub: "en",
       });
       const size = typeof item.size === "number" && Number.isFinite(item.size) ? item.size : 0;
 

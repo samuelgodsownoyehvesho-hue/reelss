@@ -51,7 +51,8 @@ async function resolveFileDownloadTarget(req: NextRequest): Promise<
   const ep = sp.get("ep") || sp.get("episode") || "1";
   const qualityParam = sp.get("quality") || "360p";
   const format: "mp4" | "mkv" = sp.get("format") === "mkv" ? "mkv" : "mp4";
-  const sub = sp.get("sub")?.trim() || "";
+  const rawSub = sp.get("sub")?.trim();
+  const sub = rawSub && rawSub !== "none" ? rawSub : "en";
   const dispositionMode: "inline" | "attachment" =
     sp.get("disposition") === "inline" ? "inline" : "attachment";
 
