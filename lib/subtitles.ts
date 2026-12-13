@@ -20,7 +20,10 @@ export interface RawMovieboxCaption {
 }
 
 const ALLOWED_SUBTITLE_HOST_REGEX =
-  /(^|\.)(strem\.io|braflix\.dev|vidsrc\.party|aoneroom\.com|hakunaymatata\.com|inmoviebox\.com|vdrk\.site)$/;
+  /(^|\.)(strem\.io|braflix\.dev|vidsrc\.party|aoneroom\.com|hakunaymatata\.com|inmoviebox\.com|vdrk\.site|wyzie\.ru|opensubtitles\.org)$/;
+
+const SUBTITLE_IMDB_CACHE_TTL_MS = 30 * 60 * 1000;
+const subtitleImdbCache = new Map<string, { expiresAt: number; imdbId: string | null }>();
 
 export function isAllowedSubtitleUrl(rawUrl: string): boolean {
   try {
@@ -217,9 +220,16 @@ async function resolveImdbIdForSubtitles(options: {
     }
   }
 
-  // Fast Cinemeta catalog lookup by title (+ year)
+  // Fast Cinemeta catalog lookup by title (+ year) with in-memory cache
   const cleanTitle = options.title?.trim();
   if (!cleanTitle || cleanTitle.length < 2) return null;
+
+  const cacheKey = `${options.type}:${cleanTitle.toLowerCase()}:${(options.year || "").slice(0, 4)}`;
+  const now = Date.now();
+  const cachedImdb = subtitleImdbCache.get(cacheKey);
+  if (cachedImdb && cachedImdb.expiresAt > now) {
+    return cachedImdb.imdbId;
+  }
 
   try {
     const cineType = options.type === "tv" ? "series" : "movie";
@@ -227,7 +237,7 @@ async function resolveImdbIdForSubtitles(options: {
       `https://v3-cinemeta.strem.io/catalog/${cineType}/top/search=${encodeURIComponent(cleanTitle)}.json`,
       {
         headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(2500),
+        signal: AbortSignal.timeout(2000),
       }
     );
     if (!res.ok) return null;
@@ -248,7 +258,12 @@ async function resolveImdbIdForSubtitles(options: {
       }) ||
       metas.find((m) => m.id && /^tt\d{5,10}$/.test(m.id));
 
-    return matched?.id ?? null;
+    const foundId = matched?.id ?? null;
+    subtitleImdbCache.set(cacheKey, {
+      expiresAt: now + SUBTITLE_IMDB_CACHE_TTL_MS,
+      imdbId: foundId,
+    });
+    return foundId;
   } catch {
     return null;
   }
@@ -274,7 +289,7 @@ export async function fetchOpenSubtitlesTracks(options: {
   try {
     const res = await fetch(`https://opensubtitles-v3.strem.io/subtitles/${targetPath}`, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(2500),
     });
     if (!res.ok) return [];
     const data = (await res.json().catch(() => null)) as {

@@ -38,6 +38,8 @@ async function resolveFileDownloadTarget(req: NextRequest): Promise<
       format: "mp4" | "mkv";
       dispositionMode: "inline" | "attachment";
       targetUrl: string;
+      altHostUrl: string;
+      matchedSize: number;
       headRes: Response | null;
       startTime: number;
     }
@@ -131,6 +133,16 @@ async function resolveFileDownloadTarget(req: NextRequest): Promise<
     sub,
   });
 
+  const altHost =
+    activeHost === PRIMARY_DOWNLOAD_HOST
+      ? SECONDARY_DOWNLOAD_HOST
+      : PRIMARY_DOWNLOAD_HOST;
+  let altHostUrl = rewriteUrlHost(targetUrl, altHost);
+  const matchedSize =
+    typeof matched.size === "number" && Number.isFinite(matched.size) && matched.size > 0
+      ? Math.round(matched.size)
+      : 0;
+
   const probeHead = async (url: string) => {
     try {
       return await fetch(url, {
@@ -162,29 +174,38 @@ async function resolveFileDownloadTarget(req: NextRequest): Promise<
         episode: ep,
         sub,
       });
+      altHostUrl = rewriteUrlHost(targetUrl, altHost);
       headRes = await probeHead(targetUrl);
     }
   }
 
-  // If primary failed or returned non-video error, try secondary host
-  if (
-    !headRes ||
-    headRes.status >= 400 ||
-    !isVideoContentType(headRes.headers.get("content-type"))
-  ) {
-    const altHost =
-      activeHost === PRIMARY_DOWNLOAD_HOST
-        ? SECONDARY_DOWNLOAD_HOST
-        : PRIMARY_DOWNLOAD_HOST;
-    const altUrl = rewriteUrlHost(targetUrl, altHost);
-    const altHead = await probeHead(altUrl);
+  const isHeadUnusable = (res: Response | null) =>
+    !res ||
+    res.status === 429 ||
+    res.status >= 400 ||
+    !isVideoContentType(res.headers.get("content-type"));
+
+  const isHeadWeakSeekMetadata = (res: Response | null) =>
+    Boolean(
+      res &&
+        res.status >= 200 &&
+        res.status < 400 &&
+        !res.headers.get("content-length") &&
+        (res.headers.get("accept-ranges") || "").toLowerCase() !== "bytes"
+    );
+
+  // If primary failed, hit 429, or lacks seekable metadata, try secondary host
+  if (isHeadUnusable(headRes) || isHeadWeakSeekMetadata(headRes)) {
+    const altHead = await probeHead(altHostUrl);
     if (
       altHead &&
       altHead.status >= 200 &&
       altHead.status < 400 &&
       isVideoContentType(altHead.headers.get("content-type"))
     ) {
-      targetUrl = altUrl;
+      const prevTarget = targetUrl;
+      targetUrl = altHostUrl;
+      altHostUrl = prevTarget;
       headRes = altHead;
     }
   }
@@ -197,6 +218,8 @@ async function resolveFileDownloadTarget(req: NextRequest): Promise<
     format,
     dispositionMode,
     targetUrl,
+    altHostUrl,
+    matchedSize,
     headRes,
     startTime,
   };
@@ -222,7 +245,7 @@ export async function HEAD(req: NextRequest) {
     return resolved.response;
   }
 
-  const { headRes, type, id, quality, format, dispositionMode } = resolved;
+  const { headRes, matchedSize, type, id, quality, format, dispositionMode } = resolved;
   if (
     headRes &&
     headRes.status >= 200 &&
@@ -240,7 +263,9 @@ export async function HEAD(req: NextRequest) {
           : `${type}-${id}-${quality}.${format}`,
       acceptRanges: true,
     });
-    const len = headRes.headers.get("content-length");
+    const len =
+      headRes.headers.get("content-length") ||
+      (matchedSize > 0 ? String(matchedSize) : null);
     if (len) {
       applySafeContentLengthHeader(outHeaders, len);
     }
@@ -276,6 +301,8 @@ export async function GET(req: NextRequest) {
   const {
     headRes,
     targetUrl,
+    altHostUrl,
+    matchedSize,
     type,
     id,
     quality,
@@ -299,12 +326,15 @@ export async function GET(req: NextRequest) {
       headers: {
         ...CORS_HEADERS,
         Location: targetUrl,
+        ...(matchedSize > 0
+          ? { "X-Safe-Content-Length": String(matchedSize) }
+          : {}),
         "Cache-Control": "no-store",
       },
     });
   }
 
-  // Stream-proxy fallback only if HEAD verification failed (e.g. strict 403)
+  // Stream-proxy fallback only if HEAD verification failed (e.g. strict 403/429)
   const upstreamAbort = new AbortController();
   const onAbort = () => upstreamAbort.abort();
   const cleanupAbort = () => req.signal.removeEventListener("abort", onAbort);
@@ -327,6 +357,19 @@ export async function GET(req: NextRequest) {
       redirect: "follow",
       signal: upstreamAbort.signal,
     });
+
+    if (
+      streamRes.status === 429 ||
+      streamRes.status >= 500 ||
+      !isVideoContentType(streamRes.headers.get("content-type"))
+    ) {
+      void streamRes.body?.cancel().catch(() => {});
+      streamRes = await fetch(altHostUrl, {
+        headers: upstreamHeaders,
+        redirect: "follow",
+        signal: upstreamAbort.signal,
+      });
+    }
 
     if (streamRes.status === 416 && sentSyntheticRange) {
       void streamRes.body?.cancel().catch(() => {});
@@ -355,10 +398,13 @@ export async function GET(req: NextRequest) {
       const contentType =
         streamRes.headers.get("content-type") ||
         (format === "mkv" ? "video/x-matroska" : "video/mp4");
-      const contentRange = streamRes.headers.get("content-range");
+      const finalStatus: 200 | 206 =
+        incomingRange && streamRes.status === 206 ? 206 : 200;
+      const contentRange =
+        finalStatus === 206 ? streamRes.headers.get("content-range") : null;
       const safeContentLength = shouldIncludeContentLength({
         method: "GET",
-        status: streamRes.status,
+        status: finalStatus,
         rawContentLength: streamRes.headers.get("content-length"),
         contentRange,
       });
@@ -374,9 +420,15 @@ export async function GET(req: NextRequest) {
       });
       if (contentRange) outHeaders.set("Content-Range", contentRange);
       applySafeContentLengthHeader(outHeaders, safeContentLength);
+      if (!safeContentLength) {
+        const lenHint =
+          streamRes.headers.get("content-length") ||
+          (matchedSize > 0 ? String(matchedSize) : null);
+        if (lenHint) outHeaders.set("X-Safe-Content-Length", lenHint);
+      }
 
       if (
-        streamRes.status === 206 &&
+        finalStatus === 206 &&
         safeContentLength &&
         Number(safeContentLength) <= MAX_BUFFERED_CONTENT_LENGTH_BYTES
       ) {
@@ -390,7 +442,7 @@ export async function GET(req: NextRequest) {
       }
 
       console.log(
-        `[LOG] type=${type} id=${id} quality=${quality} format=${format} status=${streamRes.status}-proxy latency=${Date.now() - startTime}ms`
+        `[LOG] type=${type} id=${id} quality=${quality} format=${format} status=${finalStatus}-proxy latency=${Date.now() - startTime}ms`
       );
       const reader = streamRes.body.getReader();
       const webStream = new ReadableStream<Uint8Array>({
@@ -416,7 +468,7 @@ export async function GET(req: NextRequest) {
         },
       });
       return new NextResponse(webStream, {
-        status: streamRes.status,
+        status: finalStatus,
         headers: outHeaders,
       });
     }

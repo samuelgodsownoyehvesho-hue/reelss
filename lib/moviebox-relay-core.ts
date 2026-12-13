@@ -3,6 +3,7 @@ import { isPrivateOrBlockedIp } from "./dl-signing";
 import { sanitizeMp4Filename } from "./moviebox";
 import {
   applyChunkedStreamingHeaders,
+  parseContentRangeHeader,
   sanitizeMediaFilename,
   shouldIncludeContentLength,
 } from "./stream-headers";
@@ -321,6 +322,7 @@ export interface RelayOpenedMedia {
   disposition: string | null;
   rawContentLength: string | null;
   safeContentLength: string | null;
+  totalLengthHint: string | null;
   contentRange: string | null;
   acceptRanges: string;
 }
@@ -329,6 +331,49 @@ export interface RelayOpenError {
   ok: false;
   status: number;
   error: string;
+}
+
+export function resolveRelayHttpStatusAndRange(options: {
+  clientRange: string | null;
+  upstreamStatus: number;
+  rawContentRange: string | null;
+  rawContentLength: string | null;
+  method: string;
+}): {
+  status: 200 | 206;
+  contentRange: string | null;
+  safeContentLength: string | null;
+  totalLengthHint: string | null;
+} {
+  const isHead = options.method.toUpperCase() === "HEAD";
+  const status: 200 | 206 =
+    !isHead && Boolean(options.clientRange) && options.upstreamStatus === 206
+      ? 206
+      : 200;
+  const contentRange = status === 206 ? options.rawContentRange : null;
+  const parsedCr = parseContentRangeHeader(options.rawContentRange);
+  const cleanRawLen =
+    options.rawContentLength && /^\d+$/.test(options.rawContentLength.trim())
+      ? options.rawContentLength.trim()
+      : null;
+  const totalLengthHint =
+    parsedCr?.total && parsedCr.total > 0
+      ? String(parsedCr.total)
+      : cleanRawLen;
+
+  const safeContentLength = shouldIncludeContentLength({
+    method: options.method,
+    status,
+    rawContentLength: cleanRawLen ?? totalLengthHint,
+    contentRange: isHead ? options.rawContentRange : contentRange,
+  });
+
+  return {
+    status,
+    contentRange,
+    safeContentLength,
+    totalLengthHint,
+  };
 }
 
 export async function openMovieboxRelayResponse(options: {
@@ -496,15 +541,16 @@ export async function openMovieboxRelayResponse(options: {
           : "video/mp4"
         : upstreamCt;
 
-    const status: 200 | 206 = upstreamRes.status === 206 ? 206 : 200;
-    const contentRange = upstreamRes.headers.get("content-range");
+    const rawContentRange = upstreamRes.headers.get("content-range");
     const rawContentLength = upstreamRes.headers.get("content-length");
-    const safeContentLength = shouldIncludeContentLength({
-      method: options.method,
-      status,
-      rawContentLength,
-      contentRange,
-    });
+    const { status, contentRange, safeContentLength, totalLengthHint } =
+      resolveRelayHttpStatusAndRange({
+        clientRange,
+        upstreamStatus: upstreamRes.status,
+        rawContentRange,
+        rawContentLength,
+        method: options.method,
+      });
 
     const tempHeaders = new Headers();
     applyChunkedStreamingHeaders(tempHeaders, {
@@ -523,6 +569,7 @@ export async function openMovieboxRelayResponse(options: {
       disposition: tempHeaders.get("Content-Disposition"),
       rawContentLength,
       safeContentLength,
+      totalLengthHint,
       contentRange,
       acceptRanges: upstreamRes.headers.get("accept-ranges") || "bytes",
     };

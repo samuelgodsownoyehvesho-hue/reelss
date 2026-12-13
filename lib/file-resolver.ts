@@ -16,31 +16,36 @@ export async function fetchBraflixMeta(
   id: string
 ): Promise<{ status: number; media: BraflixMediaMeta | null }> {
   const apiKey = process.env.DOWNLOAD_API_KEY?.trim() || "";
-  const path =
+  const paths =
     type === "tv"
-      ? `/api/download/tv/${encodeURIComponent(id)}/1?json=1`
-      : `/api/download/movie/${encodeURIComponent(id)}`;
+      ? [
+          `/api/download/tv/${encodeURIComponent(id)}/1?json=1`,
+          `/api/download/tv/${encodeURIComponent(id)}/1/1`,
+        ]
+      : [`/api/download/movie/${encodeURIComponent(id)}`];
 
   let saw404 = false;
-  for (const host of [PRIMARY_DOWNLOAD_HOST, SECONDARY_DOWNLOAD_HOST]) {
-    try {
-      const res = await fetch(`${host}${path}`, {
-        headers: apiKey ? { "x-api-key": apiKey } : undefined,
-        signal: AbortSignal.timeout(5000),
-        next: { revalidate: 3600 },
-      });
-      if (res.status === 404) {
-        saw404 = true;
-        continue;
-      }
-      if (res.ok) {
-        const json = (await res.json()) as { media?: BraflixMediaMeta };
-        if (json.media) {
-          return { status: 200, media: json.media };
+  for (const path of paths) {
+    for (const host of [PRIMARY_DOWNLOAD_HOST, SECONDARY_DOWNLOAD_HOST]) {
+      try {
+        const res = await fetch(`${host}${path}`, {
+          headers: apiKey ? { "x-api-key": apiKey } : undefined,
+          signal: AbortSignal.timeout(5000),
+          next: { revalidate: 3600 },
+        });
+        if (res.status === 404) {
+          saw404 = true;
+          continue;
         }
+        if (res.ok) {
+          const json = (await res.json()) as { media?: BraflixMediaMeta };
+          if (json.media) {
+            return { status: 200, media: json.media };
+          }
+        }
+      } catch {
+        // try next host
       }
-    } catch {
-      // try next host
     }
   }
   return { status: saw404 ? 404 : 503, media: null };

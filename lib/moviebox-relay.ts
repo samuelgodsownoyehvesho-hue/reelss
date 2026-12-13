@@ -82,8 +82,11 @@ async function tryBraflixRelayFallback(
       attachmentFilename: mode === "download" ? resolved.filename : null,
       acceptRanges: true,
     });
-    if (resolved.contentLength) {
-      applySafeContentLengthHeader(outHeaders, resolved.contentLength);
+    const safeHeadLen =
+      resolved.contentLength ||
+      (resolved.matchedSize > 0 ? String(resolved.matchedSize) : null);
+    if (safeHeadLen) {
+      applySafeContentLengthHeader(outHeaders, safeHeadLen);
     }
     return new NextResponse(null, { status: 200, headers: outHeaders });
   }
@@ -167,6 +170,9 @@ export async function handleMovieboxRelay(
     if (opened.contentRange) outHeaders.set("Content-Range", opened.contentRange);
     outHeaders.set("Accept-Ranges", opened.acceptRanges);
     applySafeContentLengthHeader(outHeaders, opened.safeContentLength);
+    if (!opened.safeContentLength && opened.totalLengthHint) {
+      outHeaders.set("X-Safe-Content-Length", opened.totalLengthHint);
+    }
 
     if (opened.isHead) {
       void opened.upstreamRes.body?.cancel().catch(() => {});
