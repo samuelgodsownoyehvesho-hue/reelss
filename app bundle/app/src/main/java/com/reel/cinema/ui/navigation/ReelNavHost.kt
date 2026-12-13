@@ -29,6 +29,9 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.reel.cinema.core.download.DownloadOrganizer
+import com.reel.cinema.core.network.SubtitleTrackDto
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import com.reel.cinema.feature.catalog.CatalogScreen
 import com.reel.cinema.feature.detail.TitleDetailScreen
 import com.reel.cinema.feature.downloads.DownloadsScreen
@@ -41,6 +44,8 @@ import com.reel.cinema.ui.theme.ReelBlack
 import com.reel.cinema.ui.theme.ReelRed
 import com.reel.cinema.ui.theme.ReelSurface
 import com.reel.cinema.ui.theme.ReelTextMuted
+
+private val playerNavJson = Json { ignoreUnknownKeys = true }
 
 enum class BottomTab(val route: String, val label: String, val icon: ImageVector) {
     HOME("tab_home", "Home", Icons.Default.Home),
@@ -74,9 +79,15 @@ fun ReelNavHost(startTab: String? = null) {
     }
 
     fun navigateToPlayer(req: PlaybackRequest) {
+        val subsJson = if (req.subtitles.isNotEmpty()) {
+            runCatching { playerNavJson.encodeToString(req.subtitles.take(8)) }.getOrDefault("")
+        } else {
+            ""
+        }
         val route = buildString {
             append("player?")
             append("titleId=").append(Uri.encode(req.titleId))
+            append("&imdbId=").append(Uri.encode(req.imdbId ?: ""))
             append("&mediaType=").append(Uri.encode(req.mediaType))
             append("&title=").append(Uri.encode(req.title))
             append("&poster=").append(Uri.encode(req.posterUrl ?: ""))
@@ -86,6 +97,8 @@ fun ReelNavHost(startTab: String? = null) {
             append("&cookie=").append(Uri.encode(req.signCookie))
             append("&local=").append(req.isLocalOffline)
             append("&hkey=").append(Uri.encode(req.historyKey))
+            append("&fallbackDur=").append(req.fallbackDurationMs.coerceAtLeast(0L))
+            append("&subs=").append(Uri.encode(subsJson))
         }
         navController.navigate(route)
     }
@@ -147,7 +160,8 @@ fun ReelNavHost(startTab: String? = null) {
                                         episode = entry.episodeNumber,
                                         streamUrl = local,
                                         isLocalOffline = true,
-                                        historyKey = entry.historyKey
+                                        historyKey = entry.historyKey,
+                                        fallbackDurationMs = entry.durationMs.coerceAtLeast(0L)
                                     )
                                 )
                             } else {
@@ -211,9 +225,10 @@ fun ReelNavHost(startTab: String? = null) {
                 }
 
                 composable(
-                    route = "player?titleId={titleId}&mediaType={mediaType}&title={title}&poster={poster}&season={season}&episode={episode}&url={url}&cookie={cookie}&local={local}&hkey={hkey}",
+                    route = "player?titleId={titleId}&imdbId={imdbId}&mediaType={mediaType}&title={title}&poster={poster}&season={season}&episode={episode}&url={url}&cookie={cookie}&local={local}&hkey={hkey}&fallbackDur={fallbackDur}&subs={subs}",
                     arguments = listOf(
                         navArgument("titleId") { type = NavType.StringType; defaultValue = "" },
+                        navArgument("imdbId") { type = NavType.StringType; defaultValue = "" },
                         navArgument("mediaType") { type = NavType.StringType; defaultValue = "movie" },
                         navArgument("title") { type = NavType.StringType; defaultValue = "Video" },
                         navArgument("poster") { type = NavType.StringType; defaultValue = "" },
@@ -222,20 +237,32 @@ fun ReelNavHost(startTab: String? = null) {
                         navArgument("url") { type = NavType.StringType; defaultValue = "" },
                         navArgument("cookie") { type = NavType.StringType; defaultValue = "" },
                         navArgument("local") { type = NavType.BoolType; defaultValue = false },
-                        navArgument("hkey") { type = NavType.StringType; defaultValue = "" }
+                        navArgument("hkey") { type = NavType.StringType; defaultValue = "" },
+                        navArgument("fallbackDur") { type = NavType.LongType; defaultValue = 0L },
+                        navArgument("subs") { type = NavType.StringType; defaultValue = "" }
                     )
                 ) { entry ->
                     val args = entry.arguments!!
                     val titleId = args.getString("titleId").orEmpty()
+                    val imdbId = args.getString("imdbId")?.takeIf { it.isNotBlank() }
                     val mediaType = args.getString("mediaType").orEmpty()
                     val se = args.getInt("season")
                     val ep = args.getInt("episode")
                     val hkey = args.getString("hkey").orEmpty()
                         .ifBlank { DownloadOrganizer.buildMediaKey(mediaType, titleId, se, ep) }
+                    val fallbackDur = args.getLong("fallbackDur", 0L).coerceAtLeast(0L)
+                    val subsJson = args.getString("subs").orEmpty()
+                    val parsedSubs = if (subsJson.isNotBlank()) {
+                        runCatching { playerNavJson.decodeFromString<List<SubtitleTrackDto>>(subsJson) }
+                            .getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
 
                     ReelPlayerScreen(
                         request = PlaybackRequest(
                             titleId = titleId,
+                            imdbId = imdbId,
                             mediaType = mediaType,
                             title = args.getString("title").orEmpty(),
                             posterUrl = args.getString("poster")?.takeIf { it.isNotBlank() },
@@ -244,7 +271,9 @@ fun ReelNavHost(startTab: String? = null) {
                             streamUrl = args.getString("url").orEmpty(),
                             signCookie = args.getString("cookie").orEmpty(),
                             isLocalOffline = args.getBoolean("local"),
-                            historyKey = hkey
+                            historyKey = hkey,
+                            fallbackDurationMs = fallbackDur,
+                            subtitles = parsedSubs
                         ),
                         onBack = { navController.popBackStack() }
                     )

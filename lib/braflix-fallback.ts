@@ -14,6 +14,10 @@ import { titles } from "./schema";
 import { searchLocalCatalog } from "./search";
 import { formatByteSizeLabel } from "./series-utils";
 import { formatAttachmentContentDisposition, sanitizeMediaFilename } from "./stream-headers";
+import {
+  normalizeBraflixSubtitles,
+  type SubtitleTrackItem,
+} from "./subtitles";
 import { evaluateStrictTitleMatch } from "./title-match";
 
 const MANIFEST_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -544,14 +548,14 @@ export async function resolveBraflixCdnFallbackUrl(options: {
   };
 }
 
-export async function fetchBraflixAsMovieboxLinks(options: {
+export async function fetchBraflixBundle(options: {
   id: string;
   type?: "movie" | "tv";
   title?: string;
   year?: string;
   se?: number;
   ep?: number;
-}): Promise<MovieboxLinkItem[]> {
+}): Promise<{ links: MovieboxLinkItem[]; subtitles: SubtitleTrackItem[] }> {
   const resolvedPair = await resolveTargetAndManifest({
     tid: options.id,
     title: options.title,
@@ -560,14 +564,14 @@ export async function fetchBraflixAsMovieboxLinks(options: {
     se: options.se,
     ep: options.ep,
   });
-  if (!resolvedPair) return [];
+  if (!resolvedPair) return { links: [], subtitles: [] };
 
   const { target, fetched } = resolvedPair;
   const resolvedId = fetched.id;
   const se = Math.max(1, options.se ?? 1);
   const ep = Math.max(1, options.ep ?? 1);
 
-  return (fetched.manifest.downloads ?? [])
+  const links = (fetched.manifest.downloads ?? [])
     .map((item): MovieboxLinkItem | null => {
       const resolution =
         item.height ||
@@ -616,4 +620,19 @@ export async function fetchBraflixAsMovieboxLinks(options: {
     })
     .filter((entry): entry is MovieboxLinkItem => entry !== null)
     .sort((a, b) => a.resolution - b.resolution);
+
+  const subtitles = normalizeBraflixSubtitles(fetched.manifest.subtitles);
+  return { links, subtitles };
+}
+
+export async function fetchBraflixAsMovieboxLinks(options: {
+  id: string;
+  type?: "movie" | "tv";
+  title?: string;
+  year?: string;
+  se?: number;
+  ep?: number;
+}): Promise<MovieboxLinkItem[]> {
+  const bundle = await fetchBraflixBundle(options);
+  return bundle.links;
 }

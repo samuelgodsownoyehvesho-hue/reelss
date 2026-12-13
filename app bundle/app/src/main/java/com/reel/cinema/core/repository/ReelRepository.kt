@@ -14,10 +14,12 @@ import com.reel.cinema.core.network.MovieboxResolveResponse
 import com.reel.cinema.core.network.ProgressPostRequest
 import com.reel.cinema.core.network.ReelApiService
 import com.reel.cinema.core.network.SearchResultDto
+import com.reel.cinema.core.network.SubtitleTrackDto
 import com.reel.cinema.core.network.TitleDetailDto
 import com.reel.cinema.core.network.TitleMetaPayload
 import com.reel.cinema.core.network.WatchlistItemDto
 import com.reel.cinema.core.network.WatchlistRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -42,6 +44,16 @@ class ReelRepository @Inject constructor(
     private val cachedCatalogDao: CachedCatalogDao,
     private val json: Json
 ) {
+    private suspend inline fun <T> safeSuspend(block: () -> T): Result<T> {
+        return try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
     suspend fun fetchHomeCatalog(forceRefresh: Boolean = false): Result<HomeCatalogResponse> {
         return runCatching {
             val remote = api.getHomeCatalog(refresh = if (forceRefresh) "1" else null)
@@ -83,13 +95,13 @@ class ReelRepository @Inject constructor(
         }
     }
 
-    suspend fun fetchTitleDetail(type: String, id: String): Result<TitleDetailDto> = runCatching {
+    suspend fun fetchTitleDetail(type: String, id: String): Result<TitleDetailDto> = safeSuspend {
         val res = api.getTitleDetail(type = type, id = id)
         res.detail ?: error(res.error ?: "Title details unavailable")
     }
 
-    suspend fun search(query: String): Result<List<SearchResultDto>> = runCatching {
-        if (query.isBlank()) return@runCatching emptyList()
+    suspend fun search(query: String): Result<List<SearchResultDto>> = safeSuspend {
+        if (query.isBlank()) return@safeSuspend emptyList()
         api.searchTitles(query.trim()).results
     }
 
@@ -98,11 +110,11 @@ class ReelRepository @Inject constructor(
         title: String? = null,
         year: String? = null,
         imdbId: String? = null
-    ): Result<CompleteSeriesResponse> = runCatching {
+    ): Result<CompleteSeriesResponse> = safeSuspend {
         api.getCompleteSeries(id = id, title = title, year = year, imdbId = imdbId)
     }
 
-    suspend fun fetchSeasonEpisodes(id: String, season: Int): Result<List<EpisodeDto>> = runCatching {
+    suspend fun fetchSeasonEpisodes(id: String, season: Int): Result<List<EpisodeDto>> = safeSuspend {
         api.getSeasonEpisodes(id = id, season = season).episodes
     }
 
@@ -115,7 +127,7 @@ class ReelRepository @Inject constructor(
         episode: Int?,
         allow4k: Boolean = false,
         forceRefresh: Boolean = false
-    ): Result<MovieboxResolveResponse> = runCatching {
+    ): Result<MovieboxResolveResponse> = safeSuspend {
         api.resolveMovieboxLinks(
             type = type,
             id = id,
@@ -126,6 +138,32 @@ class ReelRepository @Inject constructor(
             allow4k = if (allow4k) "1" else "0",
             refresh = if (forceRefresh) "1" else null
         )
+    }
+
+    suspend fun fetchSubtitles(
+        type: String,
+        id: String? = null,
+        imdbId: String? = null,
+        title: String? = null,
+        year: String? = null,
+        season: Int? = null,
+        episode: Int? = null
+    ): List<SubtitleTrackDto> {
+        return try {
+            api.getSubtitles(
+                type = if (type == "tv") "tv" else "movie",
+                id = id?.takeIf { it.isNotBlank() },
+                imdbId = imdbId?.takeIf { it.isNotBlank() },
+                title = title?.takeIf { it.isNotBlank() },
+                year = year?.takeIf { it.isNotBlank() },
+                season = if (type == "tv") season else null,
+                episode = if (type == "tv") episode else null
+            ).subtitles
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     suspend fun getWatchlist(): List<WatchlistItemDto> {

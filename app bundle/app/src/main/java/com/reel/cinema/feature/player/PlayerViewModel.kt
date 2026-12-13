@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.reel.cinema.core.datastore.AppPreferences
 import com.reel.cinema.core.datastore.PlayerEnginePreference
+import com.reel.cinema.core.network.SubtitleTrackDto
 import com.reel.cinema.core.repository.ReelRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import org.videolan.libvlc.util.VLCVideoLayout
 import javax.inject.Inject
@@ -32,6 +34,7 @@ class PlayerViewModel @Inject constructor(
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
     private var currentRequest: PlaybackRequest? = null
+    private var resolvedSubtitles: List<SubtitleTrackDto> = emptyList()
     private var externalSubUri: Uri? = null
     private var tickerJob: Job? = null
     private var lastSavedAtMs: Long = 0L
@@ -71,13 +74,15 @@ class PlayerViewModel @Inject constructor(
         context = application,
         onStateChanged = { isPlaying, isBuffering, pos, dur ->
             if (_uiState.value.activeEngine == ActivePlaybackEngine.LIBVLC) {
+                val fallbackDur = currentRequest?.fallbackDurationMs ?: 0L
+                val effectiveDur = if (dur > 0L) dur else fallbackDur
                 _uiState.update {
                     it.copy(
                         isLoading = false,
                         isPlaying = isPlaying,
                         isBuffering = isBuffering,
                         positionMs = pos.coerceAtLeast(0L),
-                        durationMs = dur.coerceAtLeast(0L),
+                        durationMs = effectiveDur.coerceAtLeast(0L),
                         codecInfoLabel = "LibVLC Software/HW"
                     )
                 }
@@ -107,12 +112,34 @@ class PlayerViewModel @Inject constructor(
                 PlayerEnginePreference.LIBVLC -> ActivePlaybackEngine.LIBVLC
                 else -> ActivePlaybackEngine.EXOPLAYER
             }
+            val rawSubs = if (request.subtitles.isNotEmpty()) {
+                request.subtitles
+            } else {
+                withTimeoutOrNull(2200L) {
+                    repository.fetchSubtitles(
+                        type = request.mediaType,
+                        id = request.titleId.takeIf { it.isNotBlank() },
+                        imdbId = request.imdbId,
+                        title = request.title.replace(Regex("\\s+S\\d+E\\d+$"), "").trim(),
+                        season = if (request.mediaType == "tv") request.season else null,
+                        episode = if (request.mediaType == "tv") request.episode else null
+                    )
+                }.orEmpty()
+            }
+            resolvedSubtitles = rawSubs.map { sub ->
+                sub.copy(
+                    url = if (sub.url.isNotBlank()) repository.resolveAbsoluteUrl(sub.url) else "",
+                    vttUrl = if (sub.vttUrl.isNotBlank()) repository.resolveAbsoluteUrl(sub.vttUrl) else ""
+                )
+            }
+
             _uiState.update {
                 it.copy(
                     isLoading = true,
                     activeEngine = chosenEngine,
                     playbackSpeed = settings.defaultPlaybackSpeed,
                     positionMs = resumeMs,
+                    durationMs = request.fallbackDurationMs.coerceAtLeast(0L),
                     errorMessage = null
                 )
             }
@@ -136,10 +163,10 @@ class PlayerViewModel @Inject constructor(
     ) {
         if (engine == ActivePlaybackEngine.EXOPLAYER) {
             vlcEngine.pause()
-            exoEngine.load(url, startMs, speed, externalSubUri, signCookie)
+            exoEngine.load(url, startMs, speed, externalSubUri, signCookie, resolvedSubtitles)
         } else {
             exoEngine.pause()
-            vlcEngine.load(url, startMs, speed, externalSubUri)
+            vlcEngine.load(url, startMs, speed, externalSubUri, resolvedSubtitles)
         }
     }
 
@@ -305,10 +332,16 @@ class PlayerViewModel @Inject constructor(
                 delay(500)
                 if (_uiState.value.activeEngine == ActivePlaybackEngine.EXOPLAYER) {
                     val p = exoEngine.player
+                    val reportedDur = if (p.duration > 0L) p.duration else 0L
+                    val effectiveDur = if (reportedDur > 0L) {
+                        reportedDur
+                    } else {
+                        currentRequest?.fallbackDurationMs ?: 0L
+                    }
                     _uiState.update {
                         it.copy(
                             positionMs = p.currentPosition.coerceAtLeast(0L),
-                            durationMs = p.duration.coerceAtLeast(0L),
+                            durationMs = effectiveDur.coerceAtLeast(0L),
                             bufferedPositionMs = p.bufferedPosition.coerceAtLeast(0L)
                         )
                     }

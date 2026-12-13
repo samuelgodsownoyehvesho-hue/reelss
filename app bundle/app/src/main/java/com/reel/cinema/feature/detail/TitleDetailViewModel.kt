@@ -11,17 +11,21 @@ import com.reel.cinema.core.download.EnqueueOutcome
 import com.reel.cinema.core.network.MovieboxLinkDto
 import com.reel.cinema.core.network.SeriesEpisodeInfoDto
 import com.reel.cinema.core.network.SeriesSeasonInfoDto
+import com.reel.cinema.core.network.SubtitleTrackDto
 import com.reel.cinema.core.network.TitleDetailDto
 import com.reel.cinema.core.repository.ReelRepository
 import com.reel.cinema.feature.player.PlaybackRequest
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 data class TitleDetailUiState(
@@ -30,12 +34,18 @@ data class TitleDetailUiState(
     val seasons: List<SeriesSeasonInfoDto> = emptyList(),
     val selectedSeason: Int = 1,
     val selectedEpisode: Int = 1,
+    val resolvedSeason: Int = -1,
+    val resolvedEpisode: Int = -1,
+    val resolvedDurationSeconds: Int? = null,
     val links: List<MovieboxLinkDto> = emptyList(),
+    val subtitles: List<SubtitleTrackDto> = emptyList(),
     val isResolvingLinks: Boolean = false,
     val linksError: String? = null,
     val isInWatchlist: Boolean = false,
     val dataSaverSelected: Boolean = false,
     val offlineMatch: DownloadedMediaEntity? = null,
+    val isBatchDownloading: Boolean = false,
+    val batchProgressText: String? = null,
     val statusBanner: String? = null,
     val error: String? = null
 )
@@ -55,6 +65,8 @@ class TitleDetailViewModel @Inject constructor(
     private var currentId: String = ""
     private var offlineObserverJob: Job? = null
     private var resolveLinksJob: Job? = null
+    private var batchDownloadJob: Job? = null
+    private var resolveRequestId: Long = 0L
 
     fun load(type: String, id: String) {
         if (currentType == type && currentId == id && _uiState.value.detail != null) return
@@ -106,12 +118,14 @@ class TitleDetailViewModel @Inject constructor(
     private fun loadSeriesMetadata(detail: TitleDetailDto) {
         viewModelScope.launch {
             val lookupId = detail.subjectId?.takeIf { it.isNotBlank() } ?: detail.id.ifBlank { currentId }
-            val complete = repository.fetchCompleteSeries(
-                id = lookupId,
-                title = detail.title,
-                year = detail.year,
-                imdbId = detail.imdbId
-            ).getOrNull()
+            val complete = withTimeoutOrNull(18_000L) {
+                repository.fetchCompleteSeries(
+                    id = lookupId,
+                    title = detail.title,
+                    year = detail.year,
+                    imdbId = detail.imdbId
+                ).getOrNull()
+            }
 
             val mappedSeasons = if (complete != null && complete.seasons.isNotEmpty()) {
                 complete.seasons
@@ -153,7 +167,10 @@ class TitleDetailViewModel @Inject constructor(
             it.copy(
                 selectedSeason = season,
                 selectedEpisode = episode,
+                resolvedSeason = -1,
+                resolvedEpisode = -1,
                 links = emptyList(),
+                subtitles = emptyList(),
                 isResolvingLinks = true,
                 linksError = null,
                 statusBanner = null
@@ -176,7 +193,9 @@ class TitleDetailViewModel @Inject constructor(
     fun refreshLinks() {
         val state = _uiState.value
         val detail = state.detail ?: return
-        resolveLinks(detail, state.selectedSeason, state.selectedEpisode, forceRefresh = true)
+        val se = if (detail.type == "tv") state.selectedSeason else 0
+        val ep = if (detail.type == "tv") state.selectedEpisode else 0
+        resolveLinks(detail, se, ep, forceRefresh = true)
     }
 
     private fun resolveLinks(
@@ -186,37 +205,63 @@ class TitleDetailViewModel @Inject constructor(
         forceRefresh: Boolean
     ) {
         resolveLinksJob?.cancel()
+        val requestId = ++resolveRequestId
+        val targetSeason = if (detail.type == "tv") season else 0
+        val targetEpisode = if (detail.type == "tv") episode else 0
+
         resolveLinksJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isResolvingLinks = true,
+                    resolvedSeason = -1,
+                    resolvedEpisode = -1,
                     links = emptyList(),
+                    subtitles = emptyList(),
                     linksError = null
                 )
             }
-            val lookupId = detail.subjectId?.takeIf { it.isNotBlank() } ?: detail.id.ifBlank { currentId }
-            val result = repository.resolvePlayableLinks(
-                type = detail.type,
-                id = lookupId,
-                title = detail.title,
-                year = detail.year,
-                season = season,
-                episode = episode,
-                allow4k = false,
-                forceRefresh = forceRefresh
-            )
 
-            val current = _uiState.value
-            // Race condition guard: only update links if user is still on this season and episode
-            val isCurrentSelection = detail.type != "tv" ||
-                (current.selectedSeason == season && current.selectedEpisode == episode)
+            try {
+                val lookupId = detail.subjectId?.takeIf { it.isNotBlank() } ?: detail.id.ifBlank { currentId }
+                val timedResult = withTimeoutOrNull(28_000L) {
+                    repository.resolvePlayableLinks(
+                        type = detail.type,
+                        id = lookupId,
+                        title = detail.title,
+                        year = detail.year,
+                        season = targetSeason,
+                        episode = targetEpisode,
+                        allow4k = false,
+                        forceRefresh = forceRefresh
+                    )
+                }
 
-            if (isCurrentSelection) {
-                result.onSuccess { res ->
+                val current = _uiState.value
+                val isCurrentSelection = requestId == resolveRequestId &&
+                    (detail.type != "tv" || (current.selectedSeason == targetSeason && current.selectedEpisode == targetEpisode))
+
+                if (!isCurrentSelection) return@launch
+
+                if (timedResult == null) {
                     _uiState.update {
                         it.copy(
                             isResolvingLinks = false,
+                            links = emptyList(),
+                            linksError = "Stream resolution timed out. Tap Refresh to try again."
+                        )
+                    }
+                    return@launch
+                }
+
+                timedResult.onSuccess { res ->
+                    _uiState.update {
+                        it.copy(
+                            isResolvingLinks = false,
+                            resolvedSeason = targetSeason,
+                            resolvedEpisode = targetEpisode,
+                            resolvedDurationSeconds = res.durationSeconds ?: it.resolvedDurationSeconds,
                             links = res.links,
+                            subtitles = res.subtitles,
                             linksError = if (res.links.isEmpty()) "No streams available for this selection yet." else null
                         )
                     }
@@ -227,6 +272,24 @@ class TitleDetailViewModel @Inject constructor(
                             links = emptyList(),
                             linksError = err.localizedMessage ?: "Failed to resolve media links"
                         )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (requestId == resolveRequestId) {
+                    _uiState.update {
+                        it.copy(
+                            isResolvingLinks = false,
+                            links = emptyList(),
+                            linksError = t.localizedMessage ?: "Failed to resolve media links"
+                        )
+                    }
+                }
+            } finally {
+                if (requestId == resolveRequestId) {
+                    _uiState.update { current ->
+                        if (current.isResolvingLinks) current.copy(isResolvingLinks = false) else current
                     }
                 }
             }
@@ -255,10 +318,14 @@ class TitleDetailViewModel @Inject constructor(
         val se = if (detail.type == "tv") state.selectedSeason else 0
         val ep = if (detail.type == "tv") state.selectedEpisode else 0
         val historyKey = DownloadOrganizer.buildMediaKey(detail.type, currentId, se, ep)
+        val fallbackDurationMs = (state.resolvedDurationSeconds?.toLong()?.takeIf { it > 0L }?.times(1000L))
+            ?: ((detail.runtime ?: 0).toLong().takeIf { it > 0L }?.times(60_000L))
+            ?: 0L
 
         if (offline != null && !offline.localContentUri.isNullOrBlank()) {
             return PlaybackRequest(
                 titleId = currentId,
+                imdbId = detail.imdbId,
                 mediaType = detail.type,
                 title = if (detail.type == "tv") "${detail.title} S${se}E${ep}" else detail.title,
                 posterUrl = detail.poster,
@@ -266,7 +333,9 @@ class TitleDetailViewModel @Inject constructor(
                 episode = ep,
                 streamUrl = offline.localContentUri,
                 isLocalOffline = true,
-                historyKey = historyKey
+                historyKey = historyKey,
+                fallbackDurationMs = fallbackDurationMs,
+                subtitles = state.subtitles
             )
         }
 
@@ -275,6 +344,7 @@ class TitleDetailViewModel @Inject constructor(
         val absUrl = repository.resolveAbsoluteUrl(rawPath)
         return PlaybackRequest(
             titleId = currentId,
+            imdbId = detail.imdbId,
             mediaType = detail.type,
             title = if (detail.type == "tv") "${detail.title} S${se}E${ep}" else detail.title,
             posterUrl = detail.poster,
@@ -283,7 +353,9 @@ class TitleDetailViewModel @Inject constructor(
             streamUrl = absUrl,
             signCookie = chosen.signCookie,
             isLocalOffline = false,
-            historyKey = historyKey
+            historyKey = historyKey,
+            fallbackDurationMs = fallbackDurationMs,
+            subtitles = state.subtitles
         )
     }
 
@@ -292,6 +364,7 @@ class TitleDetailViewModel @Inject constructor(
         val detail = state.detail ?: return
         val se = if (detail.type == "tv") state.selectedSeason else 0
         val ep = if (detail.type == "tv") state.selectedEpisode else 0
+        val useDataSaver = state.dataSaverSelected
         val episodeTitle = if (detail.type == "tv") {
             state.seasons
                 .firstOrNull { it.seasonNumber == se }
@@ -303,7 +376,39 @@ class TitleDetailViewModel @Inject constructor(
             ""
         }
 
+        val matchesResolvedSelection = detail.type != "tv" ||
+            (state.resolvedSeason == se && state.resolvedEpisode == ep && !state.isResolvingLinks)
+
         viewModelScope.launch {
+            val safeLink = if (matchesResolvedSelection) {
+                link
+            } else {
+                // Re-resolve specifically for (se, ep) so a rapid episode switch can never download the previous episode's URL
+                val lookupId = detail.subjectId?.takeIf { it.isNotBlank() } ?: detail.id.ifBlank { currentId }
+                val fresh = withTimeoutOrNull(25_000L) {
+                    repository.resolvePlayableLinks(
+                        type = detail.type,
+                        id = lookupId,
+                        title = detail.title,
+                        year = detail.year,
+                        season = se,
+                        episode = ep,
+                        allow4k = false,
+                        forceRefresh = false
+                    ).getOrNull()
+                }
+                val freshLinks = fresh?.links.orEmpty()
+                freshLinks.firstOrNull { it.resolution == link.resolution && it.direct }
+                    ?: pickPreferredLink(freshLinks)
+            }
+
+            if (safeLink == null) {
+                _uiState.update {
+                    it.copy(statusBanner = "Could not verify episode S${se}E${ep} link. Please try again.")
+                }
+                return@launch
+            }
+
             val outcome = downloadController.enqueueDownload(
                 mediaType = detail.type,
                 titleId = currentId,
@@ -315,8 +420,8 @@ class TitleDetailViewModel @Inject constructor(
                 seasonNumber = se,
                 episodeNumber = ep,
                 episodeName = episodeTitle,
-                link = link,
-                useDataSaver = state.dataSaverSelected
+                link = safeLink,
+                useDataSaver = useDataSaver
             )
             val banner = when (outcome) {
                 is EnqueueOutcome.Started -> "Download started in background. Check Downloads tab."
@@ -327,9 +432,133 @@ class TitleDetailViewModel @Inject constructor(
         }
     }
 
+    fun downloadSeasonBatch(seasonNumber: Int) {
+        val state = _uiState.value
+        val detail = state.detail ?: return
+        if (detail.type != "tv" || state.isBatchDownloading) return
+        val episodes = state.seasons
+            .firstOrNull { it.seasonNumber == seasonNumber }
+            ?.episodes
+            .orEmpty()
+        if (episodes.isEmpty()) return
+
+        val lookupId = detail.subjectId?.takeIf { it.isNotBlank() } ?: detail.id.ifBlank { currentId }
+        val useDataSaver = state.dataSaverSelected
+
+        batchDownloadJob?.cancel()
+        batchDownloadJob = viewModelScope.launch {
+            var startedCount = 0
+            var skippedCount = 0
+            var failedCount = 0
+
+            _uiState.update {
+                it.copy(
+                    isBatchDownloading = true,
+                    batchProgressText = "Preparing Season $seasonNumber (${episodes.size} episodes)..."
+                )
+            }
+
+            try {
+                for ((idx, epInfo) in episodes.withIndex()) {
+                    // Immutable per-iteration season/episode prevents cross-episode mix-ups
+                    val se = seasonNumber
+                    val ep = epInfo.episode
+                    val epName = epInfo.name.ifBlank { "Episode $ep" }
+
+                    _uiState.update {
+                        it.copy(
+                            batchProgressText = "Resolving S${se}E${ep} (${idx + 1}/${episodes.size})..."
+                        )
+                    }
+
+                    val resolved = withTimeoutOrNull(25_000L) {
+                        repository.resolvePlayableLinks(
+                            type = "tv",
+                            id = lookupId,
+                            title = detail.title,
+                            year = detail.year,
+                            season = se,
+                            episode = ep,
+                            allow4k = false,
+                            forceRefresh = false
+                        ).getOrNull()
+                    }
+
+                    val epLinks = resolved?.links.orEmpty()
+                    val chosen = if (useDataSaver) {
+                        epLinks.firstOrNull { it.direct && it.resolution in 1..480 }
+                            ?: pickPreferredLink(epLinks)
+                    } else {
+                        pickPreferredLink(epLinks)
+                    }
+
+                    if (chosen == null) {
+                        failedCount += 1
+                        continue
+                    }
+
+                    when (
+                        downloadController.enqueueDownload(
+                            mediaType = "tv",
+                            titleId = currentId,
+                            title = detail.title,
+                            seriesName = detail.title,
+                            year = detail.year,
+                            posterUrl = detail.poster,
+                            backdropUrl = detail.backdrop,
+                            seasonNumber = se,
+                            episodeNumber = ep,
+                            episodeName = epName,
+                            link = chosen,
+                            useDataSaver = useDataSaver
+                        )
+                    ) {
+                        is EnqueueOutcome.Started -> startedCount += 1
+                        is EnqueueOutcome.AlreadyDownloaded,
+                        is EnqueueOutcome.AlreadyInQueue -> skippedCount += 1
+                    }
+
+                    delay(350L)
+                }
+
+                val summary = buildString {
+                    append("Season $seasonNumber batch complete: $startedCount queued")
+                    if (skippedCount > 0) append(", $skippedCount already in vault/queue")
+                    if (failedCount > 0) append(", $failedCount unavailable")
+                }
+                _uiState.update {
+                    it.copy(
+                        isBatchDownloading = false,
+                        batchProgressText = null,
+                        statusBanner = summary
+                    )
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isBatchDownloading = false,
+                        batchProgressText = null,
+                        statusBanner = "Season $seasonNumber batch download cancelled."
+                    )
+                }
+                throw ce
+            } finally {
+                _uiState.update {
+                    it.copy(isBatchDownloading = false, batchProgressText = null)
+                }
+            }
+        }
+    }
+
+    fun cancelBatchDownload() {
+        batchDownloadJob?.cancel()
+        batchDownloadJob = null
+    }
+
     fun pickPreferredLink(links: List<MovieboxLinkDto>): MovieboxLinkDto? {
         if (links.isEmpty()) return null
-        return links.firstOrNull { it.resolution == 720 }
+        return links.firstOrNull { it.resolution == 720 && it.direct }
+            ?: links.firstOrNull { it.resolution == 720 }
             ?: links.firstOrNull { it.direct }
             ?: links.firstOrNull()
     }

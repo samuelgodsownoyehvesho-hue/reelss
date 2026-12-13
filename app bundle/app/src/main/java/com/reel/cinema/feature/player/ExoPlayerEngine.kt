@@ -19,7 +19,9 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.session.MediaSession
+import com.reel.cinema.core.network.SubtitleTrackDto
 import okhttp3.OkHttpClient
 
 @OptIn(UnstableApi::class)
@@ -34,13 +36,17 @@ class ExoPlayerEngine(
     private val trackSelector = DefaultTrackSelector(appContext)
     private var mediaSession: MediaSession? = null
     private var activeSignCookie: String = ""
+    private var activeAutoSubtitles: List<SubtitleTrackDto> = emptyList()
 
     private val httpFactory: OkHttpDataSource.Factory = OkHttpDataSource.Factory(okHttpClient)
         .setUserAgent("ReelAndroid/1.0")
 
     val player: ExoPlayer = run {
         val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
         val renderersFactory = DefaultRenderersFactory(appContext)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
 
@@ -59,6 +65,11 @@ class ExoPlayerEngine(
     }
 
     init {
+        trackSelector.parameters = trackSelector.buildUponParameters()
+            .setPreferredTextLanguage("en")
+            .setSelectUndeterminedTextLanguage(true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
         mediaSession = MediaSession.Builder(appContext, player)
             .setId("reel_session_${System.nanoTime()}")
             .build()
@@ -106,25 +117,56 @@ class ExoPlayerEngine(
         startPositionMs: Long,
         speed: Float,
         externalSubtitleUri: Uri?,
-        signCookie: String = ""
+        signCookie: String = "",
+        autoSubtitles: List<SubtitleTrackDto> = emptyList()
     ) {
         activeSignCookie = signCookie
+        activeAutoSubtitles = autoSubtitles
         httpFactory.setDefaultRequestProperties(
             if (signCookie.isNotBlank()) mapOf("Cookie" to signCookie) else emptyMap()
         )
         val builder = MediaItem.Builder().setUri(Uri.parse(uriString))
+        val configs = mutableListOf<MediaItem.SubtitleConfiguration>()
+
         if (externalSubtitleUri != null) {
             val mimeType = detectSubtitleMime(externalSubtitleUri.toString())
-            builder.setSubtitleConfigurations(
-                listOf(
-                    MediaItem.SubtitleConfiguration.Builder(externalSubtitleUri)
-                        .setMimeType(mimeType)
-                        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                        .setLabel("External Subtitles")
-                        .build()
-                )
+            configs.add(
+                MediaItem.SubtitleConfiguration.Builder(externalSubtitleUri)
+                    .setMimeType(mimeType)
+                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                    .setLabel("External Subtitles")
+                    .build()
             )
         }
+
+        val defaultSubIdx = autoSubtitles.indexOfFirst { it.lang.equals("en", ignoreCase = true) }
+            .let { if (it >= 0) it else 0 }
+
+        autoSubtitles.forEachIndexed { idx, sub ->
+            val subRaw = sub.vttUrl.ifBlank { sub.url }
+            if (subRaw.isNotBlank()) {
+                val subUri = Uri.parse(subRaw)
+                val mimeType = if (sub.vttUrl.isNotBlank()) MimeTypes.TEXT_VTT else detectSubtitleMime(subRaw)
+                val flags = if (externalSubtitleUri == null && idx == defaultSubIdx) {
+                    C.SELECTION_FLAG_DEFAULT
+                } else {
+                    0
+                }
+                configs.add(
+                    MediaItem.SubtitleConfiguration.Builder(subUri)
+                        .setMimeType(mimeType)
+                        .setLanguage(sub.lang.ifBlank { "en" })
+                        .setLabel(sub.label.ifBlank { sub.lang.uppercase() })
+                        .setSelectionFlags(flags)
+                        .build()
+                )
+            }
+        }
+
+        if (configs.isNotEmpty()) {
+            builder.setSubtitleConfigurations(configs)
+        }
+
         player.setMediaItem(builder.build())
         player.playbackParameters = PlaybackParameters(speed)
         if (startPositionMs > 0L) {
@@ -138,7 +180,7 @@ class ExoPlayerEngine(
         val currentPos = player.currentPosition
         val currentSpeed = player.playbackParameters.speed
         val currentUri = player.currentMediaItem?.localConfiguration?.uri?.toString() ?: return
-        load(currentUri, currentPos, currentSpeed, uri, activeSignCookie)
+        load(currentUri, currentPos, currentSpeed, uri, activeSignCookie, activeAutoSubtitles)
     }
 
     fun selectAudioTrack(option: MediaTrackOption) {
@@ -243,7 +285,7 @@ class ExoPlayerEngine(
     private fun detectSubtitleMime(path: String): String {
         val lower = path.lowercase()
         return when {
-            lower.endsWith(".vtt") -> MimeTypes.TEXT_VTT
+            lower.contains("format=vtt") || lower.endsWith(".vtt") -> MimeTypes.TEXT_VTT
             lower.endsWith(".ttml") || lower.endsWith(".xml") -> MimeTypes.APPLICATION_TTML
             lower.endsWith(".ass") || lower.endsWith(".ssa") -> MimeTypes.TEXT_SSA
             else -> MimeTypes.APPLICATION_SUBRIP

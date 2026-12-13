@@ -361,12 +361,15 @@ export async function openMovieboxRelayResponse(options: {
 
   const isHead = options.method.toUpperCase() === "HEAD";
   const clientRange = isHead ? null : options.rangeHeader;
+  const upstreamRange = isHead
+    ? "bytes=0-0"
+    : clientRange || (options.mode === "stream" ? "bytes=0-" : null);
 
   try {
     let upstreamRes = await fetchRelayUpstream({
       url: check.url,
       method: "GET",
-      range: isHead ? "bytes=0-0" : clientRange,
+      range: upstreamRange,
       signCookie: signCookie || undefined,
       signal: options.signal,
     });
@@ -388,7 +391,7 @@ export async function openMovieboxRelayResponse(options: {
       }
     }
 
-    if (!isHead && upstreamRes.status === 416 && clientRange) {
+    if (!isHead && upstreamRes.status === 416 && upstreamRange) {
       void upstreamRes.body?.cancel().catch(() => {});
       upstreamRes = await fetchRelayUpstream({
         url: check.url,
@@ -433,12 +436,23 @@ export async function openMovieboxRelayResponse(options: {
         let candidateRes = await fetchRelayUpstream({
           url: freshCheck.url,
           method: "GET",
-          range: isHead ? "bytes=0-0" : clientRange,
+          range: upstreamRange,
           signCookie: candidate.signCookie || undefined,
           signal: options.signal,
         });
 
         if (isHead && !isUsableMediaResponse(candidateRes, true)) {
+          void candidateRes.body?.cancel().catch(() => {});
+          candidateRes = await fetchRelayUpstream({
+            url: freshCheck.url,
+            method: "GET",
+            range: null,
+            signCookie: candidate.signCookie || undefined,
+            signal: options.signal,
+          });
+        }
+
+        if (!isHead && candidateRes.status === 416 && upstreamRange) {
           void candidateRes.body?.cancel().catch(() => {});
           candidateRes = await fetchRelayUpstream({
             url: freshCheck.url,

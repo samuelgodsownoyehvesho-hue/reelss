@@ -182,17 +182,52 @@ export async function GET(req: NextRequest) {
   try {
     const mbItems = await searchMoviebox(q, 1, 20);
     if (mbItems.length > 0) {
-      const results = dedupeSearchResultsByKey(
-        mbItems.map((item) => ({
-          id: item.subjectId,
-          subjectId: item.subjectId,
-          type: item.type,
-          title: item.title,
-          year: item.year,
-          poster: item.poster,
-          detailPath: item.detailPath,
-        }))
-      );
+      let combinedResults: Array<{
+        id: string;
+        subjectId?: string;
+        type: "movie" | "tv";
+        title: string;
+        year: string;
+        poster: string | null;
+        detailPath?: string;
+      }> = mbItems.map((item) => ({
+        id: item.subjectId,
+        subjectId: item.subjectId,
+        type: item.type,
+        title: item.title,
+        year: item.year,
+        poster: item.poster,
+        detailPath: item.detailPath,
+      }));
+
+      // If MovieBox returned only movies (no TV series), supplement with Cinemeta series matches
+      if (!combinedResults.some((item) => item.type === "tv")) {
+        const cineExtra = await searchCinemeta(q).catch(() => []);
+        const extraSeries = cineExtra
+          .filter((item) => item.type === "series")
+          .slice(0, 6)
+          .map((item) => ({
+            id: item.moviedb_id ? String(item.moviedb_id) : item.id,
+            subjectId: undefined,
+            type: "tv" as const,
+            title: item.name,
+            year: (item.year || item.releaseInfo || "").slice(0, 4),
+            poster: item.poster || null,
+            detailPath: undefined,
+          }));
+        if (extraSeries.length > 0) {
+          const baseMovies = combinedResults.slice(0, 14);
+          const merged: typeof combinedResults = [];
+          const maxLen = Math.max(baseMovies.length, extraSeries.length);
+          for (let i = 0; i < maxLen; i += 1) {
+            if (i < baseMovies.length) merged.push(baseMovies[i]);
+            if (i < extraSeries.length) merged.push(extraSeries[i]);
+          }
+          combinedResults = merged;
+        }
+      }
+
+      const results = dedupeSearchResultsByKey(combinedResults);
       return NextResponse.json(
         {
           code: 0,
@@ -215,7 +250,7 @@ export async function GET(req: NextRequest) {
   if (!tmdbKey) {
     const cinemetaResults = await searchCinemeta(q);
     const resolved = await Promise.all(
-      cinemetaResults.slice(0, 12).map(async (item) => {
+      cinemetaResults.slice(0, 20).map(async (item) => {
         const mappedType: "movie" | "tv" = item.type === "series" ? "tv" : "movie";
         if (item.moviedb_id) {
           return {

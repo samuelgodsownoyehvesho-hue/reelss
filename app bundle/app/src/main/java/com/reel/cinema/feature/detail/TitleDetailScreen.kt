@@ -97,6 +97,7 @@ fun TitleDetailScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var pendingDownloadLink by remember { mutableStateOf<MovieboxLinkDto?>(null) }
+    var pendingBatchSeason by remember { mutableStateOf<Int?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -105,9 +106,13 @@ fun TitleDetailScreen(
             viewModel.startDownload(link)
             pendingDownloadLink = null
         }
+        pendingBatchSeason?.let { seasonNum ->
+            viewModel.downloadSeasonBatch(seasonNum)
+            pendingBatchSeason = null
+        }
     }
 
-    fun requestPermissionsAndDownload(link: MovieboxLinkDto) {
+    fun collectNeededDownloadPermissions(): List<String> {
         val needed = mutableListOf<String>()
         // Android 7.0 - 9.0 (API 24 - 28): request WRITE_EXTERNAL_STORAGE for Movies/Reel public storage
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
@@ -121,11 +126,25 @@ fun TitleDetailScreen(
         ) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
         }
+        return needed
+    }
 
+    fun requestPermissionsAndDownload(link: MovieboxLinkDto) {
+        val needed = collectNeededDownloadPermissions()
         if (needed.isEmpty()) {
             viewModel.startDownload(link)
         } else {
             pendingDownloadLink = link
+            permissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    fun requestPermissionsAndDownloadSeason(seasonNumber: Int) {
+        val needed = collectNeededDownloadPermissions()
+        if (needed.isEmpty()) {
+            viewModel.downloadSeasonBatch(seasonNumber)
+        } else {
+            pendingBatchSeason = seasonNumber
             permissionLauncher.launch(needed.toTypedArray())
         }
     }
@@ -333,12 +352,60 @@ fun TitleDetailScreen(
                     if (detail.type == "tv" && state.seasons.isNotEmpty()) {
                         item {
                             Column(modifier = Modifier.padding(top = 18.dp)) {
-                                Text(
-                                    text = "Seasons & Episodes",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 16.dp)
-                                )
+                                val currentSeasonEpisodes = state.seasons
+                                    .firstOrNull { it.seasonNumber == state.selectedSeason }
+                                    ?.episodes
+                                    .orEmpty()
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Seasons & Episodes",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White
+                                    )
+                                    if (state.isBatchDownloading) {
+                                        OutlinedButton(
+                                            onClick = { viewModel.cancelBatchDownload() }
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                color = ReelRed,
+                                                strokeWidth = 2.dp
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Cancel Batch", color = Color.White)
+                                        }
+                                    } else if (currentSeasonEpisodes.isNotEmpty()) {
+                                        OutlinedButton(
+                                            onClick = { requestPermissionsAndDownloadSeason(state.selectedSeason) }
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Download,
+                                                contentDescription = null,
+                                                tint = ReelGold,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                "Download S${state.selectedSeason} (${currentSeasonEpisodes.size})",
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                                state.batchProgressText?.let { progressMsg ->
+                                    Text(
+                                        text = progressMsg,
+                                        color = ReelGold,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                    )
+                                }
                                 LazyRow(
                                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Loader2, Play, RotateCw, Wrench, X } from "lucide-react";
 import type { MovieboxLinkItem, MovieboxResolvePayload } from "@/lib/moviebox";
+import type { SubtitleTrackItem } from "@/lib/subtitles";
 import {
   buildDataSaver360Href,
   buildSafeMediaDownloadFilename,
@@ -62,6 +63,7 @@ export function MovieboxMp4Section({
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [links, setLinks] = useState<MovieboxLinkItem[]>([]);
+  const [subtitles, setSubtitles] = useState<SubtitleTrackItem[]>([]);
   const [subjectId, setSubjectId] = useState<string | null>(null);
   const [durationSeconds, setDurationSeconds] = useState<number | null>(null);
   const [sortOrder, setSortOrder] = useState<"smallest" | "highest">("smallest");
@@ -166,6 +168,7 @@ export function MovieboxMp4Section({
         setDurationSeconds(dur);
         onDurationChangeRef.current?.(dur);
         setLinks(list);
+        setSubtitles(json?.subtitles ?? []);
         onLinksChangeRef.current(list);
         setLoading(false);
       } catch (err: unknown) {
@@ -173,6 +176,7 @@ export function MovieboxMp4Section({
           return;
         }
         setLinks([]);
+        setSubtitles([]);
         setSubjectId(null);
         onSubjectIdChangeRef.current?.(null);
         setDurationSeconds(null);
@@ -807,11 +811,23 @@ export function MovieboxMp4Section({
           <video
             key={activeStream.streamUrl}
             src={activeStream.streamUrl}
+            crossOrigin="anonymous"
             controls
             autoPlay
             playsInline
             className="w-full max-h-[420px] rounded-lg bg-black"
-          />
+          >
+            {subtitles.map((sub, idx) => (
+              <track
+                key={sub.id}
+                kind="subtitles"
+                src={sub.vttUrl}
+                srcLang={sub.lang}
+                label={sub.label}
+                default={idx === 0}
+              />
+            ))}
+          </video>
         </div>
       )}
 

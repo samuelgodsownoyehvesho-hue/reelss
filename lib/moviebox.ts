@@ -1,5 +1,12 @@
 import crypto from "node:crypto";
 import { evaluateStrictTitleMatch } from "./title-match";
+import {
+  fetchOpenSubtitlesTracks,
+  normalizeMovieboxCaptions,
+  sortAndDedupeSubtitles,
+  type RawMovieboxCaption,
+  type SubtitleTrackItem,
+} from "./subtitles";
 
 export const MOVIEBOX_HOSTS: ReadonlyArray<string> = [
   "api6.aoneroom.com",
@@ -76,6 +83,7 @@ export interface MovieboxResolvePayload {
   title: string;
   durationSeconds: number | null;
   links: MovieboxLinkItem[];
+  subtitles?: SubtitleTrackItem[];
 }
 
 interface SessionState {
@@ -1329,6 +1337,7 @@ async function queryH5Mirror(
   ) as {
     data?: {
       downloads?: RawMovieboxResourceCandidateWithDuration[];
+      captions?: RawMovieboxCaption[];
     };
   } | null;
 
@@ -1351,6 +1360,11 @@ async function queryH5Mirror(
 
   if (!found.some((s) => !s.vipLocked && s.url && !isDecoyUrl(s.url))) {
     throw new Error("No usable streams");
+  }
+
+  const captions = normalizeMovieboxCaptions(dlJson?.data?.captions);
+  if (captions.length > 0 && found[0]) {
+    (found[0] as RawMovieboxResourceCandidateWithDuration & { _captions?: SubtitleTrackItem[] })._captions = captions;
   }
 
   preferredH5MirrorIdx = mirrorIdx;
@@ -1401,6 +1415,7 @@ async function resolveSubjectResources(
   detailPath: string;
   durationSeconds: number | null;
   rawCandidates: RawMovieboxResourceCandidate[];
+  captions: SubtitleTrackItem[];
 }> {
   let detailPath = detailPathHint;
   let subjectTitle = "";
@@ -1512,11 +1527,16 @@ async function resolveSubjectResources(
     ...(initialCandidates ?? []).filter((item) => item.url && !isDecoyUrl(item.url)),
   ];
 
+  const h5Captions =
+    (h5Streams[0] as (RawMovieboxResourceCandidateWithDuration & { _captions?: SubtitleTrackItem[] }) | undefined)
+      ?._captions ?? [];
+
   return {
     title: subjectTitle,
     detailPath,
     durationSeconds,
     rawCandidates: allCandidates,
+    captions: h5Captions,
   };
 }
 
@@ -1625,6 +1645,7 @@ export async function resolveMovieboxLinks(input: {
     let targetDetailPath = "";
     let durationSeconds: number | null = null;
     let rawCandidates: RawMovieboxResourceCandidate[] = [];
+    let movieboxCaptions: SubtitleTrackItem[] = [];
     let movieboxSe = 0;
     let movieboxEp = 0;
 
@@ -1720,6 +1741,7 @@ export async function resolveMovieboxLinks(input: {
         resolvedEp
       );
       rawCandidates = attempt.res.rawCandidates;
+      movieboxCaptions = attempt.res.captions;
       targetDetailPath = attempt.res.detailPath || targetDetailPath;
       durationSeconds = durationSeconds ?? attempt.res.durationSeconds;
       if (attempt.res.rawCandidates.length > 0) {
@@ -1750,6 +1772,7 @@ export async function resolveMovieboxLinks(input: {
             targetDetailPath = dubRes.detailPath;
             durationSeconds = detail?.durationSeconds ?? dubRes.durationSeconds ?? null;
             rawCandidates = dubRes.rawCandidates;
+            movieboxCaptions = dubRes.captions;
             movieboxSe = attempt.resolvedSe;
             movieboxEp = attempt.resolvedEp;
           }
@@ -1785,6 +1808,7 @@ export async function resolveMovieboxLinks(input: {
             targetDetailPath = altAttempt.res.detailPath || altDetailPath;
             durationSeconds = altDetail?.durationSeconds ?? altAttempt.res.durationSeconds ?? durationSeconds;
             rawCandidates = altAttempt.res.rawCandidates;
+            movieboxCaptions = altAttempt.res.captions;
             movieboxSe = altAttempt.resolvedSe;
             movieboxEp = altAttempt.resolvedEp;
             break;
@@ -1829,6 +1853,7 @@ export async function resolveMovieboxLinks(input: {
             durationSeconds = extraDetail?.durationSeconds ?? null;
           }
           rawCandidates = attempt.res.rawCandidates;
+          movieboxCaptions = attempt.res.captions;
           movieboxSe = attempt.resolvedSe;
           movieboxEp = attempt.resolvedEp;
           break;
@@ -1854,6 +1879,7 @@ export async function resolveMovieboxLinks(input: {
               targetDetailPath = dubRes.detailPath;
               durationSeconds = detail?.durationSeconds ?? dubRes.durationSeconds ?? null;
               rawCandidates = dubRes.rawCandidates;
+              movieboxCaptions = dubRes.captions;
               movieboxSe = attempt.resolvedSe;
               movieboxEp = attempt.resolvedEp;
               break;
@@ -1883,6 +1909,26 @@ export async function resolveMovieboxLinks(input: {
         })
       : [];
 
+    const resolvedMediaType: "movie" | "tv" =
+      input.type ?? (resolvedSeForName > 0 && resolvedEpForName > 0 ? "tv" : "movie");
+
+    const openSubtitles = await Promise.race([
+      fetchOpenSubtitlesTracks({
+        type: resolvedMediaType,
+        id: !isDirectSubjectId ? String(input.id) : undefined,
+        title: targetTitle || input.title,
+        year: effectiveYear,
+        se: resolvedSeForName,
+        ep: resolvedEpForName,
+      }).catch(() => []),
+      new Promise<SubtitleTrackItem[]>((resolve) => setTimeout(() => resolve([]), 3000)),
+    ]);
+
+    const subtitles = sortAndDedupeSubtitles([
+      ...movieboxCaptions,
+      ...openSubtitles,
+    ]);
+
     const payload: MovieboxResolvePayload = {
       code: 0,
       subjectId: targetSubjectId,
@@ -1890,6 +1936,7 @@ export async function resolveMovieboxLinks(input: {
       title: targetTitle || "MovieBox",
       durationSeconds,
       links,
+      subtitles,
     };
 
     if (links.length > 0) {

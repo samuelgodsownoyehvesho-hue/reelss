@@ -462,11 +462,29 @@ fun ReelPlayerScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 14.dp)
                     ) {
-                        val total = uiState.durationMs.coerceAtLeast(1L)
+                        val hasDuration = uiState.durationMs > 0L
+                        val safeTotal = if (hasDuration) uiState.durationMs else 1L
+                        var isScrubbing by remember { mutableStateOf(false) }
+                        var scrubFraction by remember { mutableFloatStateOf(0f) }
+                        val sliderFraction = when {
+                            isScrubbing -> scrubFraction
+                            hasDuration -> (uiState.positionMs.toFloat() / safeTotal.toFloat()).coerceIn(0f, 1f)
+                            else -> 0f
+                        }
                         Slider(
-                            value = (uiState.positionMs.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                            value = sliderFraction,
+                            enabled = hasDuration,
                             onValueChange = { frac ->
-                                viewModel.seekTo((frac * total).toLong())
+                                if (hasDuration) {
+                                    isScrubbing = true
+                                    scrubFraction = frac.coerceIn(0f, 1f)
+                                }
+                            },
+                            onValueChangeFinished = {
+                                if (hasDuration) {
+                                    viewModel.seekTo((scrubFraction * safeTotal.toFloat()).toLong())
+                                }
+                                isScrubbing = false
                             },
                             colors = SliderDefaults.colors(
                                 thumbColor = MaterialTheme.colorScheme.primary,

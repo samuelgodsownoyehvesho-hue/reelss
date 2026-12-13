@@ -288,10 +288,14 @@ export async function searchCinemeta(query: string): Promise<CinemetaItem[]> {
         .catch(() => ({ metas: [] })),
     ]);
 
-    const metas: CinemetaItem[] = [
-      ...((moviesRes as { metas?: CinemetaItem[] }).metas || []),
-      ...((seriesRes as { metas?: CinemetaItem[] }).metas || []),
-    ];
+    const movies = (moviesRes as { metas?: CinemetaItem[] }).metas || [];
+    const series = (seriesRes as { metas?: CinemetaItem[] }).metas || [];
+    const metas: CinemetaItem[] = [];
+    const maxLen = Math.max(movies.length, series.length);
+    for (let i = 0; i < maxLen; i += 1) {
+      if (i < movies.length) metas.push(movies[i]);
+      if (i < series.length) metas.push(series[i]);
+    }
 
     return metas;
   } catch {

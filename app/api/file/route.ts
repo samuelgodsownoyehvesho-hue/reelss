@@ -315,15 +315,28 @@ export async function GET(req: NextRequest) {
       "User-Agent": "ReelDownloader/1.0",
     };
     const incomingRange = req.headers.get("range");
+    const sentSyntheticRange = !incomingRange && dispositionMode === "inline";
     if (incomingRange) {
       upstreamHeaders["Range"] = incomingRange;
+    } else if (sentSyntheticRange) {
+      upstreamHeaders["Range"] = "bytes=0-";
     }
 
-    const streamRes = await fetch(targetUrl, {
+    let streamRes = await fetch(targetUrl, {
       headers: upstreamHeaders,
       redirect: "follow",
       signal: upstreamAbort.signal,
     });
+
+    if (streamRes.status === 416 && sentSyntheticRange) {
+      void streamRes.body?.cancel().catch(() => {});
+      delete upstreamHeaders["Range"];
+      streamRes = await fetch(targetUrl, {
+        headers: upstreamHeaders,
+        redirect: "follow",
+        signal: upstreamAbort.signal,
+      });
+    }
 
     if (streamRes.status === 416) {
       void streamRes.body?.cancel().catch(() => {});

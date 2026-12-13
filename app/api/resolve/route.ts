@@ -18,6 +18,10 @@ import {
   fetchBraflixAsMovieboxLinks,
   isServerlessDeployment,
 } from "@/lib/braflix-fallback";
+import {
+  fetchOpenSubtitlesTracks,
+  sortAndDedupeSubtitles,
+} from "@/lib/subtitles";
 import { getRemuxServerOrigin, proxyToRemuxServer } from "@/lib/remux-proxy";
 
 export const runtime = "nodejs";
@@ -190,6 +194,15 @@ export async function GET(req: NextRequest) {
         ep: Number.isFinite(ep) ? ep : undefined,
       }).catch(() => []);
       if (braflixLinks.length > 0) {
+        const fallbackSubs = await fetchOpenSubtitlesTracks({
+          type: cleanType ?? (se && ep ? "tv" : "movie"),
+          id: /^\d{13,}$/.test(id) ? undefined : id,
+          title: cleanTitle,
+          year: cleanYear,
+          se: Number.isFinite(se) ? se : undefined,
+          ep: Number.isFinite(ep) ? ep : undefined,
+        }).catch(() => []);
+
         return NextResponse.json<MovieboxResolvePayload>(
           {
             code: 0,
@@ -198,6 +211,7 @@ export async function GET(req: NextRequest) {
             title: cleanTitle || "MovieBox",
             durationSeconds: null,
             links: braflixLinks,
+            subtitles: sortAndDedupeSubtitles(fallbackSubs),
           },
           {
             status: 200,

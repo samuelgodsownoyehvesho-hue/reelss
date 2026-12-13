@@ -58,6 +58,17 @@ interface ReelApiService {
         @Query("refresh") refresh: String? = null
     ): MovieboxResolveResponse
 
+    @GET("api/subtitles")
+    suspend fun getSubtitles(
+        @Query("type") type: String,
+        @Query("id") id: String? = null,
+        @Query("imdbId") imdbId: String? = null,
+        @Query("title") title: String? = null,
+        @Query("year") year: String? = null,
+        @Query("se") season: Int? = null,
+        @Query("ep") episode: Int? = null
+    ): SubtitleListResponse
+
     @GET("api/watchlist")
     suspend fun getWatchlist(
         @Query("deviceId") deviceId: String

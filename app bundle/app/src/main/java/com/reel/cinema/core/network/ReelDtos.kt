@@ -211,6 +211,23 @@ data class MovieboxLinkDto(
 )
 
 @Serializable
+data class SubtitleTrackDto(
+    val id: String = "",
+    val lang: String = "en",
+    val label: String = "English",
+    val format: String = "srt",
+    val url: String = "",
+    val vttUrl: String = "",
+    val source: String = ""
+)
+
+@Serializable
+data class SubtitleListResponse(
+    val code: Int = 0,
+    val subtitles: List<SubtitleTrackDto> = emptyList()
+)
+
+@Serializable
 data class MovieboxResolveResponse(
     val code: Int = 0,
     val subjectId: String? = null,
@@ -218,6 +235,7 @@ data class MovieboxResolveResponse(
     val title: String = "",
     val durationSeconds: Int? = null,
     val links: List<MovieboxLinkDto> = emptyList(),
+    val subtitles: List<SubtitleTrackDto> = emptyList(),
     val error: String? = null
 )
 

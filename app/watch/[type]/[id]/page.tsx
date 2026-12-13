@@ -2,13 +2,14 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getTitleDetail, getTvSeasonEpisodes } from "@/lib/tmdb";
 import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
-import { fetchBraflixAsMovieboxLinks } from "@/lib/braflix-fallback";
+import { fetchBraflixBundle } from "@/lib/braflix-fallback";
 import { fetchBraflixMeta } from "@/lib/file-resolver";
 import {
   getMovieboxSubjectDetail,
   isPlaceholderMovieboxTitle,
   resolveMovieboxLinks,
 } from "@/lib/moviebox";
+import { sortAndDedupeSubtitles } from "@/lib/subtitles";
 import { Player } from "@/components/player";
 
 export const dynamic = "force-dynamic";
@@ -101,15 +102,18 @@ export default async function WatchPage({
         : `Title #${trimmed}`);
 
     let directStreams = (resolved?.links ?? []).filter((l) => l.direct);
+    let directSubtitles = resolved?.subtitles ?? [];
     if (directStreams.length === 0) {
-      directStreams = await fetchBraflixAsMovieboxLinks({
+      const bf = await fetchBraflixBundle({
         id: trimmed,
         type: effectiveType,
         title: mb?.title,
         year: mb?.year,
         se: effectiveType === "tv" ? season : undefined,
         ep: effectiveType === "tv" ? episode : undefined,
-      }).catch(() => []);
+      }).catch(() => ({ links: [], subtitles: [] }));
+      directStreams = bf.links;
+      directSubtitles = sortAndDedupeSubtitles([...directSubtitles, ...bf.subtitles]);
     }
 
     return (
@@ -129,6 +133,7 @@ export default async function WatchPage({
         }}
         watchId={trimmed}
         directStreams={directStreams}
+        directSubtitles={directSubtitles}
         season={season}
         episode={episode}
         episodes={[]}
@@ -154,14 +159,16 @@ export default async function WatchPage({
     const resolvedYear = cine?.year || braflix.media?.year || "";
     const resolvedId = braflix.media?.tmdbId || cine?.id || 0;
 
-    let directStreams = await fetchBraflixAsMovieboxLinks({
+    const bfBundle = await fetchBraflixBundle({
       id: resolvedId ? String(resolvedId) : trimmed,
       type: effectiveType,
       title: resolvedName,
       year: resolvedYear,
       se: effectiveType === "tv" ? season : undefined,
       ep: effectiveType === "tv" ? episode : undefined,
-    }).catch(() => []);
+    }).catch(() => ({ links: [], subtitles: [] }));
+    let directStreams = bfBundle.links;
+    let directSubtitles = bfBundle.subtitles;
 
     if (directStreams.length === 0) {
       const mbResolved = await resolveMovieboxLinks({
@@ -173,6 +180,10 @@ export default async function WatchPage({
         ep: effectiveType === "tv" ? episode : 0,
       }).catch(() => null);
       directStreams = (mbResolved?.links ?? []).filter((l) => l.direct);
+      directSubtitles = sortAndDedupeSubtitles([
+        ...directSubtitles,
+        ...(mbResolved?.subtitles ?? []),
+      ]);
     }
 
     const episodes =
@@ -201,6 +212,7 @@ export default async function WatchPage({
         }}
         watchId={trimmed}
         directStreams={directStreams.length > 0 ? directStreams : undefined}
+        directSubtitles={directSubtitles}
         season={season}
         episode={episode}
         episodes={episodes}

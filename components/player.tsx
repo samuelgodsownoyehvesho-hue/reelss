@@ -7,6 +7,7 @@ import { ArrowLeft, Maximize, Minimize, RotateCw, SkipForward } from "lucide-rea
 import { getOrCreateDeviceId } from "@/lib/device";
 import { formatRuntime, formatTimecode } from "@/lib/format";
 import type { MovieboxLinkItem } from "@/lib/moviebox";
+import type { SubtitleTrackItem } from "@/lib/subtitles";
 import type { NormalizedEpisode, NormalizedTitle } from "@/lib/seed-catalog";
 import { ServerTabs, type PublicHostSource } from "./server-tabs";
 
@@ -14,6 +15,7 @@ interface PlayerProps {
   title: NormalizedTitle;
   watchId?: string | number;
   directStreams?: MovieboxLinkItem[];
+  directSubtitles?: SubtitleTrackItem[];
   season?: number;
   episode?: number;
   episodes?: NormalizedEpisode[];
@@ -27,6 +29,7 @@ export function Player({
   title,
   watchId,
   directStreams,
+  directSubtitles,
   season = 1,
   episode = 1,
   episodes = [],
@@ -38,6 +41,9 @@ export function Player({
   const effectiveWatchId = watchId ?? title.id;
   const hasDirectStreams = Boolean(directStreams && directStreams.length > 0);
   const [activeDirectIdx, setActiveDirectIdx] = useState(0);
+  const [subtitles, setSubtitles] = useState<SubtitleTrackItem[]>(
+    directSubtitles ?? []
+  );
 
   const [sources, setSources] = useState<PublicHostSource[]>([]);
   const [loadingSources, setLoadingSources] = useState(!hasDirectStreams);
@@ -82,11 +88,49 @@ export function Player({
   useEffect(() => {
     setElapsedSeconds(initialSeconds);
     setActiveDirectIdx(0);
+    setSubtitles(directSubtitles ?? []);
     setActiveIndex(0);
     setIframeLoaded(false);
     setAllFailed(false);
     navigatedEpisodeRef.current = null;
-  }, [effectiveWatchId, season, episode, initialSeconds, hasDirectStreams]);
+  }, [effectiveWatchId, season, episode, initialSeconds, hasDirectStreams, directSubtitles]);
+
+  useEffect(() => {
+    if (!hasDirectStreams || (directSubtitles && directSubtitles.length > 0)) {
+      return;
+    }
+    const controller = new AbortController();
+    const sp = new URLSearchParams({
+      type: title.type,
+      title: title.title,
+    });
+    if (title.id > 0) sp.set("id", String(title.id));
+    if (title.imdbId) sp.set("imdbId", title.imdbId);
+    if (title.year) sp.set("year", title.year);
+    if (title.type === "tv") {
+      sp.set("se", String(season));
+      sp.set("ep", String(episode));
+    }
+    fetch(`/api/subtitles?${sp.toString()}`, { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { subtitles?: SubtitleTrackItem[] } | null) => {
+        if (data?.subtitles?.length) {
+          setSubtitles(data.subtitles);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [
+    hasDirectStreams,
+    directSubtitles,
+    title.type,
+    title.id,
+    title.imdbId,
+    title.title,
+    title.year,
+    season,
+    episode,
+  ]);
 
   const estimatedDurationSeconds = Math.max(
     600,
@@ -435,11 +479,23 @@ export function Player({
           <video
             key={directStreams[activeDirectIdx].streamUrl}
             src={directStreams[activeDirectIdx].streamUrl}
+            crossOrigin="anonymous"
             controls
             autoPlay
             playsInline
             className="h-full w-full bg-black"
-          />
+          >
+            {subtitles.map((sub, idx) => (
+              <track
+                key={sub.id}
+                kind="subtitles"
+                src={sub.vttUrl}
+                srcLang={sub.lang}
+                label={sub.label}
+                default={idx === 0}
+              />
+            ))}
+          </video>
         ) : (
           <>
             {loadingSources && (

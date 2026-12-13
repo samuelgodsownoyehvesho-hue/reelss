@@ -20,6 +20,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -93,6 +95,34 @@ fun SearchScreen(
             )
         }
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SearchTypeFilter.entries.forEach { filter ->
+                val count = when (filter) {
+                    SearchTypeFilter.ALL -> state.results.size
+                    SearchTypeFilter.MOVIE -> state.results.count { it.type == "movie" }
+                    SearchTypeFilter.TV -> state.results.count { it.type == "tv" }
+                }
+                val label = if (state.results.isNotEmpty()) "${filter.label} ($count)" else filter.label
+                FilterChip(
+                    selected = state.selectedFilter == filter,
+                    onClick = { viewModel.selectFilter(filter) },
+                    label = { Text(label) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ReelRed,
+                        selectedLabelColor = Color.White,
+                        containerColor = ReelSurfaceElevated,
+                        labelColor = Color.LightGray
+                    )
+                )
+            }
+        }
+
+        val visibleResults = state.filteredResults
         when {
             state.isLoading -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -104,10 +134,14 @@ fun SearchScreen(
                     Text(state.error ?: "Search failed", color = Color.LightGray)
                 }
             }
-            state.results.isEmpty() -> {
+            visibleResults.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = if (state.query.length < 2) "Type a movie or TV series title to search" else "No results found",
+                        text = when {
+                            state.query.length < 2 -> "Type a movie or TV series title to search"
+                            state.results.isNotEmpty() -> "No ${state.selectedFilter.label.lowercase()} matched"
+                            else -> "No results found"
+                        },
                         color = ReelTextMuted
                     )
                 }
@@ -121,7 +155,7 @@ fun SearchScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     itemsIndexed(
-                        state.results,
+                        visibleResults,
                         key = { index, item -> "${index}:${item.type}:${item.id}:${item.subjectId ?: ""}" }
                     ) { _, item ->
                         val routeId = item.subjectId?.takeIf { it.isNotBlank() } ?: item.id

@@ -4,6 +4,7 @@ package com.reel.cinema.feature.player
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import com.reel.cinema.core.network.SubtitleTrackDto
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -136,7 +137,8 @@ class LibVlcEngine(
         uriString: String,
         startPositionMs: Long,
         speed: Float,
-        externalSubtitleUri: Uri?
+        externalSubtitleUri: Uri?,
+        autoSubtitles: List<SubtitleTrackDto> = emptyList()
     ) {
         val player = ensureInitialized()
         val vlc = libVlc ?: return
@@ -173,6 +175,15 @@ class LibVlcEngine(
 
         if (externalSubtitleUri != null) {
             attachExternalSubtitle(externalSubtitleUri)
+        } else {
+            val preferredSub = autoSubtitles.firstOrNull { it.lang.equals("en", ignoreCase = true) }
+                ?: autoSubtitles.firstOrNull()
+            val subUrl = preferredSub?.let { it.vttUrl.ifBlank { it.url } }.orEmpty()
+            if (subUrl.isNotBlank()) {
+                runCatching {
+                    player.addSlave(0, Uri.parse(subUrl), true)
+                }
+            }
         }
     }
 

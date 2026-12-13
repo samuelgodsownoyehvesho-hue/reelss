@@ -2,6 +2,8 @@ package com.reel.cinema.feature.player
 
 import android.os.Build
 
+import com.reel.cinema.core.network.SubtitleTrackDto
+
 enum class ActivePlaybackEngine(val label: String) {
     EXOPLAYER("ExoPlayer (Hardware)"),
     LIBVLC("LibVLC (All Codecs)")
@@ -25,6 +27,7 @@ data class MediaTrackOption(
 
 data class PlaybackRequest(
     val titleId: String,
+    val imdbId: String? = null,
     val mediaType: String,
     val title: String,
     val posterUrl: String? = null,
@@ -33,7 +36,9 @@ data class PlaybackRequest(
     val streamUrl: String,
     val signCookie: String = "",
     val isLocalOffline: Boolean = false,
-    val historyKey: String
+    val historyKey: String,
+    val fallbackDurationMs: Long = 0L,
+    val subtitles: List<SubtitleTrackDto> = emptyList()
 )
 
 data class PlayerUiState(

@@ -8,7 +8,7 @@ import { getTitleDetail } from "@/lib/tmdb";
 import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
 import { fetchBraflixMeta } from "@/lib/file-resolver";
 import {
-  fetchBraflixAsMovieboxLinks,
+  fetchBraflixBundle,
   isServerlessDeployment,
 } from "@/lib/braflix-fallback";
 import { getRemuxServerOrigin, proxyToRemuxServer } from "@/lib/remux-proxy";
@@ -18,6 +18,10 @@ import {
   resolveMovieboxLinks,
   type MovieboxResolvePayload,
 } from "@/lib/moviebox";
+import {
+  fetchOpenSubtitlesTracks,
+  sortAndDedupeSubtitles,
+} from "@/lib/subtitles";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -192,16 +196,34 @@ export async function GET(req: NextRequest) {
       const braflixTitle = !isPlaceholderMovieboxTitle(payload.title)
         ? payload.title
         : cleanFallbackTitle;
-      const braflixLinks = await fetchBraflixAsMovieboxLinks({
+      const braflixBundle = await fetchBraflixBundle({
         id,
         type,
         title: braflixTitle,
         year: year || undefined,
         se,
         ep,
-      }).catch(() => []);
-      if (braflixLinks.length > 0) {
-        payload.links = braflixLinks;
+      }).catch(() => ({ links: [], subtitles: [] }));
+      if (braflixBundle.links.length > 0) {
+        payload.links = braflixBundle.links;
+      }
+      if (braflixBundle.subtitles.length > 0 || !payload.subtitles?.length) {
+        const extraOs =
+          braflixBundle.subtitles.length > 0
+            ? []
+            : await fetchOpenSubtitlesTracks({
+                type: type ?? (se && ep ? "tv" : "movie"),
+                id: isDirectSubjectId ? undefined : id,
+                title: braflixTitle,
+                year,
+                se,
+                ep,
+              }).catch(() => []);
+        payload.subtitles = sortAndDedupeSubtitles([
+          ...(payload.subtitles ?? []),
+          ...braflixBundle.subtitles,
+          ...extraOs,
+        ]);
       }
     }
 
@@ -213,16 +235,25 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch {
-    const braflixLinks = await fetchBraflixAsMovieboxLinks({
+    const braflixBundle = await fetchBraflixBundle({
       id,
       type,
       title: cleanFallbackTitle,
       year: year || undefined,
       se,
       ep,
-    }).catch(() => []);
+    }).catch(() => ({ links: [], subtitles: [] }));
 
-    if (braflixLinks.length > 0) {
+    if (braflixBundle.links.length > 0) {
+      const fallbackSubs = await fetchOpenSubtitlesTracks({
+        type: type ?? (se && ep ? "tv" : "movie"),
+        id: isDirectSubjectId ? undefined : id,
+        title: cleanFallbackTitle,
+        year,
+        se,
+        ep,
+      }).catch(() => []);
+
       return NextResponse.json<MovieboxResolvePayload>(
         {
           code: 0,
@@ -230,7 +261,11 @@ export async function GET(req: NextRequest) {
           detailPath: null,
           title: title || "MovieBox",
           durationSeconds: null,
-          links: braflixLinks,
+          links: braflixBundle.links,
+          subtitles: sortAndDedupeSubtitles([
+            ...braflixBundle.subtitles,
+            ...fallbackSubs,
+          ]),
         },
         {
           status: 200,
