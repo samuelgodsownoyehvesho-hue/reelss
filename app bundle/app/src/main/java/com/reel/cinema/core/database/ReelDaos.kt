@@ -57,6 +57,22 @@ interface DownloadDao {
     )
     suspend fun getBySeriesSeason(seriesName: String, seasonNumber: Int): List<DownloadedMediaEntity>
 
+    @Query(
+        """
+        SELECT * FROM downloads
+        WHERE mediaType = 'tv'
+          AND seriesName = :seriesName COLLATE NOCASE
+          AND seasonNumber = :seasonNumber
+          AND episodeNumber = :episodeNumber
+        ORDER BY updatedAt DESC
+        """
+    )
+    suspend fun getBySeriesEpisode(
+        seriesName: String,
+        seasonNumber: Int,
+        episodeNumber: Int
+    ): List<DownloadedMediaEntity>
+
     @Query("SELECT COALESCE(SUM(bytesDownloaded), 0) FROM downloads WHERE status = 'COMPLETED'")
     fun observeTotalDownloadedBytes(): Flow<Long>
 

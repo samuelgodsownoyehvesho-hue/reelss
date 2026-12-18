@@ -17,6 +17,10 @@ interface ReelApiService {
     @GET("api/catalog")
     suspend fun getGenreCatalog(
         @Query("genre") genre: String,
+        @Query("page") page: Int? = null,
+        @Query("sort") sort: String? = null,
+        @Query("type") type: String? = null,
+        @Query("subgenre") subGenre: String? = null,
         @Query("refresh") refresh: String? = null
     ): GenreCatalogResponse
 

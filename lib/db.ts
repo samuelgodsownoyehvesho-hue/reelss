@@ -50,6 +50,7 @@ const globalForDb = globalThis as unknown as {
   __reelDb?: DbInstance;
   __reelInitialized?: boolean;
   __reelInitPromise?: Promise<void> | null;
+  __reelTursoFallback?: boolean;
 };
 
 function isCloudflareWorkerEnv(): boolean {
@@ -76,24 +77,27 @@ function resolveConnectionConfig(): {
   url: string;
   authToken?: string;
 } {
-  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
-  const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim() || undefined;
-  if (tursoUrl && isRemoteLibsqlUrl(tursoUrl)) {
-    return {
-      mode: "turso",
-      url: tursoUrl,
-      authToken: tursoToken,
-    };
-  }
+  if (!globalForDb.__reelTursoFallback) {
+    const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+    const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim() || undefined;
+    if (tursoUrl && isRemoteLibsqlUrl(tursoUrl)) {
+      return {
+        mode: "turso",
+        url: tursoUrl,
+        authToken: tursoToken,
+      };
+    }
 
-  const dbUrl = process.env.DATABASE_URL?.trim();
-  if (dbUrl && isRemoteLibsqlUrl(dbUrl)) {
-    return {
-      mode: "turso",
-      url: dbUrl,
-      authToken: tursoToken || process.env.DATABASE_AUTH_TOKEN?.trim() || undefined,
-    };
+    const dbUrl = process.env.DATABASE_URL?.trim();
+    if (dbUrl && isRemoteLibsqlUrl(dbUrl)) {
+      return {
+        mode: "turso",
+        url: dbUrl,
+        authToken: tursoToken || process.env.DATABASE_AUTH_TOKEN?.trim() || undefined,
+      };
+    }
   }
+  const dbUrl = process.env.DATABASE_URL?.trim();
 
   if (isCloudflareWorkerEnv()) {
     throw new Error(
@@ -109,7 +113,7 @@ function resolveConnectionConfig(): {
   );
   const defaultPath = isReadOnly ? "/tmp/reel.db" : `${process.cwd()}/reel.db`;
 
-  if (!dbUrl) {
+  if (!dbUrl || isRemoteLibsqlUrl(dbUrl)) {
     return { mode: "local", url: defaultPath };
   }
   if (dbUrl === ":memory:" || dbUrl === "file::memory:") {
@@ -236,15 +240,26 @@ function createLibsqlAsyncAdapter(client: LibsqlClient): {
   return { sqlite, proxyCallback };
 }
 
+function getRuntimeRequire(): NodeRequire {
+  const proc = process as unknown as {
+    getBuiltinModule?: (id: string) => { createRequire?: typeof createRequire } | undefined;
+  };
+  const builtinModule = proc.getBuiltinModule?.("module");
+  if (builtinModule?.createRequire) {
+    return builtinModule.createRequire(`${process.cwd()}/package.json`);
+  }
+  return createRequire(`${process.cwd()}/package.json`);
+}
+
 function loadNativeBetterSqliteConstructor(): new (path: string) => NativeBetterSqliteDatabase {
-  const req = createRequire(import.meta.url);
+  const req = getRuntimeRequire();
   const pkgName = ["better", "sqlite3"].join("-");
   return req(pkgName) as new (path: string) => NativeBetterSqliteDatabase;
 }
 
 function openNativeSqliteAt(targetPath: string): NativeBetterSqliteDatabase {
   if (targetPath !== ":memory:") {
-    const req = createRequire(import.meta.url);
+    const req = getRuntimeRequire();
     const fs = req("node:fs") as typeof import("node:fs");
     const path = req("node:path") as typeof import("node:path");
     const dir = path.dirname(targetPath);
@@ -810,14 +825,36 @@ function getOrCreateClients(): { sqlite: AsyncSqliteClient; db: DbInstance } {
 
 export async function getSqlite(): Promise<AsyncSqliteClient> {
   const { sqlite } = getOrCreateClients();
-  await bootstrapSchemaAndSeed(sqlite);
-  return sqlite;
+  try {
+    await bootstrapSchemaAndSeed(sqlite);
+    return sqlite;
+  } catch (err) {
+    if (!isCloudflareWorkerEnv() && !globalForDb.__reelTursoFallback && globalForDb.__reelClientKey?.startsWith("turso:")) {
+      console.warn("[db] Remote Turso bootstrap failed, falling back to local SQLite:", (err as Error)?.message || err);
+      globalForDb.__reelTursoFallback = true;
+      const fallbackClients = getOrCreateClients();
+      await bootstrapSchemaAndSeed(fallbackClients.sqlite);
+      return fallbackClients.sqlite;
+    }
+    throw err;
+  }
 }
 
 export async function getDb(): Promise<DbInstance> {
   const { sqlite, db } = getOrCreateClients();
-  await bootstrapSchemaAndSeed(sqlite);
-  return db;
+  try {
+    await bootstrapSchemaAndSeed(sqlite);
+    return db;
+  } catch (err) {
+    if (!isCloudflareWorkerEnv() && !globalForDb.__reelTursoFallback && globalForDb.__reelClientKey?.startsWith("turso:")) {
+      console.warn("[db] Remote Turso bootstrap failed, falling back to local SQLite:", (err as Error)?.message || err);
+      globalForDb.__reelTursoFallback = true;
+      const fallbackClients = getOrCreateClients();
+      await bootstrapSchemaAndSeed(fallbackClients.sqlite);
+      return fallbackClients.db;
+    }
+    throw err;
+  }
 }
 
 export function resetDbForTests(): void {
@@ -833,4 +870,5 @@ export function resetDbForTests(): void {
   globalForDb.__reelDb = undefined;
   globalForDb.__reelInitialized = false;
   globalForDb.__reelInitPromise = null;
+  globalForDb.__reelTursoFallback = false;
 }

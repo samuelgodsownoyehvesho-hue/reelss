@@ -81,7 +81,7 @@ export function TopTenRow({ items }: TopTenRowProps) {
         >
           {topTen.map((item, idx) => (
             <div
-              key={`${item.type}:${item.id}`}
+              key={`${item.type}:${item.subjectId || item.id}`}
               className="relative flex w-[210px] sm:w-[235px] shrink-0 snap-start items-end pl-[54px] sm:pl-[64px]"
             >
               <span

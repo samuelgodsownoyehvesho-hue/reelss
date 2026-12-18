@@ -185,10 +185,11 @@ export function evaluateStrictTitleMatch(options: TitleMatchOptions): TitleMatch
     score = 1000;
   } else if (isExactBase) {
     score = 800;
-  } else if (cBase.startsWith(qBase) || (cOrigBase && cOrigBase.startsWith(qBase))) {
+  } else if (
+    cBase.startsWith(`${qBase} `) ||
+    (cOrigBase && cOrigBase.startsWith(`${qBase} `))
+  ) {
     score = 600;
-  } else if (qBase.startsWith(cBase)) {
-    score = 500;
   } else {
     // Token overlap check
     const qTokens = new Set(query.tokens);

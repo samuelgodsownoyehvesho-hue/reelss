@@ -143,7 +143,7 @@ export function Billboard({ titles }: BillboardProps) {
 
           <div className="flex flex-wrap items-center gap-3 pt-2">
             <Link
-              href={`/watch/${activeItem.type}/${activeItem.id}`}
+              href={`/watch/${activeItem.type}/${activeItem.subjectId || activeItem.id}`}
               className="inline-flex h-9 min-h-[36px] items-center justify-center gap-2 rounded-[4px] bg-white px-5 text-sm font-semibold text-black transition-colors duration-150 hover:bg-white/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914]"
             >
               <Play className="h-4 w-4 fill-current" aria-hidden="true" />
@@ -164,7 +164,7 @@ export function Billboard({ titles }: BillboardProps) {
             </button>
 
             <Link
-              href={`/title/${activeItem.type}/${activeItem.id}`}
+              href={`/title/${activeItem.type}/${activeItem.subjectId || activeItem.id}`}
               aria-label={`More details about ${activeItem.title}`}
               className="inline-flex h-9 min-h-[36px] items-center justify-center gap-2 rounded-[4px] bg-[#181818]/85 px-4 text-sm font-medium text-white ring-1 ring-white/20 transition-colors duration-150 hover:bg-[#2a2a2a] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914]"
             >

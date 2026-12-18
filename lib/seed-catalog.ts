@@ -5,6 +5,7 @@ export interface NormalizedGenre {
 
 export interface NormalizedTitle {
   id: number;
+  subjectId?: string;
   imdbId: string | null;
   type: "movie" | "tv";
   title: string;

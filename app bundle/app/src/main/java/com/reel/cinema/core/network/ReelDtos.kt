@@ -81,7 +81,10 @@ data class GenreCatalogResponse(
     val code: Int = 0,
     val slug: String = "",
     val name: String = "",
-    val items: List<TitleDto> = emptyList()
+    val items: List<TitleDto> = emptyList(),
+    val page: Int = 1,
+    val hasMore: Boolean = false,
+    val totalCount: Int = 0
 )
 
 @Serializable

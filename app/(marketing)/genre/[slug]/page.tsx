@@ -14,7 +14,9 @@ import { PlayableFilterBar } from "@/components/playable-filter-bar";
 import { TitleCard } from "@/components/title-card";
 import { SnowfallOverlay } from "@/components/snowfall-overlay";
 import { ChristmasSuggestions } from "@/components/christmas-suggestions";
+import { NollywoodBrowser } from "@/components/nollywood-browser";
 import { CHRISTMAS_MOVIES } from "@/lib/christmas";
+import { getNollywoodCatalogPage } from "@/lib/nollywood";
 
 export const dynamic = "force-dynamic";
 
@@ -63,6 +65,7 @@ export default async function GenrePage({
   const normalizedSlug = slug.toLowerCase();
   const isTvHub = normalizedSlug === "tv";
   const isChristmasHub = normalizedSlug === "christmas";
+  const isNollywoodHub = normalizedSlug === "nollywood";
   const genre = isTvHub ? null : getGenreBySlug(normalizedSlug);
 
   if (!isTvHub && !genre) {
@@ -70,7 +73,18 @@ export default async function GenrePage({
   }
 
   let items: NormalizedTitle[] = [];
-  if (isTvHub) {
+  let nollywoodInitial: Awaited<ReturnType<typeof getNollywoodCatalogPage>> | null = null;
+
+  if (isNollywoodHub) {
+    nollywoodInitial = await getNollywoodCatalogPage({
+      page: 1,
+      perPage: 24,
+      sort: "Hottest",
+      mediaType: "movie",
+      forceRefresh,
+    });
+    items = nollywoodInitial.items;
+  } else if (isTvHub) {
     const payload = (await proxyTmdbPath(
       "tv/popular",
       forceRefresh ? { refresh: "1" } : {},
@@ -95,9 +109,11 @@ export default async function GenrePage({
 
   const heading = isTvHub
     ? "TV Series"
-    : isChristmasHub
-      ? "Holiday & Christmas Cinema"
-      : genre?.name ?? "Genre";
+    : isNollywoodHub
+      ? "Nollywood Cinema"
+      : isChristmasHub
+        ? "Holiday & Christmas Cinema"
+        : genre?.name ?? "Genre";
 
   return (
     <div className="mx-auto max-w-7xl space-y-8 px-[4vw] pb-16 pt-24">
@@ -150,6 +166,16 @@ export default async function GenrePage({
 
         <nav aria-label="Genres" className="flex flex-wrap items-center gap-2">
           <Link
+            href="/genre/nollywood"
+            className={`inline-flex h-9 items-center rounded-[4px] px-3 text-xs font-semibold whitespace-nowrap transition-colors ${
+              isNollywoodHub
+                ? "bg-emerald-600 text-white"
+                : "bg-[#122019] text-emerald-400 hover:bg-[#1a3025]"
+            }`}
+          >
+            Nollywood
+          </Link>
+          <Link
             href="/genre/christmas"
             className={`inline-flex h-9 items-center rounded-[4px] px-3 text-xs font-semibold whitespace-nowrap transition-colors ${
               isChristmasHub
@@ -197,42 +223,52 @@ export default async function GenrePage({
         </div>
       )}
 
-      <div className="-mx-[4vw]">
-        <Suspense fallback={null}>
-          <PlayableFilterBar
-            playableOnly={playableOnly}
-            cachedPlayableCount={playableKeys.size}
-          />
-        </Suspense>
-      </div>
-
-      {visibleItems.length === 0 ? (
-        <div className="rounded-[8px] bg-[#181818] p-12 text-center ring-1 ring-white/10 space-y-3">
-          <p className="text-base font-medium text-white">
-            {playableOnly
-              ? `No cached playable titles in ${heading} yet`
-              : `No titles found in ${heading}`}
-          </p>
-          {playableOnly && (
-            <Link
-              href={`/genre/${slug}`}
-              className="inline-flex h-9 items-center rounded-[4px] bg-white px-4 text-xs font-semibold text-black hover:bg-white/85"
-            >
-              Show All Titles
-            </Link>
-          )}
-        </div>
+      {isNollywoodHub && nollywoodInitial ? (
+        <NollywoodBrowser
+          initialItems={nollywoodInitial.items}
+          initialTotalCount={nollywoodInitial.totalCount}
+          initialHasMore={nollywoodInitial.hasMore}
+        />
       ) : (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-          {visibleItems.map((item, idx) => (
-            <TitleCard
-              key={`${item.type}:${item.id}`}
-              item={item}
-              variant="portrait"
-              priority={idx < 4}
-            />
-          ))}
-        </div>
+        <>
+          <div className="-mx-[4vw]">
+            <Suspense fallback={null}>
+              <PlayableFilterBar
+                playableOnly={playableOnly}
+                cachedPlayableCount={playableKeys.size}
+              />
+            </Suspense>
+          </div>
+
+          {visibleItems.length === 0 ? (
+            <div className="rounded-[8px] bg-[#181818] p-12 text-center ring-1 ring-white/10 space-y-3">
+              <p className="text-base font-medium text-white">
+                {playableOnly
+                  ? `No cached playable titles in ${heading} yet`
+                  : `No titles found in ${heading}`}
+              </p>
+              {playableOnly && (
+                <Link
+                  href={`/genre/${slug}`}
+                  className="inline-flex h-9 items-center rounded-[4px] bg-white px-4 text-xs font-semibold text-black hover:bg-white/85"
+                >
+                  Show All Titles
+                </Link>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+              {visibleItems.map((item, idx) => (
+                <TitleCard
+                  key={`${item.type}:${item.subjectId || item.id}`}
+                  item={item}
+                  variant="portrait"
+                  priority={idx < 4}
+                />
+              ))}
+            </div>
+          )}
+        </>
       )}
     </div>
   );

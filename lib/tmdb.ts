@@ -27,6 +27,7 @@ import {
   pickRotatingChristmasPicks,
   type ChristmasMovieEntry,
 } from "./christmas";
+import { getNollywoodFeaturedTitles } from "./nollywood";
 
 const TMDB_BASE = "https://api.themoviedb.org/3";
 
@@ -970,12 +971,14 @@ export async function getHomeCatalog(
         seriesTopRaw,
         movieYearRaw,
         seriesYearRaw,
+        nollywoodRaw,
         ...genreCinemetaRaws
       ] = await Promise.all([
         fetchCinemetaCatalog({ type: "movie", catalog: "top" }),
         fetchCinemetaCatalog({ type: "series", catalog: "top" }),
         fetchCinemetaCatalog({ type: "movie", catalog: "year" }),
         fetchCinemetaCatalog({ type: "series", catalog: "year" }),
+        getNollywoodFeaturedTitles(20, forceRefresh).catch(() => []),
         ...HOME_GENRES.map((genre) =>
           fetchCinemetaCatalog({
             type: "movie",
@@ -1043,7 +1046,7 @@ export async function getHomeCatalog(
               stripSeedToNormalized
             );
 
-      const genreRows = await Promise.all(
+      const baseGenreRows = await Promise.all(
         HOME_GENRES.map(async (genre, idx) => {
           const liveGenre = toList(genreCinemetaRaws[idx] ?? []);
           if (liveGenre.length >= 4) {
@@ -1067,6 +1070,16 @@ export async function getHomeCatalog(
         })
       );
 
+      const nollywoodRow = {
+        slug: "nollywood",
+        name: "Nollywood Movies",
+        items: rotateAndMixList(nollywoodRaw, rotationSeed + 97, 16),
+      };
+      const genreRows =
+        nollywoodRow.items.length > 0
+          ? [nollywoodRow, ...baseGenreRows]
+          : baseGenreRows;
+
       const christmas = pickRotatingChristmasPicks(
         CHRISTMAS_MOVIES,
         rotationSeed + 89,
@@ -1079,7 +1092,7 @@ export async function getHomeCatalog(
         ...newReleases,
         ...topTen,
         ...christmas,
-        ...genreRows.flatMap((g) => g.items.slice(0, 8)),
+        ...baseGenreRows.flatMap((g) => g.items.slice(0, 8)),
       ]);
       if (itemsToPersist.length > 0) {
         rememberNormalizedTitles(itemsToPersist);
@@ -1108,6 +1121,7 @@ export async function getHomeCatalog(
       trendTvRaw,
       nowPlayingRaw,
       latestMoviesRaw,
+      nollywoodTmdbRaw,
       ...genreRaws
     ] = await Promise.all([
       fetchRawTmdb("trending/movie/day", { page: discoverPage }, 300) as Promise<{
@@ -1128,6 +1142,7 @@ export async function getHomeCatalog(
         },
         300
       ).catch(() => ({ results: [] })) as Promise<{ results: RawTmdbItem[] }>,
+      getNollywoodFeaturedTitles(20, forceRefresh).catch(() => []),
       ...HOME_GENRES.map(
         (genre) =>
           fetchRawTmdb(
@@ -1172,7 +1187,7 @@ export async function getHomeCatalog(
       })
     );
 
-    const genreRows = HOME_GENRES.map((genre, idx) => ({
+    const baseTmdbGenreRows = HOME_GENRES.map((genre, idx) => ({
       slug: genre.slug,
       name: genre.name,
       items: rotateAndMixList(
@@ -1183,6 +1198,15 @@ export async function getHomeCatalog(
         15
       ),
     }));
+    const nollywoodTmdbRow = {
+      slug: "nollywood",
+      name: "Nollywood Movies",
+      items: rotateAndMixList(nollywoodTmdbRaw, rotationSeed + 97, 16),
+    };
+    const genreRows =
+      nollywoodTmdbRow.items.length > 0
+        ? [nollywoodTmdbRow, ...baseTmdbGenreRows]
+        : baseTmdbGenreRows;
 
     const christmas = pickRotatingChristmasPicks(
       CHRISTMAS_MOVIES,
@@ -1197,7 +1221,7 @@ export async function getHomeCatalog(
       ...newReleases,
       ...topTen,
       ...christmas,
-      ...genreRows.flatMap((g) => g.items.slice(0, 8)),
+      ...baseTmdbGenreRows.flatMap((g) => g.items.slice(0, 8)),
     ]);
     if (tmdbItemsToPersist.length > 0) {
       rememberNormalizedTitles(tmdbItemsToPersist);
@@ -1649,6 +1673,16 @@ export async function getGenreTitles(
     : Math.floor(now / GENRE_CACHE_TTL_MS);
 
   const task = (async (): Promise<NormalizedTitle[]> => {
+    if (slug === "nollywood") {
+      const picks = await getNollywoodFeaturedTitles(36, forceRefresh);
+      rememberNormalizedTitles(picks);
+      genreTitlesCache.set(cacheKey, {
+        expiresAt: Date.now() + GENRE_CACHE_TTL_MS,
+        data: picks,
+      });
+      return picks;
+    }
+
     if (slug === "christmas") {
       const picks = pickRotatingChristmasPicks(
         CHRISTMAS_MOVIES,

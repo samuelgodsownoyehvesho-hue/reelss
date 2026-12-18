@@ -3,12 +3,16 @@ import assert from "node:assert/strict";
 import {
   buildSignedMovieboxHeaders,
   decodeUrlPrefixFromSignCookie,
+  filterDuplicateEpisodeStreams,
+  filterDuplicatePilotStreams,
   formatByteSizeLabel,
   isDecoyUrl,
   isPlaceholderMovieboxTitle,
   normalizeH5DetailResponse,
   normalizeMovieboxLinks,
   rankMovieboxMatches,
+  recordEpisodeStreamUrls,
+  recordPilotStreamUrls,
   sanitizeMp4Filename,
 } from "./moviebox";
 import { isMovieboxRelayHostAllowed } from "./moviebox-relay";
@@ -308,3 +312,111 @@ test("normalizeMovieboxLinks handles all->1080p filtering safely and forwards my
   assert.ok(withYear[0].downloadUrl.includes("myear=1997"));
   assert.ok(withYear[0].streamUrl.includes("myear=1997"));
 });
+
+test("recordPilotStreamUrls and filterDuplicatePilotStreams prevent episode 2+ from returning episode 1 streams", () => {
+  const subId = "test-subject-series-123";
+  const pilotCandidates = [
+    {
+      id: "ep1-360",
+      url: "https://bcdnxw.hakunaymatata.com/resource/pilot-video-360.mp4",
+      resolution: 360,
+      codecName: "h264",
+      size: 50_000_000,
+    },
+    {
+      id: "ep1-720",
+      url: "https://bcdnxw.hakunaymatata.com/resource/pilot-video-720.mp4",
+      resolution: 720,
+      codecName: "h264",
+      size: 120_000_000,
+    },
+  ];
+
+  // Record pilot URLs when S1E1 resolves
+  recordPilotStreamUrls(subId, pilotCandidates);
+
+  // If a lazy mirror serves the exact same stream URLs for S1E2 or S2E1, filter them out
+  const lazyEp2Candidates = [
+    {
+      id: "ep2-360-same",
+      url: "https://bcdnxw.hakunaymatata.com/resource/pilot-video-360.mp4",
+      resolution: 360,
+      codecName: "h264",
+      size: 50_000_000,
+    },
+    {
+      id: "ep2-720-distinct",
+      url: "https://bcdnxw.hakunaymatata.com/resource/ep2-distinct-720.mp4",
+      resolution: 720,
+      codecName: "h264",
+      size: 125_000_000,
+    },
+  ];
+
+  const filteredEp2 = filterDuplicatePilotStreams(subId, lazyEp2Candidates, 1, 2);
+  assert.equal(filteredEp2.length, 1);
+  assert.equal(filteredEp2[0].url, "https://bcdnxw.hakunaymatata.com/resource/ep2-distinct-720.mp4");
+
+  // When all candidates are duplicates of pilot, filtered result is empty (triggering dub/season search or Braflix fallback)
+  const allDuplicates = [
+    {
+      id: "ep3-360-same",
+      url: "https://bcdnxw.hakunaymatata.com/resource/pilot-video-360.mp4",
+      resolution: 360,
+      codecName: "h264",
+      size: 50_000_000,
+    },
+  ];
+  const filteredEp3 = filterDuplicatePilotStreams(subId, allDuplicates, 1, 3);
+  assert.equal(filteredEp3.length, 0);
+
+  // E1 itself is never filtered by pilot deduplication
+  const e1Check = filterDuplicatePilotStreams(subId, pilotCandidates, 1, 1);
+  assert.equal(e1Check.length, 2);
+});
+
+test("recordEpisodeStreamUrls and filterDuplicateEpisodeStreams block E2==E3 and S2E1==S2E2 duplicates while allowing re-resolving the same episode", () => {
+  const subId = "multi-season-dedup-show";
+  const ep2Url = "https://bcdnxw.hakunaymatata.com/resource/s01e02.mp4";
+  const s2e1Url = "https://bcdnxw.hakunaymatata.com/resource/s02e01.mp4";
+  const s2e2RealUrl = "https://bcdnxw.hakunaymatata.com/resource/s02e02.mp4";
+
+  recordEpisodeStreamUrls(subId, 1, 2, [
+    { id: "s1e2", url: ep2Url, resolution: 720, codecName: "h264", size: 110_000_000 },
+  ]);
+  recordEpisodeStreamUrls(subId, 2, 1, [
+    { id: "s2e1", url: s2e1Url, resolution: 720, codecName: "h264", size: 115_000_000 },
+  ]);
+
+  // E3 returning E2's URL must be filtered out
+  const ep3Filtered = filterDuplicateEpisodeStreams(
+    subId,
+    [{ id: "s1e3-dup", url: ep2Url, resolution: 720, codecName: "h264", size: 110_000_000 }],
+    1,
+    3
+  );
+  assert.equal(ep3Filtered.length, 0);
+
+  // S2E2 returning S2E1's URL plus its own distinct URL keeps only S2E2's URL
+  const s2e2Filtered = filterDuplicateEpisodeStreams(
+    subId,
+    [
+      { id: "s2e2-dup", url: s2e1Url, resolution: 720, codecName: "h264", size: 115_000_000 },
+      { id: "s2e2-real", url: s2e2RealUrl, resolution: 720, codecName: "h264", size: 118_000_000 },
+    ],
+    2,
+    2
+  );
+  assert.equal(s2e2Filtered.length, 1);
+  assert.equal(s2e2Filtered[0].url, s2e2RealUrl);
+
+  // Re-resolving S1E2 still allows S1E2's own URL
+  const ep2Self = filterDuplicateEpisodeStreams(
+    subId,
+    [{ id: "s1e2-self", url: ep2Url, resolution: 720, codecName: "h264", size: 110_000_000 }],
+    1,
+    2
+  );
+  assert.equal(ep2Self.length, 1);
+});
+

@@ -2,6 +2,7 @@ package com.reel.cinema.feature.catalog
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -9,14 +10,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -52,12 +59,13 @@ fun CatalogScreen(
     viewModel: CatalogViewModel = hiltViewModel()
 ) {
     var selectedGenre by remember(isTvSeriesMode) {
-        mutableStateOf(if (isTvSeriesMode) "tv" else "action")
+        mutableStateOf(if (isTvSeriesMode) "tv" else "nollywood")
     }
+    var selectedSort by remember { mutableStateOf("Hottest") }
     val state by viewModel.uiState.collectAsState()
 
-    LaunchedEffect(selectedGenre) {
-        viewModel.load(selectedGenre)
+    LaunchedEffect(selectedGenre, selectedSort) {
+        viewModel.load(selectedGenre, sort = selectedSort)
     }
 
     Column(
@@ -104,13 +112,35 @@ fun CatalogScreen(
                     )
                 }
             }
+
+            if (selectedGenre == "nollywood") {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(NOLLYWOOD_SORT_CHIPS) { sortChip ->
+                        val active = selectedSort == sortChip.slug
+                        FilterChip(
+                            selected = active,
+                            onClick = { selectedSort = sortChip.slug },
+                            label = { Text(sortChip.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color.White,
+                                selectedLabelColor = Color.Black,
+                                containerColor = ReelSurfaceElevated,
+                                labelColor = Color.LightGray
+                            )
+                        )
+                    }
+                }
+            }
         }
 
         when (val s = state) {
             is CatalogUiState.Loading -> LoadingStateBox()
             is CatalogUiState.Error -> ErrorStateBox(
                 message = s.message,
-                onRetry = { viewModel.load(selectedGenre, forceRefresh = true) },
+                onRetry = { viewModel.load(selectedGenre, forceRefresh = true, sort = selectedSort) },
                 onOpenDownloads = onOpenDownloadsTab
             )
             is CatalogUiState.Content -> {
@@ -132,6 +162,38 @@ fun CatalogScreen(
                             onClick = { onOpenDetail(effectiveType, routeId) },
                             modifier = Modifier.fillMaxWidth()
                         )
+                    }
+
+                    if (s.hasMore) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Button(
+                                    onClick = { viewModel.loadMore() },
+                                    enabled = !s.isLoadingMore,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ReelRed,
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    if (s.isLoadingMore) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            color = Color.White,
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Loading Page ${s.page + 1}...")
+                                    } else {
+                                        Text("Load More (Page ${s.page + 1})")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

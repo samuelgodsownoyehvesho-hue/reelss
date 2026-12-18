@@ -37,10 +37,11 @@ export const TitleCard = React.memo(function TitleCard({
 
   const imagePath =
     variant === "portrait" ? item.poster : item.backdrop || item.poster;
-  const img = resolveTmdbImage(imagePath, "card", item.id);
+  const routeId = item.subjectId || item.id;
+  const img = resolveTmdbImage(imagePath, "card", routeId);
   const activeSrc = imgFailed ? null : img.src;
-  const detailHref = `/title/${item.type}/${item.id}`;
-  const playTarget = watchHref || `/watch/${item.type}/${item.id}`;
+  const detailHref = `/title/${item.type}/${routeId}`;
+  const playTarget = watchHref || `/watch/${item.type}/${routeId}`;
 
   const clearTimers = () => {
     if (hoverTimerRef.current) {

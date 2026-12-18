@@ -6,6 +6,10 @@ import { getSqlite } from "@/lib/db";
 import { resolveTmdbImage } from "@/lib/images";
 import { getTitleDetail } from "@/lib/tmdb";
 import { dedupeSearchResultsByKey } from "@/lib/search";
+import {
+  getNollywoodFeaturedTitles,
+  isNollywoodSearchQuery,
+} from "@/lib/nollywood";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -199,6 +203,25 @@ export async function GET(req: NextRequest) {
         poster: item.poster,
         detailPath: item.detailPath,
       }));
+
+      // If user searched specifically for "nollywood" / "nigerian movies", enrich with top trending Nollywood movies
+      if (isNollywoodSearchQuery(q)) {
+        const nollyFeatured = await getNollywoodFeaturedTitles(20).catch(() => []);
+        const extraNolly = nollyFeatured
+          .filter((item) => Boolean(item.subjectId))
+          .map((item) => ({
+            id: String(item.subjectId || item.id),
+            subjectId: item.subjectId,
+            type: item.type,
+            title: item.title,
+            year: item.year,
+            poster: item.poster,
+            detailPath: undefined,
+          }));
+        if (extraNolly.length > 0) {
+          combinedResults = [...extraNolly, ...combinedResults];
+        }
+      }
 
       // If MovieBox returned only movies (no TV series), supplement with Cinemeta series matches
       if (!combinedResults.some((item) => item.type === "tv")) {

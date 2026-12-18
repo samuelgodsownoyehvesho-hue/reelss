@@ -4,6 +4,7 @@ import com.reel.cinema.core.database.DownloadStatus
 import com.reel.cinema.core.database.DownloadedMediaEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -53,12 +54,27 @@ class DownloadOrganizerTest {
     }
 
     @Test
-    fun `validates MP4 ftyp header and rejects HTML error payloads`() {
+    fun `validates MP4 ftyp header and rejects HTML and manifest payloads`() {
         val validMp4 = byteArrayOf(0x00, 0x00, 0x00, 0x20, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0, 0, 0, 0)
         assertTrue(DownloadOrganizer.isValidVideoHeader(validMp4, "video/mp4"))
 
         val htmlBytes = "<!DOCTYPE html><html><body>Error 403</body></html>".toByteArray()
         assertFalse(DownloadOrganizer.isValidVideoHeader(htmlBytes, "text/html"))
+
+        val mpdBytes = "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"></MPD>".toByteArray()
+        assertFalse(DownloadOrganizer.isValidVideoHeader(mpdBytes, "application/dash+xml"))
+
+        val m3u8Bytes = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10".toByteArray()
+        assertFalse(DownloadOrganizer.isValidVideoHeader(m3u8Bytes, "application/vnd.apple.mpegurl"))
+    }
+
+    @Test
+    fun `parses Content-Range start offset and total bytes safely`() {
+        assertEquals(1048576L, DownloadOrganizer.parseContentRangeStart("bytes 1048576-2097151/10485760"))
+        assertEquals(10485760L, DownloadOrganizer.parseContentRangeTotal("bytes 1048576-2097151/10485760"))
+        assertEquals(0L, DownloadOrganizer.parseContentRangeStart("bytes 0-1023/*"))
+        assertNull(DownloadOrganizer.parseContentRangeTotal("bytes 0-1023/*"))
+        assertNull(DownloadOrganizer.parseContentRangeStart("invalid-header"))
     }
 
     @Test

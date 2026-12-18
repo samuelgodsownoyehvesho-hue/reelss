@@ -4,7 +4,7 @@ import {
   getMovieboxSubjectDetail,
   isPlaceholderMovieboxTitle,
 } from "@/lib/moviebox";
-import { fetchCinemetaTitleDetail } from "@/lib/cinemeta";
+import { fetchCinemetaTitleDetail, searchCinemeta } from "@/lib/cinemeta";
 import { isServerlessDeployment } from "@/lib/braflix-fallback";
 import { getRemuxServerOrigin, proxyToRemuxServer } from "@/lib/remux-proxy";
 
@@ -34,6 +34,26 @@ export async function GET(req: NextRequest) {
     if (/^\d{13,}$/.test(rawId)) {
       const mb = await getMovieboxSubjectDetail(rawId).catch(() => null);
       if (mb) {
+        let seasons = mb.type === "tv" && mb.seNum > 0
+          ? Array.from({ length: mb.seNum }, (_, i) => ({
+              seasonNumber: i + 1,
+              name: `Season ${i + 1}`,
+              episodeCount: i === 0 && mb.totalEpisode > 0 ? mb.totalEpisode : 10,
+            }))
+          : [];
+
+        // Enrich with real episode names from Cinemeta if available
+        if (mb.type === "tv" && mb.title && !isPlaceholderMovieboxTitle(mb.title)) {
+          const cineSearch = await searchCinemeta(mb.title).catch(() => []);
+          const bestCine = cineSearch.find((c) => c.type === "series" && /^tt\d{5,10}$/.test(c.id));
+          if (bestCine) {
+            const cineDetail = await fetchCinemetaTitleDetail("tv", bestCine.id).catch(() => null);
+            if (cineDetail?.seasons && cineDetail.seasons.length > 0) {
+              seasons = cineDetail.seasons;
+            }
+          }
+        }
+
         return NextResponse.json(
           {
             code: 0,
@@ -57,7 +77,7 @@ export async function GET(req: NextRequest) {
               cast: [],
               similar: [],
               videos: [],
-              seasons: [],
+              seasons,
               initialEpisodes: [],
             },
           },
@@ -73,6 +93,18 @@ export async function GET(req: NextRequest) {
       }
 
       if (hintTitle && !isPlaceholderMovieboxTitle(hintTitle)) {
+        let seasons: Array<{ seasonNumber: number; name: string; episodeCount: number }> = [];
+        if (typeParam === "tv") {
+          const cineSearch = await searchCinemeta(hintTitle).catch(() => []);
+          const bestCine = cineSearch.find((c) => c.type === "series" && /^tt\d{5,10}$/.test(c.id));
+          if (bestCine) {
+            const cineDetail = await fetchCinemetaTitleDetail("tv", bestCine.id).catch(() => null);
+            if (cineDetail?.seasons && cineDetail.seasons.length > 0) {
+              seasons = cineDetail.seasons;
+            }
+          }
+        }
+
         return NextResponse.json(
           {
             code: 0,
@@ -94,7 +126,7 @@ export async function GET(req: NextRequest) {
               cast: [],
               similar: [],
               videos: [],
-              seasons: [],
+              seasons,
               initialEpisodes: [],
             },
           },
@@ -148,6 +180,59 @@ export async function GET(req: NextRequest) {
             { status: 200, headers: CORS_HEADERS }
           );
         }
+      }
+
+      // Title-based search fallback for numeric IDs without TMDB API key
+      if (hintTitle && !isPlaceholderMovieboxTitle(hintTitle)) {
+        const cineSearch = await searchCinemeta(hintTitle).catch(() => []);
+        const targetType = typeParam === "tv" ? "series" : "movie";
+        const bestCine =
+          cineSearch.find((c) => c.type === targetType && /^tt\d{5,10}$/.test(c.id)) ||
+          cineSearch.find((c) => /^tt\d{5,10}$/.test(c.id));
+        if (bestCine) {
+          const cineDetail = await fetchCinemetaTitleDetail(typeParam, bestCine.id).catch(() => null);
+          if (cineDetail) {
+            return NextResponse.json(
+              {
+                code: 0,
+                detail: {
+                  ...cineDetail,
+                  id: numId,
+                  imdbId: bestCine.id,
+                },
+              },
+              { status: 200, headers: CORS_HEADERS }
+            );
+          }
+        }
+
+        return NextResponse.json(
+          {
+            code: 0,
+            detail: {
+              id: numId,
+              subjectId: null,
+              imdbId: /^tt\d{5,10}$/.test(hintImdbId) ? hintImdbId : null,
+              type: typeParam,
+              title: hintTitle,
+              originalTitle: hintTitle,
+              year: hintYear,
+              rating: 0,
+              popularity: 0,
+              overview: "",
+              backdrop: null,
+              poster: null,
+              genres: [],
+              runtime: null,
+              cast: [],
+              similar: [],
+              videos: [],
+              seasons: [],
+              initialEpisodes: [],
+            },
+          },
+          { status: 200, headers: CORS_HEADERS }
+        );
       }
     }
 

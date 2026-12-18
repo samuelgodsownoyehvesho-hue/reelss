@@ -40,7 +40,7 @@ export function HoverPreview({
   }, []);
 
   useEffect(() => {
-    if (reducedMotion) return;
+    if (reducedMotion || item.subjectId) return;
     let cancelled = false;
     fetch(`/api/tmdb/${item.type}/${item.id}/videos`)
       .then((res) => (res.ok ? res.json() : null))
@@ -66,7 +66,7 @@ export function HoverPreview({
     return () => {
       cancelled = true;
     };
-  }, [item.id, item.type, reducedMotion]);
+  }, [item.id, item.subjectId, item.type, reducedMotion]);
 
   if (!mounted || typeof document === "undefined") return null;
 
@@ -142,7 +142,7 @@ export function HoverPreview({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Link
-              href={`/watch/${item.type}/${item.id}`}
+              href={`/watch/${item.type}/${item.subjectId || item.id}`}
               aria-label={`Play ${item.title}`}
               className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-black hover:bg-white/85 transition-colors"
             >
@@ -167,7 +167,7 @@ export function HoverPreview({
           </div>
 
           <Link
-            href={`/title/${item.type}/${item.id}`}
+            href={`/title/${item.type}/${item.subjectId || item.id}`}
             aria-label={`More info about ${item.title}`}
             className="flex h-9 w-9 items-center justify-center rounded-full border border-white/40 bg-[#2a2a2a]/80 text-white hover:border-white transition-colors"
           >

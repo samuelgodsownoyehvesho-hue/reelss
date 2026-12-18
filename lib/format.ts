@@ -64,6 +64,7 @@ export const HOME_GENRES: readonly GenreDefinition[] = [
 ] as const;
 
 export const SPECIAL_COLLECTIONS: readonly GenreDefinition[] = [
+  { slug: "nollywood", name: "Nollywood", movieGenreId: 18, tvGenreId: 18 },
   { slug: "christmas", name: "Holiday & Christmas", movieGenreId: 10751, tvGenreId: 10751 },
 ] as const;
 

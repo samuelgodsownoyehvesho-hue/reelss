@@ -312,6 +312,17 @@ export async function fetchBraflixManifest(options: {
   );
   if (candidateIds.length === 0) return null;
 
+  // TV series on dl.braflix.dev and dl.vidsrc.party are strongly indexed by IMDb IDs (tt...)
+  if (options.type === "tv") {
+    candidateIds.sort((a, b) => {
+      const aImdb = /^tt\d{5,10}$/.test(a);
+      const bImdb = /^tt\d{5,10}$/.test(b);
+      if (aImdb && !bImdb) return -1;
+      if (!aImdb && bImdb) return 1;
+      return 0;
+    });
+  }
+
   const now = Date.now();
   const apiKey = process.env.DOWNLOAD_API_KEY?.trim() || "";
 

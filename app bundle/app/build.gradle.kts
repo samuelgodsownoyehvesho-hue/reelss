@@ -35,7 +35,7 @@ android {
         buildConfigField(
             "String",
             "DEFAULT_BACKEND_URL",
-            "\"https://www.kureflix.me\""
+            "\"https://reelss.samuelgodsownoyehvesho.workers.dev\""
         )
     }
 

@@ -111,7 +111,14 @@ object DownloadOrganizer {
 
     fun isValidVideoHeader(headerBytes: ByteArray, contentType: String?): Boolean {
         val lowerCt = contentType?.lowercase(Locale.US).orEmpty()
-        if (lowerCt.contains("text/html") || lowerCt.contains("application/json")) {
+        if (lowerCt.contains("text/html") ||
+            lowerCt.contains("application/json") ||
+            lowerCt.contains("application/dash+xml") ||
+            lowerCt.contains("mpegurl") ||
+            lowerCt.contains("text/plain") ||
+            lowerCt.contains("application/xml") ||
+            lowerCt.contains("text/xml")
+        ) {
             return false
         }
         if (headerBytes.size < 12) return false
@@ -126,7 +133,9 @@ object DownloadOrganizer {
         if (prefixText.startsWith("<!doctype") ||
             prefixText.startsWith("<html") ||
             prefixText.startsWith("{") ||
-            prefixText.startsWith("<?xml")
+            prefixText.startsWith("<?xml") ||
+            prefixText.startsWith("<mpd") ||
+            prefixText.startsWith("#extm3u")
         ) {
             return false
         }
@@ -225,6 +234,14 @@ object DownloadOrganizer {
         val mins = seconds / 60L
         val secs = seconds % 60L
         return if (mins > 0L) "${mins}m ${secs}s left" else "${secs}s left"
+    }
+
+    fun parseContentRangeStart(header: String?): Long? {
+        if (header.isNullOrBlank()) return null
+        val match = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+            .find(header)
+            ?: return null
+        return match.groupValues[1].toLongOrNull()?.takeIf { it >= 0L }
     }
 
     fun parseContentRangeTotal(header: String?): Long? {

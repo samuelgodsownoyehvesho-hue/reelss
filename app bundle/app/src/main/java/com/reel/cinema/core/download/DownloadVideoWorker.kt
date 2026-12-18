@@ -22,6 +22,8 @@ import com.reel.cinema.core.database.DownloadedMediaEntity
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -78,6 +80,20 @@ class DownloadVideoWorker @AssistedInject constructor(
             )
         )
 
+        downloadConcurrencySemaphore.withPermit {
+            if (isStopped) {
+                downloadDao.updateProgress(
+                    downloadId = downloadId,
+                    status = DownloadStatus.PAUSED,
+                    bytesDownloaded = initialExistingBytes,
+                    totalBytes = entity.totalBytes,
+                    speedBps = 0L,
+                    etaSec = -1L,
+                    errorMessage = null
+                )
+                return@withPermit Result.success()
+            }
+
         try {
             // 1. Storage space safety pre-check
             val availableBytes = getAvailableStorageBytes()
@@ -94,7 +110,7 @@ class DownloadVideoWorker @AssistedInject constructor(
                     errorMessage = msg
                 )
                 DownloadNotificationHelper.showFailedNotification(applicationContext, notificationId, displayTitle, msg)
-                return@withContext Result.failure()
+                return@withPermit Result.failure()
             }
 
             // 2. Open HTTP stream (Range resume if partial exists)
@@ -111,6 +127,19 @@ class DownloadVideoWorker @AssistedInject constructor(
             }
 
             okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
+                if (response.code == 416 && initialExistingBytes > 0L) {
+                    partialFile.delete()
+                    downloadDao.updateProgress(
+                        downloadId = downloadId,
+                        status = DownloadStatus.QUEUED,
+                        bytesDownloaded = 0L,
+                        totalBytes = entity.totalBytes,
+                        speedBps = 0L,
+                        etaSec = -1L,
+                        errorMessage = null
+                    )
+                    return@withPermit Result.retry()
+                }
                 if (!response.isSuccessful && response.code != 206) {
                     val msg = "Server returned HTTP ${response.code}"
                     downloadDao.updateProgress(
@@ -122,7 +151,7 @@ class DownloadVideoWorker @AssistedInject constructor(
                         etaSec = -1L,
                         errorMessage = msg
                     )
-                    return@withContext if (response.code in listOf(408, 429, 502, 503, 504)) {
+                    return@withPermit if (response.code in listOf(408, 429, 502, 503, 504)) {
                         Result.retry()
                     } else {
                         DownloadNotificationHelper.showFailedNotification(applicationContext, notificationId, displayTitle, msg)
@@ -130,11 +159,32 @@ class DownloadVideoWorker @AssistedInject constructor(
                     }
                 }
 
-                val isResumed206 = response.code == 206 && initialExistingBytes > 0L
+                val contentRangeHeader = response.header("Content-Range")
+                val contentRangeStart = DownloadOrganizer.parseContentRangeStart(contentRangeHeader)
+                val contentRangeTotal = DownloadOrganizer.parseContentRangeTotal(contentRangeHeader)
+                val totalMatches = entity.totalBytes <= 0L ||
+                    contentRangeTotal == null ||
+                    contentRangeTotal == entity.totalBytes
+
+                if (response.code == 206 &&
+                    initialExistingBytes > 0L &&
+                    ((contentRangeStart != null && contentRangeStart != initialExistingBytes && contentRangeStart != 0L) ||
+                        (contentRangeStart == null) ||
+                        !totalMatches)
+                ) {
+                    partialFile.delete()
+                    throw IOException(
+                        "Range resume mismatch (expected offset $initialExistingBytes, got ${contentRangeStart ?: "unknown"}); restarting cleanly"
+                    )
+                }
+
+                val isResumed206 = response.code == 206 &&
+                    initialExistingBytes > 0L &&
+                    contentRangeStart == initialExistingBytes &&
+                    totalMatches
                 val body = response.body ?: error("Empty download response body")
                 val contentType = response.header("Content-Type")
                 val safeContentLength = response.header("X-Safe-Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
-                val contentRangeTotal = DownloadOrganizer.parseContentRangeTotal(response.header("Content-Range"))
                 val bodyContentLength = body.contentLength().takeIf { it > 0L }
                 val fullTotalFromHeaders = contentRangeTotal
                     ?: safeContentLength
@@ -180,7 +230,7 @@ class DownloadVideoWorker @AssistedInject constructor(
                                         errorMessage = null
                                     )
                                 }
-                                return@withContext Result.success()
+                                return@withPermit Result.success()
                             }
 
                             val read = input.read(buffer)
@@ -247,10 +297,15 @@ class DownloadVideoWorker @AssistedInject constructor(
                     error("Downloaded file too small (${DownloadOrganizer.formatBytes(finalSize)}) — invalid video")
                 }
 
-                // Guard against premature stream EOF: do not mark complete if bytes are missing
+                // Guard against premature stream EOF or oversized spliced files
                 if (resolvedTotalBytes > 0L && finalSize < (resolvedTotalBytes - 64L * 1024L)) {
                     val missingBytes = resolvedTotalBytes - finalSize
                     val msg = "Premature stream termination: received ${DownloadOrganizer.formatBytes(finalSize)} of ${DownloadOrganizer.formatBytes(resolvedTotalBytes)} (${DownloadOrganizer.formatBytes(missingBytes)} remaining)"
+                    throw IOException(msg)
+                }
+                if (resolvedTotalBytes > 0L && finalSize > (resolvedTotalBytes + 64L * 1024L)) {
+                    partialFile.delete()
+                    val msg = "Corrupted file size detected (${DownloadOrganizer.formatBytes(finalSize)} > ${DownloadOrganizer.formatBytes(resolvedTotalBytes)}); restarting cleanly"
                     throw IOException(msg)
                 }
 
@@ -270,14 +325,14 @@ class DownloadVideoWorker @AssistedInject constructor(
                     title = displayTitle,
                     finalSizeBytes = finalSize
                 )
-                return@withContext Result.success()
+                return@withPermit Result.success()
             }
         } catch (t: Throwable) {
-            val existing = if (partialFile.exists()) partialFile.length() else initialExistingBytes
+            val existing = if (partialFile.exists()) partialFile.length() else 0L
             val latest = downloadDao.getById(downloadId)
             if (latest?.status == DownloadStatus.PAUSED || latest?.status == DownloadStatus.CANCELLED) {
                 if (latest.status == DownloadStatus.CANCELLED) partialFile.delete()
-                return@withContext Result.success()
+                return@withPermit Result.success()
             }
             val msg = t.message ?: "Network interruption while downloading"
             downloadDao.updateProgress(
@@ -295,7 +350,8 @@ class DownloadVideoWorker @AssistedInject constructor(
                 title = displayTitle,
                 error = msg
             )
-            return@withContext Result.retry()
+            return@withPermit Result.retry()
+        }
         }
     }
 
@@ -409,5 +465,6 @@ class DownloadVideoWorker @AssistedInject constructor(
 
     companion object {
         const val KEY_DOWNLOAD_ID = "download_id"
+        private val downloadConcurrencySemaphore = Semaphore(permits = 2)
     }
 }

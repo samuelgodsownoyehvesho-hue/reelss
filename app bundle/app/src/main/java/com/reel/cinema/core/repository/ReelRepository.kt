@@ -73,22 +73,33 @@ class ReelRepository @Inject constructor(
 
     suspend fun fetchGenreCatalog(
         genreSlug: String,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        page: Int = 1,
+        sort: String? = null,
+        type: String? = null,
+        subGenre: String? = null
     ): Result<GenreCatalogResponse> {
-        val cacheKey = "genre:$genreSlug"
+        val cacheKey = "genre:$genreSlug:${sort ?: "default"}:${type ?: "all"}:${subGenre ?: "all"}"
         return runCatching {
             val remote = api.getGenreCatalog(
                 genre = genreSlug,
+                page = if (page > 1) page else null,
+                sort = sort,
+                type = type,
+                subGenre = subGenre,
                 refresh = if (forceRefresh) "1" else null
             )
-            cachedCatalogDao.upsert(
-                CachedCatalogEntity(
-                    cacheKey = cacheKey,
-                    jsonPayload = json.encodeToString(remote)
+            if (page == 1) {
+                cachedCatalogDao.upsert(
+                    CachedCatalogEntity(
+                        cacheKey = cacheKey,
+                        jsonPayload = json.encodeToString(remote)
+                    )
                 )
-            )
+            }
             remote
         }.recoverCatching { err ->
+            if (page > 1) throw err
             val cached = cachedCatalogDao.getByKey(cacheKey)
                 ?: throw err
             json.decodeFromString<GenreCatalogResponse>(cached.jsonPayload)

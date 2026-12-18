@@ -74,6 +74,7 @@ export function Nav() {
 
   const navLinks = [
     { href: "/", label: "Browse" },
+    { href: "/genre/nollywood", label: "Nollywood" },
     { href: "/genre/tv", label: "TV" },
     { href: "/genre/christmas", label: "Holiday" },
     { href: "/my-list", label: "My List" },
@@ -298,6 +299,7 @@ export function Nav() {
                   </p>
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     {[
+                      "nollywood",
                       "christmas",
                       "action",
                       "comedy",
@@ -311,9 +313,11 @@ export function Nav() {
                         href={`/genre/${slug}`}
                         onClick={() => setMobileMenuOpen(false)}
                         className={`flex h-11 items-center rounded-[4px] px-3 text-sm capitalize hover:bg-[#2a2a2a] hover:text-white ${
-                          slug === "christmas"
-                            ? "font-medium text-[#D8B979]"
-                            : "text-[#b3b3b3]"
+                          slug === "nollywood"
+                            ? "font-medium text-emerald-400"
+                            : slug === "christmas"
+                              ? "font-medium text-[#D8B979]"
+                              : "text-[#b3b3b3]"
                         }`}
                       >
                         {slug === "christmas" ? "Holiday" : slug}

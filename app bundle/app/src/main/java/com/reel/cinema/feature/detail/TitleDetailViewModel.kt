@@ -3,6 +3,7 @@ package com.reel.cinema.feature.detail
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.reel.cinema.core.database.DownloadDao
+import com.reel.cinema.core.database.DownloadStatus
 import com.reel.cinema.core.database.DownloadedMediaEntity
 import com.reel.cinema.core.datastore.AppPreferences
 import com.reel.cinema.core.download.DownloadController
@@ -399,7 +400,7 @@ class TitleDetailViewModel @Inject constructor(
                 }
                 val freshLinks = fresh?.links.orEmpty()
                 freshLinks.firstOrNull { it.resolution == link.resolution && it.direct }
-                    ?: pickPreferredLink(freshLinks)
+                    ?: pickPreferredDownloadLink(freshLinks, useDataSaver)
             }
 
             if (safeLink == null) {
@@ -471,6 +472,20 @@ class TitleDetailViewModel @Inject constructor(
                         )
                     }
 
+                    val existingByKey = downloadDao.getByMediaKey(
+                        DownloadOrganizer.buildMediaKey("tv", currentId, se, ep)
+                    )
+                    val existingByEp = downloadDao.getBySeriesEpisode(detail.title, se, ep)
+                    val alreadyDoneOrActive = (listOfNotNull(existingByKey) + existingByEp).any {
+                        it.status == DownloadStatus.COMPLETED ||
+                            it.status == DownloadStatus.QUEUED ||
+                            it.status == DownloadStatus.DOWNLOADING
+                    }
+                    if (alreadyDoneOrActive) {
+                        skippedCount += 1
+                        continue
+                    }
+
                     val resolved = withTimeoutOrNull(25_000L) {
                         repository.resolvePlayableLinks(
                             type = "tv",
@@ -485,12 +500,7 @@ class TitleDetailViewModel @Inject constructor(
                     }
 
                     val epLinks = resolved?.links.orEmpty()
-                    val chosen = if (useDataSaver) {
-                        epLinks.firstOrNull { it.direct && it.resolution in 1..480 }
-                            ?: pickPreferredLink(epLinks)
-                    } else {
-                        pickPreferredLink(epLinks)
-                    }
+                    val chosen = pickPreferredDownloadLink(epLinks, useDataSaver)
 
                     if (chosen == null) {
                         failedCount += 1
@@ -555,11 +565,26 @@ class TitleDetailViewModel @Inject constructor(
         batchDownloadJob = null
     }
 
+    fun pickPreferredDownloadLink(
+        links: List<MovieboxLinkDto>,
+        preferDataSaver: Boolean = false
+    ): MovieboxLinkDto? {
+        if (links.isEmpty()) return null
+        if (preferDataSaver) {
+            return links.firstOrNull { it.direct && it.resolution in 1..360 }
+                ?: links.firstOrNull { it.direct && it.resolution in 1..480 }
+                ?: links.firstOrNull { it.direct }
+                ?: links.firstOrNull()
+        }
+        return links.firstOrNull { it.resolution == 720 && it.direct }
+            ?: links.firstOrNull { it.direct }
+    }
+
     fun pickPreferredLink(links: List<MovieboxLinkDto>): MovieboxLinkDto? {
         if (links.isEmpty()) return null
         return links.firstOrNull { it.resolution == 720 && it.direct }
-            ?: links.firstOrNull { it.resolution == 720 }
             ?: links.firstOrNull { it.direct }
+            ?: links.firstOrNull { it.resolution == 720 }
             ?: links.firstOrNull()
     }
 }

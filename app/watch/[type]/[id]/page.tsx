@@ -10,6 +10,8 @@ import {
   resolveMovieboxLinks,
 } from "@/lib/moviebox";
 import { sortAndDedupeSubtitles } from "@/lib/subtitles";
+import { getCompleteSeriesCatalog } from "@/lib/series";
+import { generateSafeEpisodeId } from "@/lib/series-utils";
 import { Player } from "@/components/player";
 
 export const dynamic = "force-dynamic";
@@ -116,6 +118,30 @@ export default async function WatchPage({
       directSubtitles = sortAndDedupeSubtitles([...directSubtitles, ...bf.subtitles]);
     }
 
+    const completeSeries =
+      effectiveType === "tv"
+        ? await getCompleteSeriesCatalog({
+            id: trimmed,
+            title: resolvedName,
+            year: mb?.year,
+          }).catch(() => null)
+        : null;
+    const matchedSeason = completeSeries?.seasons.find(
+      (s) => s.seasonNumber === season
+    );
+    const episodes = matchedSeason
+      ? matchedSeason.episodes.map((ep) => ({
+          id: generateSafeEpisodeId(0, season, ep.episode),
+          episodeNumber: ep.episode,
+          seasonNumber: ep.season,
+          name: ep.name,
+          overview: ep.overview || "",
+          runtime: ep.runtime ?? null,
+          stillPath: null,
+          airDate: ep.airDate || "",
+        }))
+      : [];
+
     return (
       <Player
         title={{
@@ -136,7 +162,7 @@ export default async function WatchPage({
         directSubtitles={directSubtitles}
         season={season}
         episode={episode}
-        episodes={[]}
+        episodes={episodes}
         initialSeconds={initialSeconds}
       />
     );
@@ -159,34 +185,34 @@ export default async function WatchPage({
     const resolvedYear = cine?.year || braflix.media?.year || "";
     const resolvedId = braflix.media?.tmdbId || cine?.id || 0;
 
-    const bfBundle = await fetchBraflixBundle({
-      id: resolvedId ? String(resolvedId) : trimmed,
+    const mbResolved = await resolveMovieboxLinks({
+      id: trimmed,
       type: effectiveType,
       title: resolvedName,
       year: resolvedYear,
-      se: effectiveType === "tv" ? season : undefined,
-      ep: effectiveType === "tv" ? episode : undefined,
-    }).catch(() => ({ links: [], subtitles: [] }));
-    let directStreams = bfBundle.links;
-    let directSubtitles = bfBundle.subtitles;
+      se: effectiveType === "tv" ? season : 0,
+      ep: effectiveType === "tv" ? episode : 0,
+    }).catch(() => null);
+    let directStreams = (mbResolved?.links ?? []).filter((l) => l.direct);
+    let directSubtitles = mbResolved?.subtitles ?? [];
 
     if (directStreams.length === 0) {
-      const mbResolved = await resolveMovieboxLinks({
-        id: trimmed,
+      const bfBundle = await fetchBraflixBundle({
+        id: resolvedId ? String(resolvedId) : trimmed,
         type: effectiveType,
         title: resolvedName,
         year: resolvedYear,
-        se: effectiveType === "tv" ? season : 0,
-        ep: effectiveType === "tv" ? episode : 0,
-      }).catch(() => null);
-      directStreams = (mbResolved?.links ?? []).filter((l) => l.direct);
+        se: effectiveType === "tv" ? season : undefined,
+        ep: effectiveType === "tv" ? episode : undefined,
+      }).catch(() => ({ links: [], subtitles: [] }));
+      directStreams = bfBundle.links;
       directSubtitles = sortAndDedupeSubtitles([
         ...directSubtitles,
-        ...(mbResolved?.subtitles ?? []),
+        ...bfBundle.subtitles,
       ]);
     }
 
-    const episodes =
+    let episodes =
       effectiveType === "tv"
         ? cine?.initialEpisodes && season === cine.seasons[0]?.seasonNumber
           ? cine.initialEpisodes
@@ -194,6 +220,29 @@ export default async function WatchPage({
             ? await getTvSeasonEpisodes(resolvedId, season).catch(() => [])
             : []
         : [];
+    if (effectiveType === "tv" && episodes.length === 0) {
+      const complete = await getCompleteSeriesCatalog({
+        id: trimmed,
+        title: resolvedName,
+        year: resolvedYear,
+        imdbId: trimmed,
+      }).catch(() => null);
+      const matchedSeason = complete?.seasons.find(
+        (s) => s.seasonNumber === season
+      );
+      if (matchedSeason) {
+        episodes = matchedSeason.episodes.map((ep) => ({
+          id: generateSafeEpisodeId(resolvedId, season, ep.episode),
+          episodeNumber: ep.episode,
+          seasonNumber: ep.season,
+          name: ep.name,
+          overview: ep.overview || "",
+          runtime: ep.runtime ?? null,
+          stillPath: null,
+          airDate: ep.airDate || "",
+        }));
+      }
+    }
 
     return (
       <Player

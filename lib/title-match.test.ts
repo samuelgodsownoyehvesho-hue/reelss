@@ -57,4 +57,21 @@ test("evaluateStrictTitleMatch handles sequels, Roman numerals, word divergence,
     maxYearDiff: 3,
   });
   assert.equal(matchYearGap.strong, false);
+
+  // Partial prefix must not match a completely different movie (e.g. "AGBARA" != "Agbara Nla: The Return")
+  const matchPartialFalsePositive = evaluateStrictTitleMatch({
+    queryTitle: "Agbara Nla: The Return",
+    candidateTitle: "AGBARA",
+    queryYear: "2026",
+    candidateYear: "2026",
+  });
+  assert.equal(matchPartialFalsePositive.strong, false);
+
+  const matchMissingSubtitle = evaluateStrictTitleMatch({
+    queryTitle: "Agbara Nla: The Return",
+    candidateTitle: "Agbara Nla",
+    queryYear: "2026",
+    candidateYear: "2023",
+  });
+  assert.equal(matchMissingSubtitle.strong, false);
 });

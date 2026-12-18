@@ -77,12 +77,20 @@ export function Row({
     >
       <div className="flex items-baseline justify-between px-[4vw]">
         {href ? (
-          <Link
-            href={href}
-            className="text-[1.1rem] font-medium text-[#b3b3b3] transition-colors duration-150 group-hover/row:text-white hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-xs"
-          >
-            {title}
-          </Link>
+          <>
+            <Link
+              href={href}
+              className="text-[1.1rem] font-medium text-[#b3b3b3] transition-colors duration-150 group-hover/row:text-white hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-xs"
+            >
+              {title}
+            </Link>
+            <Link
+              href={href}
+              className="text-xs font-medium text-[#b3b3b3] transition-colors duration-150 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-xs"
+            >
+              Explore all &rarr;
+            </Link>
+          </>
         ) : (
           <h2 className="text-[1.1rem] font-medium text-[#b3b3b3] transition-colors duration-150 group-hover/row:text-white">
             {title}
@@ -107,8 +115,8 @@ export function Row({
           className="no-scrollbar flex snap-x snap-mandatory gap-2.5 overflow-x-auto px-[4vw] py-2"
         >
           {items.map((item, idx) => {
-            const pKey = `${item.type}:${item.id}`;
-            const prog = progressByKey?.[pKey];
+            const pKey = `${item.type}:${item.subjectId || item.id}`;
+            const prog = progressByKey?.[pKey] ?? progressByKey?.[`${item.type}:${item.id}`];
             return (
               <div
                 key={pKey}
